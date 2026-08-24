@@ -1,0 +1,232 @@
+import { ServiceError, invariant } from "./errors.mjs";
+
+const maxBodyBytes = 1024 * 1024;
+const sessionCookieName = "htstation_session";
+
+const sendJson = (response, status, payload, headers = {}) => {
+  const body = JSON.stringify(payload);
+  response.writeHead(status, {
+    "Cache-Control": "no-store",
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    ...headers,
+  });
+  response.end(body);
+};
+
+const readJson = async (request) => {
+  const chunks = [];
+  let bytes = 0;
+
+  for await (const chunk of request) {
+    bytes += chunk.length;
+    invariant(bytes <= maxBodyBytes, 413, "BODY_TOO_LARGE", "请求体不能超过 1 MB");
+    chunks.push(chunk);
+  }
+
+  if (chunks.length === 0) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new ServiceError(400, "INVALID_JSON", "请求体不是有效的 JSON");
+  }
+};
+
+const parseCookies = (request) => Object.fromEntries(
+  String(request.headers.cookie || "")
+    .split(";")
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => {
+      const separator = item.indexOf("=");
+      return separator < 0
+        ? [decodeURIComponent(item), ""]
+        : [decodeURIComponent(item.slice(0, separator)), decodeURIComponent(item.slice(separator + 1))];
+    }),
+);
+
+const sessionTokenFrom = (request) => parseCookies(request)[sessionCookieName] || null;
+const agentTokenFrom = (request) => {
+  const token = request.headers["x-htstation-agent-token"];
+  return typeof token === "string" && token.trim() ? token.trim() : null;
+};
+
+const sessionCookie = (token, maxAgeSeconds = 8 * 60 * 60) => (
+  `${sessionCookieName}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`
+);
+
+const queryFilters = (url, keys) => Object.fromEntries(
+  keys
+    .map((key) => [key, url.searchParams.get(key)])
+    .filter(([, value]) => value),
+);
+
+const routeNotFound = () => {
+  throw new ServiceError(404, "ROUTE_NOT_FOUND", "接口不存在");
+};
+
+export const createApiHandler = (service, auth) => async (request, response) => {
+  const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
+  if (!url.pathname.startsWith("/api/")) return false;
+
+  if (request.method === "OPTIONS") {
+    response.writeHead(204, {
+      Allow: "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, X-HTStation-Agent-Token",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    });
+    response.end();
+    return true;
+  }
+
+  try {
+    const segments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+    invariant(segments[0] === "api" && segments[1] === "v1", 404, "API_VERSION_NOT_FOUND", "API 版本不存在");
+    const resource = segments[2];
+
+    if (request.method === "GET" && resource === "health" && segments.length === 3) {
+      sendJson(response, 200, { data: service.getHealth() });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "auth" && segments[3] === "login" && segments.length === 4) {
+      const body = await readJson(request);
+      const session = await auth.login(body.username, body.password);
+      sendJson(response, 200, { data: { user: session.user, expiresAt: session.expiresAt } }, {
+        "Set-Cookie": sessionCookie(session.token),
+      });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "auth" && segments[3] === "logout" && segments.length === 4) {
+      auth.logout(sessionTokenFrom(request));
+      sendJson(response, 200, { data: { loggedOut: true } }, {
+        "Set-Cookie": sessionCookie("", 0),
+      });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "auth" && segments[3] === "me" && segments.length === 4) {
+      sendJson(response, 200, { data: { user: auth.requireUser(sessionTokenFrom(request)) } });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "stations" && segments[4] === "heartbeat" && segments.length === 5) {
+      const station = await service.heartbeat(segments[3], await readJson(request), agentTokenFrom(request));
+      sendJson(response, 200, { data: station });
+      return true;
+    }
+
+    const user = auth.requireUser(sessionTokenFrom(request));
+
+    if (request.method === "GET" && resource === "system" && segments[3] === "storage" && segments.length === 4) {
+      sendJson(response, 200, { data: await service.getSystemStorage() });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "system" && segments[3] === "resources" && segments.length === 4) {
+      sendJson(response, 200, { data: await service.getSystemResources() });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "catalog" && segments[3] === "robotwin" && segments.length === 4) {
+      sendJson(response, 200, { data: service.getCatalog() });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "stations" && segments.length === 3) {
+      sendJson(response, 200, { data: service.listStations() });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "stations" && segments[3] === "register" && segments.length === 4) {
+      auth.requireRole(user, ["admin"]);
+      const registration = await service.registerStation(await readJson(request), user.username);
+      sendJson(response, 201, { data: registration });
+      return true;
+    }
+
+    if (resource === "jobs" && segments.length === 3) {
+      if (request.method === "GET") {
+        const filters = queryFilters(url, ["stationId", "status", "kind"]);
+        sendJson(response, 200, { data: service.listJobs(filters) });
+        return true;
+      }
+      if (request.method === "POST") {
+        auth.requireRole(user, ["admin", "operator"]);
+        const body = await readJson(request);
+        invariant(body.kind === "robotwin.collection", 400, "UNSUPPORTED_JOB_KIND", "当前只支持 robotwin.collection 任务");
+        const job = await service.createCollection(body, user.username);
+        sendJson(response, 202, { data: job });
+        return true;
+      }
+    }
+
+    if (request.method === "GET" && resource === "jobs" && segments.length === 4) {
+      sendJson(response, 200, { data: service.getJob(segments[3]) });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "jobs" && segments[4] === "stop" && segments.length === 5) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const job = await service.stopJob(segments[3]);
+      sendJson(response, 202, { data: job });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "jobs" && segments[4] === "events" && segments.length === 5) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const job = await service.reportJobEvent(segments[3], await readJson(request));
+      sendJson(response, 200, { data: job });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "datasets" && segments.length === 3) {
+      const filters = queryFilters(url, ["stationId", "status"]);
+      sendJson(response, 200, { data: service.listDatasets(filters) });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "episodes" && segments.length === 3) {
+      const filters = queryFilters(url, ["datasetId", "jobId", "stationId"]);
+      sendJson(response, 200, { data: service.listEpisodes(filters) });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "replays" && segments.length === 3) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const replay = await service.createReplay(await readJson(request), user.username);
+      sendJson(response, 202, { data: replay });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "replays" && segments[4] === "stop" && segments.length === 5) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const replay = service.getJob(segments[3]);
+      invariant(replay.kind === "robotwin.replay", 409, "NOT_A_REPLAY_JOB", `${segments[3]} 不是回放任务`);
+      const stoppedReplay = await service.stopJob(segments[3]);
+      sendJson(response, 202, { data: stoppedReplay });
+      return true;
+    }
+
+    routeNotFound();
+  } catch (error) {
+    if (error instanceof ServiceError) {
+      sendJson(response, error.status, {
+        error: {
+          code: error.code,
+          message: error.message,
+          ...(error.details === undefined ? {} : { details: error.details }),
+        },
+      });
+      return true;
+    }
+
+    console.error(error);
+    sendJson(response, 500, {
+      error: { code: "INTERNAL_ERROR", message: "服务端发生未处理错误" },
+    });
+  }
+
+  return true;
+};
