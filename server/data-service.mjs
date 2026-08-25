@@ -1,0 +1,217 @@
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, readdir, readFile, rename, stat } from "node:fs/promises";
+import { basename, dirname, extname, join, normalize, relative, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { invariant } from "./errors.mjs";
+import { hashAgentToken } from "./auth-service.mjs";
+
+const excludedDirectories = new Set([".cache"]);
+const isoNow = () => new Date().toISOString();
+const uploadId = () => `UP-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
+const datasetId = () => `DS-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
+const safeDatasetId = (value) => {
+  const id = String(value || datasetId());
+  invariant(/^[A-Za-z0-9_-]+$/.test(id), 400, "INVALID_DATASET_ID", "数据集 ID 格式无效");
+  return id;
+};
+const safeRelativePath = (value) => {
+  invariant(typeof value === "string" && value.trim(), 400, "INVALID_FILE_PATH", "文件路径不能为空");
+  const normalized = normalize(value).replaceAll("\\", "/");
+  invariant(!normalized.startsWith("/") && normalized !== "." && !normalized.split("/").includes(".."), 400, "INVALID_FILE_PATH", "文件路径不安全");
+  invariant(!normalized.split("/").some((part) => excludedDirectories.has(part)), 400, "CACHE_FILE_EXCLUDED", ".cache 目录不属于正式数据");
+  return normalized;
+};
+
+const hashFile = async (filePath) => {
+  const hash = createHash("sha256");
+  let sizeBytes = 0;
+  for await (const chunk of createReadStream(filePath)) {
+    sizeBytes += chunk.length;
+    hash.update(chunk);
+  }
+  return { sizeBytes, sha256: hash.digest("hex") };
+};
+
+const walk = async (root, current = root, result = []) => {
+  for (const entry of await readdir(current, { withFileTypes: true })) {
+    if (entry.isDirectory() && excludedDirectories.has(entry.name)) continue;
+    const absolute = join(current, entry.name);
+    if (entry.isDirectory()) await walk(root, absolute, result);
+    if (entry.isFile()) {
+      const relativePath = safeRelativePath(relative(root, absolute));
+      const fileStat = await stat(absolute);
+      const digest = await hashFile(absolute);
+      result.push({ path: relativePath, sizeBytes: fileStat.size, sha256: digest.sha256 });
+    }
+  }
+  return result;
+};
+
+const episodeNumbers = (files) => [...new Set(files.flatMap(({ path }) => {
+  const matches = path.match(/(?:^|\/)(?:data|instructions|_traj_data|video)\/episode(\d+)(?:_|\.|\/)/);
+  return matches ? [Number(matches[1])] : [];
+}))].sort((left, right) => left - right);
+
+export const scanDatasetDirectory = async (root) => {
+  const files = await walk(resolve(root));
+  return {
+    sourceName: basename(resolve(root)),
+    files: files.sort((left, right) => left.path.localeCompare(right.path)),
+    totalBytes: files.reduce((sum, file) => sum + file.sizeBytes, 0),
+    episodeNumbers: episodeNumbers(files),
+  };
+};
+
+export class DataService {
+  constructor({ store, dataRoot }) {
+    this.store = store;
+    this.dataRoot = resolve(dataRoot);
+    this.uploadRoot = join(this.dataRoot, "uploads");
+    this.datasetRoot = join(this.dataRoot, "datasets");
+  }
+
+  authenticateAgentStation(token) {
+    if (typeof token !== "string" || !token.trim()) return null;
+    const station = this.store.snapshot().stations?.find((item) => item.agentTokenHash === hashAgentToken(token.trim()));
+    return station ? { id: station.id } : null;
+  }
+
+  async createUpload(input, requestedBy) {
+    invariant(input && typeof input === "object" && !Array.isArray(input), 400, "INVALID_BODY", "上传请求必须是 JSON 对象");
+    invariant(Array.isArray(input.manifest?.files) && input.manifest.files.length > 0, 400, "MANIFEST_REQUIRED", "必须提供待上传文件清单");
+    const files = input.manifest.files.map((file) => ({
+      path: safeRelativePath(file.path),
+      sizeBytes: Number(file.sizeBytes),
+      sha256: String(file.sha256 || "").toLowerCase(),
+    }));
+    files.forEach((file) => invariant(Number.isSafeInteger(file.sizeBytes) && file.sizeBytes >= 0 && (!file.sha256 || /^[a-f0-9]{64}$/.test(file.sha256)), 400, "INVALID_MANIFEST", `文件 ${file.path} 的 manifest 无效`));
+    const id = uploadId();
+    await mkdir(join(this.uploadRoot, id), { recursive: true });
+    const record = {
+      id,
+      datasetId: safeDatasetId(input.datasetId),
+      stationId: String(input.stationId || ""),
+      name: String(input.name || input.manifest.sourceName || id),
+      taskName: input.taskName || null,
+      taskConfig: input.taskConfig || null,
+      requestedBy,
+      status: "uploading",
+      manifest: { ...input.manifest, files },
+      createdAt: isoNow(),
+      updatedAt: isoNow(),
+    };
+    await this.store.transaction((draft) => {
+      draft.uploads ||= [];
+      draft.uploads.push(record);
+      return record;
+    });
+    return record;
+  }
+
+  getUpload(id) {
+    const upload = this.store.snapshot().uploads?.find((item) => item.id === id);
+    invariant(upload, 404, "UPLOAD_NOT_FOUND", `上传会话 ${id} 不存在`);
+    return upload;
+  }
+
+  async writeUploadFile(id, relativePath, request) {
+    const upload = this.getUpload(id);
+    const path = safeRelativePath(relativePath);
+    const expected = upload.manifest.files.find((file) => file.path === path);
+    invariant(expected, 400, "FILE_NOT_IN_MANIFEST", `文件 ${path} 不在 manifest 中`);
+    const destination = join(this.uploadRoot, id, path);
+    await mkdir(dirname(destination), { recursive: true });
+    const partial = `${destination}.partial`;
+    await pipeline(request, createWriteStream(partial, { flags: "w" }));
+    const digest = await hashFile(partial);
+    invariant(digest.sizeBytes === expected.sizeBytes && (!expected.sha256 || digest.sha256 === expected.sha256), 422, "FILE_CHECKSUM_MISMATCH", `文件 ${path} 校验失败`);
+    await rename(partial, destination);
+    if (!expected.sha256) {
+      await this.store.transaction((draft) => {
+        const current = draft.uploads?.find((item) => item.id === id);
+        const manifestFile = current?.manifest.files.find((file) => file.path === path);
+        if (manifestFile) manifestFile.sha256 = digest.sha256;
+        if (current) current.updatedAt = isoNow();
+        return null;
+      });
+    }
+    return { path, ...digest };
+  }
+
+  async completeUpload(id) {
+    const upload = this.getUpload(id);
+    const staging = join(this.uploadRoot, id);
+    for (const file of upload.manifest.files) {
+      const filePath = join(staging, file.path);
+      const digest = await hashFile(filePath).catch(() => null);
+      invariant(digest && digest.sizeBytes === file.sizeBytes && digest.sha256 === file.sha256, 422, "UPLOAD_INCOMPLETE", `文件 ${file.path} 尚未完整上传`);
+    }
+    const finalPath = join(this.datasetRoot, safeDatasetId(upload.datasetId));
+    await mkdir(this.datasetRoot, { recursive: true });
+    await rename(staging, finalPath);
+    const episodeNumbersForDataset = episodeNumbers(upload.manifest.files);
+    const completedAt = isoNow();
+    const dataset = {
+      id: upload.datasetId,
+      jobId: null,
+      stationId: upload.stationId || null,
+      name: upload.name,
+      provider: "local",
+      requestedBy: upload.requestedBy,
+      status: "ready",
+      taskName: upload.taskName,
+      taskConfig: upload.taskConfig,
+      episodeCount: episodeNumbersForDataset.length,
+      storage: { backend: "local", rootPath: finalPath },
+      manifest: upload.manifest,
+      createdAt: upload.createdAt,
+      updatedAt: completedAt,
+    };
+    await this.store.transaction((draft) => {
+      draft.datasets ||= [];
+      draft.episodes ||= [];
+      draft.datasets = draft.datasets.filter((item) => item.id !== dataset.id);
+      draft.datasets.push(dataset);
+      draft.episodes = draft.episodes.filter((item) => item.datasetId !== dataset.id);
+      episodeNumbersForDataset.forEach((sequence) => draft.episodes.push({
+        id: `${dataset.id}-EP-${String(sequence).padStart(6, "0")}`,
+        datasetId: dataset.id,
+        jobId: null,
+        stationId: dataset.stationId,
+        sequence,
+        artifacts: { root: `episodes/episode${sequence}` },
+        quality: "pending",
+        createdAt: completedAt,
+      }));
+      draft.uploads = (draft.uploads || []).map((item) => item.id === id ? { ...item, status: "completed", updatedAt: completedAt } : item);
+      return dataset;
+    });
+    return dataset;
+  }
+
+  listUploadFiles(id) {
+    return this.getUpload(id).manifest.files;
+  }
+
+  listDatasetFiles(id) {
+    const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
+    invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
+    return dataset.manifest?.files || [];
+  }
+
+  datasetFilePath(id, relativePath) {
+    const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
+    invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
+    const path = safeRelativePath(relativePath);
+    invariant(dataset.manifest?.files.some((file) => file.path === path), 404, "FILE_NOT_FOUND", `文件 ${path} 不存在`);
+    const root = resolve(join(this.datasetRoot, id));
+    const filePath = resolve(join(root, path));
+    invariant(filePath.startsWith(`${root}/`), 400, "INVALID_FILE_PATH", "文件路径无效");
+    return filePath;
+  }
+
+  async scan(root) {
+    return scanDatasetDirectory(root);
+  }
+}

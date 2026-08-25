@@ -32,8 +32,8 @@ const serveStatic = (root, request, response) => {
   createReadStream(filePath).pipe(response);
 };
 
-export const createAppServer = ({ root, service, auth }) => {
-  const handleApi = createApiHandler(service, auth);
+export const createAppServer = ({ root, service, auth, storage }) => {
+  const handleApi = createApiHandler(service, auth, storage);
   return createServer((request, response) => {
     void handleApi(request, response)
       .then((handled) => {

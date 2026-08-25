@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { createHTStation } from "../server.mjs";
+import { requireJobStationAccess } from "../server/api.mjs";
 
 const withStation = async (callback) => {
   const directory = await mkdtemp(join(tmpdir(), "htstation-auth-"));
@@ -24,6 +25,7 @@ test("个人账户登录后由服务端会话识别用户", async () => withStat
   const session = await auth.login("operator", "htstation");
   assert.equal(session.user.username, "operator");
   assert.equal(session.user.role, "operator");
+  assert.equal(session.user.assignedStationId, "ST-01");
   assert.deepEqual(auth.requireUser(session.token), session.user);
 
   await assert.rejects(
@@ -44,6 +46,16 @@ test("viewer 为只读角色，不能获得操作权限", async () => withStatio
     () => auth.requireRole(session.user, ["admin", "operator"]),
     (error) => error.code === "FORBIDDEN" && error.status === 403,
   );
+}));
+
+test("普通操作员只能停止和上报绑定工位上的任务", async () => withStation(async ({ auth }) => {
+  const operator = (await auth.login("operator", "htstation")).user;
+  assert.doesNotThrow(() => requireJobStationAccess(operator, { stationId: "ST-01" }));
+  assert.throws(
+    () => requireJobStationAccess(operator, { stationId: "ST-02" }),
+    (error) => error.code === "STATION_BINDING_MISMATCH" && error.status === 403,
+  );
+  assert.doesNotThrow(() => requireJobStationAccess({ ...operator, role: "admin", assignedStationId: null }, { stationId: "ST-02" }));
 }));
 
 test("工位以固定 ID 和独立 Agent Token 注册并发送心跳", async () => withStation(async ({ service }) => {

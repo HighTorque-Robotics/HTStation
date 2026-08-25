@@ -63,7 +63,10 @@ const state = {
   assetFilter: "all",
   assetSearch: "",
   assetDetailId: sessionStorage.getItem("htstation.asset") || "",
+  assetFiles: [],
+  assetUploading: false,
   currentUser: null,
+  boundStationId: "",
   apiOnline: false,
   previewEpisodeId: "",
 };
@@ -144,7 +147,7 @@ const taskPercent = (task) => task.progress?.percent ?? task.progress ?? 0;
 const taskOwner = (task) => task.requestedBy || task.owner || "operator";
 const taskStartedAt = (task) => task.startedAt ? new Date(task.startedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }) : "待启动";
 
-const renderActiveTask = (task) => {
+const renderActiveTask = (task, { embedded = false } = {}) => {
   if (!task) {
     return `
       <div class="panel-heading"><div><span class="idle-dot"></span><span>任务待命</span></div><button class="ghost-button" data-open-task>${icon("plus")}创建任务</button></div>
@@ -152,13 +155,21 @@ const renderActiveTask = (task) => {
     `;
   }
 
-  return `
-    <div class="panel-heading"><div><span class="live-dot"></span><span>正在执行</span></div><button class="ghost-button">任务详情${icon("chevron")}</button></div>
+  const wrapper = embedded ? "article" : "div";
+  return `<${wrapper} class="active-task-card">${embedded ? "" : `<div class="panel-heading"><div><span class="live-dot"></span><span>正在执行</span></div><button class="ghost-button">任务详情${icon("chevron")}</button></div>`}
     <div class="task-title"><span class="task-symbol">${icon("radio")}</span><div><small>${escapeHtml(task.id)}</small><h2>${escapeHtml(task.name)}</h2><p>${escapeHtml(taskSource(task))} · ${escapeHtml(taskScene(task))}</p></div><span class="running-badge">${task.status === "stopping" ? "停止中" : task.status === "preparing" ? "准备中" : "运行中"}</span></div>
     <div class="progress-copy"><span>采集进度</span><strong>${taskCompleted(task)} / ${taskTarget(task)} 条</strong></div>
     <div class="progress-track"><i style="width:${taskPercent(task)}%"></i></div>
     <div class="task-stats"><div><small>当前工位</small><strong>${escapeHtml(task.stationId)}</strong></div><div><small>任务负责人</small><strong>${escapeHtml(taskOwner(task))}</strong></div><div><small>启动时间</small><strong>${escapeHtml(taskStartedAt(task))}</strong></div><div><small>成功率</small><strong>${taskCompleted(task) ? "模拟" : "--"}</strong></div></div>
     <div class="task-foot"><span>${icon("activity")} ${task.status === "preparing" ? "正在准备 RoboTwin 运行环境" : "服务端已同步任务状态"}</span><button class="danger-button" id="stop-task" data-task-id="${escapeHtml(task.id)}" ${task.status === "stopping" ? "disabled" : ""}>停止任务</button></div>
+  </${wrapper}>`;
+};
+
+const renderActiveTasks = (tasks) => {
+  if (!tasks.length) return renderActiveTask(null);
+  return `
+    <div class="panel-heading"><div><span class="live-dot"></span><span>正在执行</span><small>${tasks.length} 个工位任务同步中</small></div><button class="ghost-button" data-open-task>${icon("plus")}创建任务</button></div>
+    <div class="active-task-list">${tasks.map((task) => renderActiveTask(task, { embedded: true })).join("")}</div>
   `;
 };
 
@@ -266,6 +277,36 @@ const formatCapacity = (bytes) => {
   return `${value}B`;
 };
 const formatDuration = (seconds) => seconds ? `${Number(seconds).toFixed(1)}s` : "--";
+const datasetFileUrl = (datasetId, path) => `/api/v1/datasets/${encodeURIComponent(datasetId)}/files/${encodeURIComponent(path)}`;
+
+const uploadDatasetFiles = async (fileList) => {
+  const files = [...fileList]
+    .map((file) => ({ file, fullPath: file.webkitRelativePath || file.name }))
+    .filter(({ fullPath }) => !fullPath.split("/").includes(".cache"));
+  if (!files.length) throw new Error("没有可上传的正式数据文件");
+  const firstRoot = files[0].fullPath.includes("/") ? files[0].fullPath.split("/")[0] : "";
+  const manifestFiles = files.map(({ file, fullPath }) => ({
+    path: firstRoot ? fullPath.slice(firstRoot.length + 1) : fullPath,
+    sizeBytes: file.size,
+    sha256: "",
+    file,
+  }));
+  const upload = await api.createUpload({
+    stationId: state.selectedStationId || state.boundStationId || "",
+    name: firstRoot || "浏览器上传数据集",
+    manifest: { sourceName: firstRoot || "browser-upload", files: manifestFiles.map(({ file, ...item }) => item) },
+  });
+  for (let index = 0; index < manifestFiles.length; index += 1) {
+    const item = manifestFiles[index];
+    showToast(`正在上传 ${index + 1}/${manifestFiles.length}：${item.path}`);
+    await api.uploadFile(upload.id, item.path, item.file);
+  }
+  const dataset = await api.completeUpload(upload.id);
+  state.assetDetailId = dataset.id;
+  state.assetFiles = dataset.manifest?.files || [];
+  await refreshData({ silent: true });
+  return dataset;
+};
 
 const renderAssetManagementPage = () => {
   const datasets = state.datasets || [];
@@ -282,7 +323,11 @@ const renderAssetManagementPage = () => {
   });
   const selected = datasets.find((dataset) => dataset.id === state.assetDetailId) || filteredDatasets[0] || datasets[0];
   const selectedEpisodes = selected ? episodes.filter((episode) => episode.datasetId === selected.id) : [];
-  const selectedSize = selectedEpisodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
+  const selectedFiles = selected ? (state.assetFiles.length && state.assetDetailId === selected.id ? state.assetFiles : selected.manifest?.files || []) : [];
+  const selectedSize = selectedFiles.length
+    ? selectedFiles.reduce((sum, file) => sum + (Number(file.sizeBytes) || 0), 0)
+    : selectedEpisodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
+  const selectedOwner = selected?.requestedByName || selected?.requestedBy || "--";
   const filters = [
     ["all", "全部", datasets.length],
     ["ready", "已就绪", readyCount],
@@ -292,8 +337,8 @@ const renderAssetManagementPage = () => {
 
   return `
     <div class="page-heading asset-page-heading">
-      <div><span class="eyebrow">DATA ASSETS</span><h1>数据资产</h1><p>统一查看采集数据集、轨迹数量和当前处理状态。</p></div>
-      <button class="ghost-button" id="refresh-assets">${icon("activity")}刷新数据</button>
+      <div><span class="eyebrow">DATA ASSETS</span><h1>数据资产</h1><p>统一查看采集数据集、文件、轨迹和当前处理状态。</p></div>
+      <div class="asset-actions">${["admin", "operator"].includes(state.currentUser?.role) ? `<button class="primary-button" id="upload-dataset" ${state.assetUploading ? "disabled" : ""}>${icon("plus")}上传数据集</button><input id="dataset-upload-input" type="file" webkitdirectory multiple hidden />` : ""}<button class="ghost-button" id="refresh-assets">${icon("activity")}刷新数据</button></div>
     </div>
 
     <section class="metrics asset-overview" aria-label="数据资产概览">
@@ -313,7 +358,9 @@ const renderAssetManagementPage = () => {
             const size = datasetEpisodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
             return `<button class="asset-row ${selected?.id === dataset.id ? "selected" : ""}" data-asset-detail="${escapeHtml(dataset.id)}">
               <span class="asset-row-icon ${assetStatusClass(dataset.status)}">${icon("database")}</span>
-              <span class="asset-row-main"><strong>${escapeHtml(dataset.name)}</strong><small>${escapeHtml(dataset.id)} · ${escapeHtml(dataset.stationId)} · ${escapeHtml(dataset.taskName || "RoboTwin")}</small></span>
+              <span class="asset-row-main"><strong>${escapeHtml(dataset.name)}</strong><small>${escapeHtml(dataset.id)} · ${escapeHtml(dataset.taskName || "RoboTwin")}</small></span>
+              <span class="asset-row-owner"><small>采集人</small><strong>${escapeHtml(dataset.requestedByName || dataset.requestedBy || "--")}</strong></span>
+              <span class="asset-row-station"><small>工位</small><strong>${escapeHtml(dataset.stationId || "--")}</strong></span>
               <span class="asset-row-count"><strong>${dataset.episodeCount || datasetEpisodes.length}</strong><small>轨迹</small></span>
               <span class="asset-row-size"><strong>${formatBytes(size)}</strong><small>${escapeHtml(dataset.provider || "local")}</small></span>
               <span class="asset-status ${assetStatusClass(dataset.status)}">${assetStatusLabel(dataset.status)}</span>
@@ -326,11 +373,13 @@ const renderAssetManagementPage = () => {
       <section class="panel asset-detail-panel">
         <div class="panel-heading"><div><span>数据集详情</span><small>${selected ? escapeHtml(selected.id) : "未选择"}</small></div>${selected ? `<span class="asset-status ${assetStatusClass(selected.status)}">${assetStatusLabel(selected.status)}</span>` : ""}</div>
         ${selected ? `<div class="asset-detail-body">
-          <div class="asset-detail-title"><span class="asset-detail-icon ${assetStatusClass(selected.status)}">${icon("database")}</span><div><h2>${escapeHtml(selected.name)}</h2><p>${escapeHtml(selected.provider || "RoboTwin")} · ${escapeHtml(selected.stationId)}</p></div></div>
-          <div class="asset-detail-grid"><div><small>所属任务</small><strong>${escapeHtml(selected.jobId || "--")}</strong></div><div><small>采集场景</small><strong>${escapeHtml(selected.taskName || "--")}</strong></div><div><small>任务配置</small><strong>${escapeHtml(selected.taskConfig || "--")}</strong></div><div><small>轨迹数量</small><strong>${selected.episodeCount || selectedEpisodes.length}</strong></div><div><small>存储后端</small><strong>${escapeHtml(selected.storage?.backend || "local")}</strong></div><div><small>数据大小</small><strong>${formatBytes(selectedSize)}</strong></div></div>
+          <div class="asset-detail-title"><span class="asset-detail-icon ${assetStatusClass(selected.status)}">${icon("database")}</span><div><h2>${escapeHtml(selected.name)}</h2><p>${escapeHtml(selected.provider || "RoboTwin")} · ${escapeHtml(selected.taskName || "--")}</p></div></div>
+          <div class="asset-detail-grid"><div><small>采集人</small><strong>${escapeHtml(selectedOwner)}</strong></div><div><small>采集工位</small><strong>${escapeHtml(selected.stationId || "--")}</strong></div><div><small>所属任务</small><strong>${escapeHtml(selected.jobId || "--")}</strong></div><div><small>采集场景</small><strong>${escapeHtml(selected.taskName || "--")}</strong></div><div><small>任务配置</small><strong>${escapeHtml(selected.taskConfig || "--")}</strong></div><div><small>轨迹数量</small><strong>${selected.episodeCount || selectedEpisodes.length}</strong></div><div><small>存储后端</small><strong>${escapeHtml(selected.storage?.backend || "local")}</strong></div><div><small>数据大小</small><strong>${formatBytes(selectedSize)}</strong></div></div>
+          <div class="asset-files-heading"><span>数据文件</span><small>${selectedFiles.length} 个</small></div>
+          <div class="asset-file-list">${selectedFiles.length ? selectedFiles.map((file) => `<div class="asset-file-row"><span>${icon("archive")}</span><div><strong>${escapeHtml(file.path)}</strong><small>${formatBytes(file.sizeBytes)} · SHA-256 ${escapeHtml(file.sha256 || "服务端校验")}</small></div><a class="table-action" href="${datasetFileUrl(selected.id, file.path)}" download>下载</a></div>`).join("") : `<div class="asset-file-empty">该数据集暂无文件清单。</div>`}</div>
           <div class="asset-episodes-heading"><span>包含轨迹</span><small>${selectedEpisodes.length} 条</small></div>
           <div class="asset-episodes">${selectedEpisodes.length ? selectedEpisodes.slice(0, 8).map((episode) => `<div class="asset-episode-row"><span>${icon("layers")}</span><div><strong>${escapeHtml(episode.id)}</strong><small>${episode.frames || 0} 帧 · ${formatDuration(episode.durationSeconds)} · ${formatBytes(episode.sizeBytes)}</small></div><span class="quality ${episode.quality === "passed" ? "passed" : "pending"}">${episode.quality === "passed" ? "通过" : "待检查"}</span></div>`).join("") : `<div class="asset-episode-empty">当前数据集还没有登记轨迹。</div>`}</div>
-          <div class="asset-detail-note">${icon("activity")}当前为 Prototype 数据资产视图，真实 HDF5、_traj_data 和文件校验将在接入 RoboTwin 后补齐。</div>
+          <div class="asset-detail-note">${icon("activity")}文件上传、目录扫描和校验链路已可用；真实 RoboTwin 任务完成后的 Agent 自动关联仍待接入。</div>
         </div>` : `<div class="asset-empty"><span>${icon("database")}</span><h2>暂无数据集</h2><p>完成一次采集后，数据集会显示在这里。</p></div>`}
       </section>
     </div>
@@ -350,10 +399,11 @@ const renderTrajectories = () => state.episodes.map((trajectory) => `
 `).join("");
 
 const renderApp = () => {
-  const runningTask = state.jobs.find((job) => activeJobStatuses.has(job.status));
   const selectedStation = state.stations.find((station) => station.id === state.selectedStationId);
   const onlineStations = state.stations.filter((station) => stationStatus(station) !== "offline").length;
   const activeJobs = state.jobs.filter((job) => activeJobStatuses.has(job.status)).length;
+  const canSelectStation = state.currentUser?.role === "admin";
+  const stationLabelText = selectedStation ? `${selectedStation.name} · ${selectedStation.id}` : "未绑定工位";
   const storage = state.system.storage;
   const storageUsedPercent = Number.isFinite(Number(storage?.usedPercent)) ? Math.max(0, Math.min(100, Number(storage.usedPercent))) : 0;
   const storageTone = storage?.critical ? "critical" : storage?.warning ? "warning" : "";
@@ -385,7 +435,7 @@ const renderApp = () => {
           <div class="breadcrumb"><span>${state.currentView === "stations" ? "系统" : state.currentView === "datasets" ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : "仿真采集"}</strong></div>
           <div class="top-actions">
             <span class="network-state">${icon("wifi")}${state.apiOnline ? "服务端在线" : "演示数据"}</span>
-            <button class="station-switch" id="station-switch">${icon("monitor")}<span>${selectedStation ? `${selectedStation.name} · ${selectedStation.id}` : "选择当前工位"}</span>${icon("chevron")}</button>
+            <button class="station-switch ${canSelectStation ? "" : "locked"}" id="station-switch" ${canSelectStation ? "" : "disabled title=\"普通操作员使用绑定工位\""}>${icon("monitor")}<span>${stationLabelText}</span>${canSelectStation ? icon("chevron") : icon("archive")}</button>
             <button class="avatar" id="account-button" title="${state.currentUser ? `${escapeHtml(state.currentUser.displayName)} · 退出登录` : "账户"}">${escapeHtml(accountInitials(state.currentUser))}</button>
           </div>
         </header>
@@ -407,7 +457,7 @@ const renderApp = () => {
           </section>
 
           <div class="content-grid">
-            <section class="panel task-panel" id="active-task-panel">${renderActiveTask(runningTask)}</section>
+            <section class="panel task-panel" id="active-task-panel">${renderActiveTasks(state.jobs.filter((job) => activeJobStatuses.has(job.status)))}</section>
 
             <section class="panel health-panel">
               <div class="panel-heading"><div><span>工位运行状态</span></div><button class="icon-button" id="open-stations">${icon("grid")}</button></div>
@@ -455,7 +505,7 @@ const renderApp = () => {
         <header><div><span class="eyebrow">NEW COLLECTION</span><h2>新建仿真采集任务</h2><p>配置 RoboTwin 场景与采集数量，首版使用模拟进程。</p></div><button class="modal-close" data-close="task-modal">${icon("x")}</button></header>
         <form id="task-form">
           <label><span>任务名称</span><input name="name" value="抓取药瓶并放置到托盘" required /></label>
-          <div class="form-row"><label><span>采集方式</span><select name="source"><option>RoboTwin 仿真采集</option><option disabled>Panthera 摇操采集（后续）</option></select></label><label><span>执行工位</span><select name="station">${state.stations.filter((station) => stationStatus(station) !== "offline").map((station) => `<option value="${station.id}" ${state.selectedStationId === station.id ? "selected" : ""}>${station.name} · ${station.id}</option>`).join("")}</select></label></div>
+          <div class="form-row"><label><span>采集方式</span><select name="source"><option>RoboTwin 仿真采集</option><option disabled>Panthera 摇操采集（后续）</option></select></label><label><span>执行工位</span><select name="station" ${canSelectStation ? "" : "disabled"}>${state.stations.filter((station) => stationStatus(station) !== "offline" && (canSelectStation || station.id === state.boundStationId)).map((station) => `<option value="${station.id}" ${state.selectedStationId === station.id ? "selected" : ""}>${station.name} · ${station.id}</option>`).join("")}</select>${canSelectStation ? "" : `<input type="hidden" name="station" value="${escapeHtml(state.boundStationId)}" />`}<small class="field-note">${canSelectStation ? "管理员可调度其他工位" : `当前账户绑定：${escapeHtml(state.boundStationId || "未绑定")}`}</small></label></div>
           <label><span>仿真场景</span><select name="scene">${(state.catalog.collection?.tasks || []).map((task) => `<option value="${escapeHtml(task.taskName)}">${escapeHtml(task.taskName)} · ${escapeHtml(task.label || "")}</option>`).join("")}</select></label>
           <label><span>任务配置</span><select name="taskConfig">${(state.catalog.collection?.tasks || []).flatMap((task) => (task.configs || []).map((config) => `<option value="${escapeHtml(config)}">${escapeHtml(config)}</option>`)).join("")}</select></label>
           <div class="form-row"><label><span>目标轨迹数</span><input name="target" type="number" min="1" max="1000" value="50" /></label><label><span>GPU 编号</span><input name="gpuId" type="number" min="0" max="15" value="0" /></label></div>
@@ -536,6 +586,7 @@ const refreshData = async ({ silent = false } = {}) => {
     state.apiOnline = false;
     if (error instanceof ApiError && error.code === "AUTH_REQUIRED") {
       state.currentUser = null;
+      state.boundStationId = "";
       state.selectedStationId = "";
       sessionStorage.removeItem("htstation.auth");
       sessionStorage.removeItem("htstation.user");
@@ -552,8 +603,8 @@ const refreshData = async ({ silent = false } = {}) => {
 
 const openTaskForm = () => {
   if (!state.selectedStationId) {
-    openModal("station-modal");
-    showToast("请先选择本次操作工位");
+    if (state.currentUser?.role === "admin") openModal("station-modal");
+    showToast(state.currentUser?.role === "operator" ? "当前操作员尚未绑定工位" : "请先选择执行工位");
     return;
   }
   openModal("task-modal");
@@ -569,6 +620,11 @@ const bindInteractions = () => {
     try {
       const session = await api.login(String(formData.get("username") || ""), String(formData.get("password") || ""));
       state.currentUser = session.user;
+      state.boundStationId = session.user.assignedStationId || "";
+      if (state.currentUser.role === "operator") {
+        state.selectedStationId = state.boundStationId;
+        sessionStorage.setItem("htstation.station", state.selectedStationId);
+      }
       sessionStorage.setItem("htstation.auth", "true");
       sessionStorage.setItem("htstation.user", session.user.username);
       renderAndBind();
@@ -588,6 +644,7 @@ const bindInteractions = () => {
       // 即使服务端暂时不可用，也清理本地界面状态，避免误以为仍在登录。
     }
     state.currentUser = null;
+    state.boundStationId = "";
     state.selectedStationId = "";
     sessionStorage.removeItem("htstation.auth");
     sessionStorage.removeItem("htstation.user");
@@ -596,11 +653,21 @@ const bindInteractions = () => {
   });
 
   document.querySelectorAll("#station-switch, #open-stations").forEach((button) => {
-    button.addEventListener("click", () => openModal("station-modal"));
+    button.addEventListener("click", () => {
+      if (state.currentUser?.role !== "admin") {
+        showToast(`普通操作员使用绑定工位 ${state.boundStationId || "未绑定"}`);
+        return;
+      }
+      openModal("station-modal");
+    });
   });
 
   document.querySelectorAll("[data-select-station]").forEach((button) => {
     button.addEventListener("click", () => {
+      if (state.currentUser?.role !== "admin") {
+        showToast(`普通操作员不能切换工位，当前绑定 ${state.boundStationId || "未绑定"}`);
+        return;
+      }
       state.selectedStationId = button.dataset.selectStation;
       sessionStorage.setItem("htstation.station", state.selectedStationId);
       const selectedStation = state.stations.find((station) => station.id === state.selectedStationId);
@@ -615,8 +682,10 @@ const bindInteractions = () => {
   document.querySelectorAll("[data-station-detail]").forEach((button) => {
     button.addEventListener("click", () => {
       state.stationDetailId = button.dataset.stationDetail;
-      sessionStorage.setItem("htstation.station", state.stationDetailId);
-      state.selectedStationId = state.stationDetailId;
+      if (state.currentUser?.role === "admin") {
+        sessionStorage.setItem("htstation.station", state.stationDetailId);
+        state.selectedStationId = state.stationDetailId;
+      }
       renderAndBind();
     });
   });
@@ -630,8 +699,14 @@ const bindInteractions = () => {
   document.querySelectorAll("[data-asset-detail]").forEach((button) => {
     button.addEventListener("click", () => {
       state.assetDetailId = button.dataset.assetDetail || "";
+      state.assetFiles = [];
       sessionStorage.setItem("htstation.asset", state.assetDetailId);
       renderAndBind();
+      void api.getDatasetFiles(state.assetDetailId).then((files) => {
+        if (state.assetDetailId !== button.dataset.assetDetail) return;
+        state.assetFiles = files;
+        renderAndBind();
+      }).catch(() => {});
     });
   });
 
@@ -654,6 +729,24 @@ const bindInteractions = () => {
     event.currentTarget.disabled = true;
     await refreshData({ silent: true });
     showToast("数据资产已刷新");
+  });
+
+  document.querySelector("#upload-dataset")?.addEventListener("click", () => document.querySelector("#dataset-upload-input")?.click());
+  document.querySelector("#dataset-upload-input")?.addEventListener("change", async (event) => {
+    const input = event.currentTarget;
+    if (!input.files?.length) return;
+    state.assetUploading = true;
+    renderAndBind();
+    try {
+      await uploadDatasetFiles(input.files);
+      showToast("数据集上传、校验并登记成功");
+    } catch (error) {
+      showToast(`数据集上传失败：${error.message}`);
+    } finally {
+      state.assetUploading = false;
+      input.value = "";
+      renderAndBind();
+    }
   });
 
   document.querySelectorAll("[data-close]").forEach((button) => {
@@ -709,16 +802,18 @@ const bindInteractions = () => {
     }
   });
 
-  document.querySelector("#stop-task")?.addEventListener("click", async (event) => {
-    const taskId = event.currentTarget.dataset.taskId;
-    event.currentTarget.disabled = true;
-    try {
-      await api.stopJob(taskId);
-      await refreshData({ silent: true });
-      showToast(`${taskId} 已请求停止`);
-    } catch (error) {
-      showToast(`停止任务失败：${error.message}`);
-    }
+  document.querySelectorAll(".danger-button[data-task-id]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      const taskId = event.currentTarget.dataset.taskId;
+      event.currentTarget.disabled = true;
+      try {
+        await api.stopJob(taskId);
+        await refreshData({ silent: true });
+        showToast(`${taskId} 已请求停止`);
+      } catch (error) {
+        showToast(`停止任务失败：${error.message}`);
+      }
+    });
   });
 
   document.querySelectorAll("[data-preview]").forEach((button) => {
@@ -785,6 +880,11 @@ const restoreSession = async () => {
   try {
     const session = await api.getCurrentUser();
     state.currentUser = session.user;
+    state.boundStationId = session.user.assignedStationId || "";
+    if (state.currentUser.role === "operator") {
+      state.selectedStationId = state.boundStationId;
+      sessionStorage.setItem("htstation.station", state.selectedStationId);
+    }
     sessionStorage.setItem("htstation.user", session.user.username);
     renderAndBind();
     await refreshData({ silent: true });
@@ -793,6 +893,7 @@ const restoreSession = async () => {
     sessionStorage.removeItem("htstation.auth");
     sessionStorage.removeItem("htstation.user");
     sessionStorage.removeItem("htstation.station");
+    state.boundStationId = "";
     state.selectedStationId = "";
     renderAndBind();
   }

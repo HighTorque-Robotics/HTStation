@@ -1,4 +1,7 @@
 import { ServiceError, invariant } from "./errors.mjs";
+import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
+import { extname } from "node:path";
 
 const maxBodyBytes = 1024 * 1024;
 const sessionCookieName = "htstation_session";
@@ -12,6 +15,24 @@ const sendJson = (response, status, payload, headers = {}) => {
     ...headers,
   });
   response.end(body);
+};
+
+const contentTypes = {
+  ".json": "application/json; charset=utf-8",
+  ".hdf5": "application/x-hdf5",
+  ".pkl": "application/octet-stream",
+  ".mp4": "video/mp4",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+const sendFile = async (response, filePath) => {
+  const fileStat = await stat(filePath);
+  response.writeHead(200, {
+    "Cache-Control": "no-store",
+    "Content-Length": fileStat.size,
+    "Content-Type": contentTypes[extname(filePath).toLowerCase()] || "application/octet-stream",
+  });
+  createReadStream(filePath).pipe(response);
 };
 
 const readJson = async (request) => {
@@ -65,7 +86,18 @@ const routeNotFound = () => {
   throw new ServiceError(404, "ROUTE_NOT_FOUND", "接口不存在");
 };
 
-export const createApiHandler = (service, auth) => async (request, response) => {
+export const requireJobStationAccess = (user, job) => {
+  if (user.role !== "operator") return;
+  invariant(user.assignedStationId, 403, "STATION_NOT_BOUND", "当前操作员尚未绑定工位");
+  invariant(
+    job.stationId === user.assignedStationId,
+    403,
+    "STATION_BINDING_MISMATCH",
+    `普通操作员只能操作绑定工位 ${user.assignedStationId} 上的任务`,
+  );
+};
+
+export const createApiHandler = (service, auth, storage) => async (request, response) => {
   const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
   if (!url.pathname.startsWith("/api/")) return false;
 
@@ -117,7 +149,9 @@ export const createApiHandler = (service, auth) => async (request, response) => 
       return true;
     }
 
-    const user = auth.requireUser(sessionTokenFrom(request));
+    let user = auth.authenticate(sessionTokenFrom(request));
+    const agentStation = storage?.authenticateAgentStation(agentTokenFrom(request));
+    if (!user && !agentStation) user = auth.requireUser(sessionTokenFrom(request));
 
     if (request.method === "GET" && resource === "system" && segments[3] === "storage" && segments.length === 4) {
       sendJson(response, 200, { data: await service.getSystemStorage() });
@@ -146,6 +180,50 @@ export const createApiHandler = (service, auth) => async (request, response) => 
       return true;
     }
 
+    if (resource === "uploads") {
+      if (request.method === "POST" && segments.length === 3) {
+        const body = await readJson(request);
+        if (user) {
+          auth.requireRole(user, ["admin", "operator"]);
+        } else {
+          invariant(body.stationId === agentStation.id, 403, "STATION_BINDING_MISMATCH", "Agent 只能为自身工位创建上传会话");
+        }
+        const upload = await storage.createUpload(body, user?.username || `agent:${agentStation.id}`);
+        sendJson(response, 201, { data: upload });
+        return true;
+      }
+      if (request.method === "GET" && segments.length === 4) {
+        invariant(user || agentStation, 401, "AUTH_REQUIRED", "请先登录或提供 Agent 凭证");
+        sendJson(response, 200, { data: storage.getUpload(segments[3]) });
+        return true;
+      }
+      if (request.method === "PUT" && segments[4] === "files" && segments.length >= 6) {
+        if (user) auth.requireRole(user, ["admin", "operator"]);
+        const upload = storage.getUpload(segments[3]);
+        invariant(user || upload.stationId === agentStation.id, 403, "STATION_BINDING_MISMATCH", "Agent 只能上传自身工位的数据");
+        const file = await storage.writeUploadFile(segments[3], segments.slice(5).join("/"), request);
+        sendJson(response, 200, { data: file });
+        return true;
+      }
+      if (request.method === "POST" && segments[4] === "complete" && segments.length === 5) {
+        if (user) auth.requireRole(user, ["admin", "operator"]);
+        const upload = storage.getUpload(segments[3]);
+        invariant(user || upload.stationId === agentStation.id, 403, "STATION_BINDING_MISMATCH", "Agent 只能完成自身工位的数据上传");
+        const dataset = await storage.completeUpload(segments[3]);
+        sendJson(response, 200, { data: dataset });
+        return true;
+      }
+    }
+
+    if (resource === "datasets" && request.method === "GET" && segments[3] && segments[4] === "files") {
+      if (segments.length === 5) {
+        sendJson(response, 200, { data: storage.listDatasetFiles(segments[3]) });
+        return true;
+      }
+      await sendFile(response, storage.datasetFilePath(segments[3], segments.slice(5).join("/")));
+      return true;
+    }
+
     if (resource === "jobs" && segments.length === 3) {
       if (request.method === "GET") {
         const filters = queryFilters(url, ["stationId", "status", "kind"]);
@@ -156,6 +234,10 @@ export const createApiHandler = (service, auth) => async (request, response) => 
         auth.requireRole(user, ["admin", "operator"]);
         const body = await readJson(request);
         invariant(body.kind === "robotwin.collection", 400, "UNSUPPORTED_JOB_KIND", "当前只支持 robotwin.collection 任务");
+        if (user.role === "operator") {
+          invariant(user.assignedStationId, 403, "STATION_NOT_BOUND", "当前操作员尚未绑定工位");
+          invariant(body.stationId === user.assignedStationId, 403, "STATION_BINDING_MISMATCH", `普通操作员只能在绑定工位 ${user.assignedStationId} 上创建任务`);
+        }
         const job = await service.createCollection(body, user.username);
         sendJson(response, 202, { data: job });
         return true;
@@ -169,15 +251,19 @@ export const createApiHandler = (service, auth) => async (request, response) => 
 
     if (request.method === "POST" && resource === "jobs" && segments[4] === "stop" && segments.length === 5) {
       auth.requireRole(user, ["admin", "operator"]);
-      const job = await service.stopJob(segments[3]);
-      sendJson(response, 202, { data: job });
+      const job = service.getJob(segments[3]);
+      requireJobStationAccess(user, job);
+      const stoppedJob = await service.stopJob(segments[3]);
+      sendJson(response, 202, { data: stoppedJob });
       return true;
     }
 
     if (request.method === "POST" && resource === "jobs" && segments[4] === "events" && segments.length === 5) {
       auth.requireRole(user, ["admin", "operator"]);
-      const job = await service.reportJobEvent(segments[3], await readJson(request));
-      sendJson(response, 200, { data: job });
+      const job = service.getJob(segments[3]);
+      requireJobStationAccess(user, job);
+      const updatedJob = await service.reportJobEvent(segments[3], await readJson(request));
+      sendJson(response, 200, { data: updatedJob });
       return true;
     }
 
@@ -195,7 +281,12 @@ export const createApiHandler = (service, auth) => async (request, response) => 
 
     if (request.method === "POST" && resource === "replays" && segments.length === 3) {
       auth.requireRole(user, ["admin", "operator"]);
-      const replay = await service.createReplay(await readJson(request), user.username);
+      const body = await readJson(request);
+      if (user.role === "operator") {
+        invariant(user.assignedStationId, 403, "STATION_NOT_BOUND", "当前操作员尚未绑定工位");
+        invariant(body.stationId === user.assignedStationId, 403, "STATION_BINDING_MISMATCH", `普通操作员只能在绑定工位 ${user.assignedStationId} 上回放`);
+      }
+      const replay = await service.createReplay(body, user.username);
       sendJson(response, 202, { data: replay });
       return true;
     }

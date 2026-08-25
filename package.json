@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "node server.mjs",
-    "check": "node --check src/app.js && node --check src/api.js && node --check server.mjs",
+    "agent": "node agent/agent.mjs",
+    "start:all": "node scripts/start-all.mjs",
+    "check": "node --check src/app.js && node --check src/api.js && node --check server.mjs && node --check server/data-service.mjs && node --check agent/agent.mjs && node --check agent/uploader.mjs && node --check scripts/start-all.mjs",
     "test": "node --test tests/*.test.mjs"
   }
 }

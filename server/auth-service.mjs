@@ -21,6 +21,7 @@ const publicUser = (user) => ({
   username: user.username,
   displayName: user.displayName,
   role: user.role,
+  assignedStationId: user.assignedStationId || null,
 });
 
 const defaultUsers = () => [
@@ -29,6 +30,7 @@ const defaultUsers = () => [
     username: "operator",
     displayName: "采集操作员",
     role: "operator",
+    assignedStationId: "ST-01",
     passwordHash: hashPassword("htstation"),
     active: true,
   },
@@ -37,6 +39,7 @@ const defaultUsers = () => [
     username: "admin",
     displayName: "平台管理员",
     role: "admin",
+    assignedStationId: null,
     passwordHash: hashPassword("htstation-admin"),
     active: true,
   },
@@ -45,6 +48,7 @@ const defaultUsers = () => [
     username: "viewer",
     displayName: "只读用户",
     role: "viewer",
+    assignedStationId: null,
     passwordHash: hashPassword("htstation-viewer"),
     active: true,
   },
@@ -63,9 +67,14 @@ export class AuthService {
     const snapshot = this.store.snapshot();
     const hasUsers = Array.isArray(snapshot.users) && snapshot.users.length > 0;
     const hasLegacyStations = snapshot.stations?.some((station) => !station.agentTokenHash);
-    if (hasUsers && !hasLegacyStations) return snapshot.users.length;
+    const hasLegacyUserBindings = snapshot.users?.some((user) => user.role === "operator" && !user.assignedStationId);
+    if (hasUsers && !hasLegacyStations && !hasLegacyUserBindings) return snapshot.users.length;
     return this.store.transaction((draft) => {
       if (!Array.isArray(draft.users) || draft.users.length === 0) draft.users = defaultUsers();
+      draft.users.forEach((user) => {
+        if (user.assignedStationId !== undefined) return;
+        user.assignedStationId = user.role === "operator" ? "ST-01" : null;
+      });
       draft.stations?.forEach((station) => {
         if (station.agentTokenHash) return;
         const developmentToken = `demo-${station.id.toLowerCase()}-agent-token`;

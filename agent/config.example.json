@@ -1,0 +1,7 @@
+{
+  "serverUrl": "http://127.0.0.1:4173",
+  "stationId": "ST-01",
+  "agentToken": "replace-with-real-agent-token",
+  "intervalMs": 5000,
+  "capabilities": ["robotwin.collection", "robotwin.replay"]
+}

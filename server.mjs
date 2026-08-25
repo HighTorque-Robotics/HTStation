@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { createAppServer } from "./server/app.mjs";
 import { MockRoboTwinAdapter } from "./server/adapters/robotwin.mjs";
 import { AuthService } from "./server/auth-service.mjs";
+import { DataService } from "./server/data-service.mjs";
 import { JobService } from "./server/job-service.mjs";
 import { createInitialState, robotwinCatalog } from "./server/seed.mjs";
 import { JsonStore } from "./server/store.mjs";
@@ -24,15 +25,17 @@ export const createHTStation = async ({
   await auth.ensureDefaults();
   const adapter = new MockRoboTwinAdapter(adapterOptions);
   const systemInfo = new SystemInfo({ dataRoot });
+  const storage = new DataService({ store, dataRoot });
   const service = new JobService({ store, adapter, catalog: robotwinCatalog, systemInfo });
   if (recoverInterrupted) await service.recoverInterruptedJobs();
-  const server = createAppServer({ root, service, auth });
+  const server = createAppServer({ root, service, auth, storage });
 
   return {
     adapter,
     auth,
     server,
     service,
+    storage,
     store,
     async close() {
       await adapter.shutdown();

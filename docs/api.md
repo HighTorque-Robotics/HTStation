@@ -7,6 +7,11 @@ RoboTwin 适配器是模拟适配器，不会启动真实仿真进程；后续�
 除健康检查、登录和工位 Agent 心跳外，接口都要求浏览器持有服务端签发的
 `HttpOnly` 会话 Cookie。当前是局域网第一版身份实现，服务重启后会话失效。
 
+普通 `operator` 账号使用服务端返回的 `assignedStationId` 绑定工位，只能在该工位创建、
+停止和上报任务事件；`admin` 可以从非工位电脑登录，并选择、调度其他已注册工位。若
+operator 当前电脑没有匹配到已注册工位，仍可查看和监控，但不能创建任务。当前绑定字段
+是 Prototype 过渡方案，后续将由工位本地 Station Agent 凭证与浏览器会话共同确认。
+
 ## 登录与权限
 
 | 方法 | 路径 | 用途 |
@@ -23,6 +28,8 @@ RoboTwin 适配器是模拟适配器，不会启动真实仿真进程；后续�
 | `admin` | `htstation-admin` | 包含工位注册权限 |
 | `viewer` | `htstation-viewer` | 只读 |
 
+当前默认 `operator` 绑定 `ST-01`；`admin` 不绑定固定工位。
+
 这些凭证只用于内网原型验证，部署前必须通过环境初始化或企业身份系统替换。
 
 ## 基础接口
@@ -36,6 +43,35 @@ RoboTwin 适配器是模拟适配器，不会启动真实仿真进程；后续�
 | `GET` | `/api/v1/stations` | 工位状态、能力和当前任务 |
 | `POST` | `/api/v1/stations/register` | 管理员登记工位，返回一次性 Agent Token |
 | `POST` | `/api/v1/stations/:stationId/heartbeat` | 工位代理上报心跳 |
+
+以下 Agent 任务接口属于下一阶段规划，当前尚未实现：
+
+```text
+GET  /api/v1/agent/jobs/next
+POST /api/v1/agent/jobs/:jobId/accept
+POST /api/v1/agent/jobs/:jobId/events
+```
+
+Agent 将主动拉取目标任务，在本地启动 RoboTwin，并通过事件接口回报状态；浏览器不
+直接连接或启动工位电脑上的进程。
+
+## 数据集文件上传与下载
+
+当前已实现基于 manifest 的文件上传骨架。上传时必须排除 `.cache/`，保留
+`data/`、`instructions/`、`_traj_data/`、`video/`、`scene_info.json` 和 `seed.txt`。
+
+```text
+POST /api/v1/uploads
+PUT  /api/v1/uploads/:uploadId/files/:relativePath
+POST /api/v1/uploads/:uploadId/complete
+GET  /api/v1/uploads/:uploadId
+GET  /api/v1/datasets/:datasetId/files
+GET  /api/v1/datasets/:datasetId/files/:relativePath
+```
+
+服务端先将文件写入 `HTSTATION_DATA_ROOT/uploads/`，逐文件校验大小和 SHA-256，全部
+通过后再原子移动到 `HTSTATION_DATA_ROOT/datasets/`。浏览器可使用登录会话上传，Station
+Agent 可使用自身 Agent Token 上传；Agent 只能为自己的 stationId 创建和完成上传会话。
 
 `/api/v1/system/storage` 中的 `usedBytes`、`usedPercent` 只统计 `HTSTATION_DATA_ROOT` 目录；`filesystemUsedBytes`、`filesystemUsedPercent` 表示整个磁盘分区。页面展示 HTStation 自身用量，磁盘告警使用整个分区占用率。
 
