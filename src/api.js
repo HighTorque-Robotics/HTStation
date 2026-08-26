@@ -38,6 +38,7 @@ export const api = {
   getDatasets: () => request("/datasets"),
   getEpisodes: () => request("/episodes"),
   getDatasetFiles: (datasetId) => request(`/datasets/${encodeURIComponent(datasetId)}/files`),
+  getDatasetArchiveUrl: (datasetId) => `/api/v1/datasets/${encodeURIComponent(datasetId)}/archive`,
   getUpload: (uploadId) => request(`/uploads/${encodeURIComponent(uploadId)}`),
   createUpload: (body) => request("/uploads", json("POST", body)),
   uploadFile: (uploadId, relativePath, body) => request(`/uploads/${encodeURIComponent(uploadId)}/files/${encodeURIComponent(relativePath)}`, {

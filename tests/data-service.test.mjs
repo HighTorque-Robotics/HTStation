@@ -3,9 +3,13 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import test from "node:test";
 import { DataService, scanDatasetDirectory } from "../server/data-service.mjs";
 import { JsonStore } from "../server/store.mjs";
+
+const execFileAsync = promisify(execFile);
 
 test("扫描完整 RoboTwin 数据集并排除 .cache", async () => {
   const root = await mkdtemp(join(tmpdir(), "htstation-scan-"));
@@ -57,6 +61,9 @@ test("上传、校验、登记和读取完整数据集文件", async () => {
     assert.equal(dataset.episodeCount, 1);
     assert.equal(storage.listDatasetFiles(dataset.id).length, 3);
     assert.equal(await readFile(storage.datasetFilePath(dataset.id, "data/episode0.hdf5"), "utf8"), "hdf5-data");
+    const archive = await storage.createDatasetArchive(dataset.id);
+    const archiveListing = (await execFileAsync("unzip", ["-Z1", archive.path])).stdout.trim().split("\n").sort();
+    assert.deepEqual(archiveListing, ["data/episode0.hdf5", "scene_info.json", "video/episode0.mp4"]);
     assert.throws(() => storage.datasetFilePath(dataset.id, ".cache/ignored.bin"), (error) => error.code === "CACHE_FILE_EXCLUDED");
   } finally {
     await rm(root, { recursive: true, force: true });

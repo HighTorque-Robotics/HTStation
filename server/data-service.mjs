@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readdir, readFile, rename, stat } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, normalize, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { invariant } from "./errors.mjs";
@@ -198,6 +199,28 @@ export class DataService {
     const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
     return dataset.manifest?.files || [];
+  }
+
+  async createDatasetArchive(id) {
+    const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
+    invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
+    const root = resolve(join(this.datasetRoot, safeDatasetId(id)));
+    const files = dataset.manifest?.files || [];
+    invariant(files.length > 0, 409, "DATASET_FILES_EMPTY", "该数据集没有可下载文件");
+    await mkdir(join(this.dataRoot, "archives"), { recursive: true });
+    const archivePath = join(this.dataRoot, "archives", `${safeDatasetId(id)}.zip`);
+    await rm(archivePath, { force: true });
+    await new Promise((resolveArchive, rejectArchive) => {
+      const child = spawn("zip", ["-q", "-9", archivePath, "-@"], { cwd: root });
+      let stderr = "";
+      child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+      child.on("error", rejectArchive);
+      child.on("close", (code) => code === 0 ? resolveArchive() : rejectArchive(new Error(stderr || `zip 退出码 ${code}`)));
+      child.stdin.on("error", rejectArchive);
+      for (const file of files) child.stdin.write(`${file.path}\n`);
+      child.stdin.end();
+    });
+    return { path: archivePath, filename: `${dataset.name || id}.zip` };
   }
 
   datasetFilePath(id, relativePath) {

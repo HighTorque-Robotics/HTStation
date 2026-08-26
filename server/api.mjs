@@ -25,14 +25,19 @@ const contentTypes = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-const sendFile = async (response, filePath) => {
+const sendFile = async (response, filePath, { filename = null, removeAfter = false } = {}) => {
   const fileStat = await stat(filePath);
   response.writeHead(200, {
     "Cache-Control": "no-store",
     "Content-Length": fileStat.size,
     "Content-Type": contentTypes[extname(filePath).toLowerCase()] || "application/octet-stream",
+    ...(filename ? { "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}` } : {}),
   });
-  createReadStream(filePath).pipe(response);
+  const stream = createReadStream(filePath);
+  stream.on("close", async () => {
+    if (removeAfter) await import("node:fs/promises").then(({ rm }) => rm(filePath, { force: true }));
+  });
+  stream.pipe(response);
 };
 
 const readJson = async (request) => {
@@ -221,6 +226,12 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
         return true;
       }
       await sendFile(response, storage.datasetFilePath(segments[3], segments.slice(5).join("/")));
+      return true;
+    }
+
+    if (resource === "datasets" && request.method === "GET" && segments[3] && segments[4] === "archive" && segments.length === 5) {
+      const archive = await storage.createDatasetArchive(segments[3]);
+      await sendFile(response, archive.path, { filename: archive.filename, removeAfter: true });
       return true;
     }
 

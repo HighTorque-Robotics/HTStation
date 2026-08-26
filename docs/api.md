@@ -67,11 +67,14 @@ POST /api/v1/uploads/:uploadId/complete
 GET  /api/v1/uploads/:uploadId
 GET  /api/v1/datasets/:datasetId/files
 GET  /api/v1/datasets/:datasetId/files/:relativePath
+GET  /api/v1/datasets/:datasetId/archive
 ```
 
 服务端先将文件写入 `HTSTATION_DATA_ROOT/uploads/`，逐文件校验大小和 SHA-256，全部
 通过后再原子移动到 `HTSTATION_DATA_ROOT/datasets/`。浏览器可使用登录会话上传，Station
 Agent 可使用自身 Agent Token 上传；Agent 只能为自己的 stationId 创建和完成上传会话。
+
+`/archive` 会根据 manifest 将完整数据集打包为 ZIP，保留原目录结构并排除 `.cache/`。
 
 `/api/v1/system/storage` 中的 `usedBytes`、`usedPercent` 只统计 `HTSTATION_DATA_ROOT` 目录；`filesystemUsedBytes`、`filesystemUsedPercent` 表示整个磁盘分区。页面展示 HTStation 自身用量，磁盘告警使用整个分区占用率。
 

@@ -1793,6 +1793,90 @@ td:first-child small {
   font-size: 10px;
 }
 
+.asset-download-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 13px;
+  margin-bottom: 18px;
+  padding: 14px;
+  border: 1px solid rgba(102, 217, 208, 0.16);
+  border-radius: 10px;
+  background: linear-gradient(110deg, rgba(102, 217, 208, 0.08), rgba(118, 230, 166, 0.025));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+}
+
+.asset-download-icon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid rgba(102, 217, 208, 0.22);
+  border-radius: 9px;
+  color: var(--cyan);
+  background: rgba(102, 217, 208, 0.1);
+}
+
+.asset-download-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.asset-download-copy {
+  min-width: 0;
+}
+
+.asset-download-copy strong,
+.asset-download-copy span,
+.asset-download-copy small {
+  display: block;
+}
+
+.asset-download-copy strong {
+  color: #e4f1ea;
+  font-size: 12px;
+}
+
+.asset-download-copy span {
+  margin-top: 3px;
+  color: #a9c8b8;
+  font-size: 10px;
+}
+
+.asset-download-copy small {
+  margin-top: 5px;
+  overflow: hidden;
+  color: #6f8b7d;
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.asset-download-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid rgba(118, 230, 166, 0.28);
+  border-radius: 7px;
+  color: #b8f2ce;
+  background: rgba(118, 230, 166, 0.1);
+  font-size: 10px;
+  text-decoration: none;
+  transition: border-color .18s ease, background .18s ease, transform .18s ease;
+}
+
+.asset-download-button:hover {
+  border-color: rgba(118, 230, 166, 0.55);
+  background: rgba(118, 230, 166, 0.18);
+  transform: translateY(-1px);
+}
+
+.asset-download-button svg {
+  width: 14px;
+  height: 14px;
+}
+
 .asset-file-row {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
