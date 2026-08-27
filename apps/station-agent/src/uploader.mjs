@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import { dirname } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { scanDatasetDirectory } from "../server/data-service.mjs";
+import { scanDatasetDirectory } from "../../api/src/data-service.mjs";
 
 const jsonRequest = async (fetchImpl, url, token, method, body) => {
   const response = await fetchImpl(url, {

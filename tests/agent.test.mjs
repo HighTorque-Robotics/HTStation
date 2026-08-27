@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAgent, loadConfig } from "../agent/agent.mjs";
-import { downloadDatasetFile } from "../agent/uploader.mjs";
+import { createAgent, loadConfig } from "../apps/station-agent/src/agent.mjs";
+import { createHTStation } from "../apps/api/src/server.mjs";
+import { downloadDatasetFile } from "../apps/station-agent/src/uploader.mjs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
+
+const waitFor = async (predicate, timeoutMs = 1000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await predicate();
+    if (result) return result;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("等待 Agent 任务状态超时");
+};
 
 test("Station Agent 从环境读取工位配置", () => {
   const config = loadConfig({
@@ -21,6 +32,9 @@ test("Station Agent 从环境读取工位配置", () => {
     stationId: "ST-02",
     token: "sta_test",
     intervalMs: 1200,
+    jobPollIntervalMs: 1000,
+    mockEpisodeMs: 100,
+    enableJobPolling: true,
     capabilities: ["robotwin.collection", "robotwin.replay"],
   });
 });
@@ -71,6 +85,56 @@ test("Station Agent 可以下载数据集文件到本地目录", async () => {
     assert.equal(result.sizeBytes, 10);
     assert.equal(await readFile(result.destination, "utf8"), "downloaded");
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Station Agent 可以领取任务、上报进度并完成模拟采集", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-agent-flow-"));
+  const app = await createHTStation({
+    dataFile: join(root, "state.json"),
+    dataRoot: join(root, "data"),
+    executionMode: "agent",
+  });
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  const { port } = app.server.address();
+  const registration = await app.service.registerStation({
+    stationId: "ST-AGENT",
+    name: "Agent 流程测试工位",
+    capabilities: ["robotwin.collection", "robotwin.replay"],
+  }, "test");
+  try {
+    await app.service.heartbeat("ST-AGENT", { host: "agent-test", load: 0 }, registration.agentToken);
+    const job = await app.service.createCollection({
+      name: "Agent 流程任务",
+      stationId: "ST-AGENT",
+      spec: {
+        taskName: "move_pillbottle_pad",
+        taskConfig: "move_pillbottle_pad_panthera_single",
+        gpuId: 0,
+        episodeCount: 2,
+      },
+    });
+    const agent = createAgent({
+      config: {
+        serverUrl: `http://127.0.0.1:${port}`,
+        stationId: "ST-AGENT",
+        token: registration.agentToken,
+        intervalMs: 1000,
+        jobPollIntervalMs: 10,
+        mockEpisodeMs: 5,
+        enableJobPolling: true,
+        capabilities: ["robotwin.collection", "robotwin.replay"],
+      },
+      hardwareInfo: async () => ({ host: "agent-test", ip: "127.0.0.1", gpu: "test", gpuCount: 1 }),
+    });
+    await agent.start();
+    const completed = await waitFor(() => app.service.getJob(job.id).status === "completed" ? app.service.getJob(job.id) : false);
+    assert.equal(completed.progress.completed, 2);
+    assert.equal(app.service.listEpisodes({ jobId: job.id }).length, 2);
+    await agent.stop();
+  } finally {
+    await app.close();
     await rm(root, { recursive: true, force: true });
   }
 });

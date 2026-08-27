@@ -78,8 +78,10 @@ const agentTokenFrom = (request) => {
 };
 
 const sessionCookie = (token, maxAgeSeconds = 8 * 60 * 60) => (
-  `${sessionCookieName}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`
+  `${sessionCookieName}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${process.env.NODE_ENV === "production" || process.env.HTSTATION_SESSION_COOKIE_SECURE === "true" ? "; Secure" : ""}`
 );
+
+const registrationMode = () => process.env.HTSTATION_REGISTRATION_MODE || "open_review";
 
 const queryFilters = (url, keys) => Object.fromEntries(
   keys
@@ -108,9 +110,9 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
 
   if (request.method === "OPTIONS") {
     response.writeHead(204, {
-      Allow: "GET, POST, OPTIONS",
+      Allow: "GET, POST, PUT, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, X-HTStation-Agent-Token",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     });
     response.end();
     return true;
@@ -135,8 +137,22 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       return true;
     }
 
+    if (request.method === "POST" && resource === "auth" && segments[3] === "register" && segments.length === 4) {
+      invariant(registrationMode() !== "closed", 403, "REGISTRATION_CLOSED", "当前平台暂未开放注册");
+      const registration = await auth.register(await readJson(request), { ip: request.socket.remoteAddress || "unknown" });
+      sendJson(response, 202, { data: registration });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "auth" && segments[3] === "registration-status" && segments.length === 4) {
+      const requestId = url.searchParams.get("requestId");
+      const username = url.searchParams.get("username");
+      sendJson(response, 200, { data: { mode: registrationMode(), ...(requestId || username ? auth.getRegistrationStatus({ requestId, username }) : {}) } });
+      return true;
+    }
+
     if (request.method === "POST" && resource === "auth" && segments[3] === "logout" && segments.length === 4) {
-      auth.logout(sessionTokenFrom(request));
+      await auth.logout(sessionTokenFrom(request));
       sendJson(response, 200, { data: { loggedOut: true } }, {
         "Set-Cookie": sessionCookie("", 0),
       });
@@ -158,6 +174,24 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     const agentStation = storage?.authenticateAgentStation(agentTokenFrom(request));
     if (!user && !agentStation) user = auth.requireUser(sessionTokenFrom(request));
 
+    if (resource === "agent" && segments[3] === "jobs") {
+      invariant(agentStation, 401, "INVALID_AGENT_TOKEN", "需要有效的 Station Agent 凭证");
+      if (request.method === "GET" && segments[4] === "next" && segments.length === 5) {
+        sendJson(response, 200, { data: service.getNextAgentJob(agentStation.id) });
+        return true;
+      }
+      if (request.method === "POST" && segments[5] === "accept" && segments.length === 6) {
+        const job = await service.acceptAgentJob(segments[4], agentStation.id);
+        sendJson(response, 200, { data: job });
+        return true;
+      }
+      if (request.method === "POST" && segments[5] === "events" && segments.length === 6) {
+        const job = await service.reportAgentEvent(segments[4], agentStation.id, await readJson(request));
+        sendJson(response, 200, { data: job });
+        return true;
+      }
+    }
+
     if (request.method === "GET" && resource === "system" && segments[3] === "storage" && segments.length === 4) {
       sendJson(response, 200, { data: await service.getSystemStorage() });
       return true;
@@ -173,8 +207,22 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       return true;
     }
 
+    if (request.method === "PUT" && resource === "catalog" && segments[3] === "robotwin" && segments.length === 4) {
+      auth.requireRole(user, ["admin"]);
+      const catalog = await service.updateCatalog(await readJson(request), user.username);
+      sendJson(response, 200, { data: catalog });
+      return true;
+    }
+
     if (request.method === "GET" && resource === "stations" && segments.length === 3) {
       sendJson(response, 200, { data: service.listStations() });
+      return true;
+    }
+
+    if (request.method === "DELETE" && resource === "stations" && segments.length === 4) {
+      auth.requireRole(user, ["admin"]);
+      const result = await service.deleteStation(segments[3], user.username);
+      sendJson(response, 200, { data: result });
       return true;
     }
 
@@ -183,6 +231,49 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       const registration = await service.registerStation(await readJson(request), user.username);
       sendJson(response, 201, { data: registration });
       return true;
+    }
+
+    if (request.method === "POST" && resource === "auth" && segments[3] === "password" && segments.length === 4) {
+      const currentUser = auth.requireUser(sessionTokenFrom(request));
+      await auth.changePassword(currentUser.id, await readJson(request));
+      sendJson(response, 200, { data: { changed: true } });
+      return true;
+    }
+
+    if (resource === "auth" && segments[3] === "registration-requests") {
+      auth.requireRole(user, ["admin"]);
+      if (request.method === "GET" && segments.length === 4) {
+        sendJson(response, 200, { data: auth.listRegistrationRequests(url.searchParams.get("status")) });
+        return true;
+      }
+      if (request.method === "POST" && segments[5] === "review" && segments.length === 6) {
+        const reviewed = await auth.reviewRegistration(segments[4], await readJson(request), user.username);
+        sendJson(response, 200, { data: reviewed });
+        return true;
+      }
+    }
+
+    if (resource === "auth" && segments[3] === "users") {
+      auth.requireRole(user, ["admin"]);
+      if (request.method === "GET" && segments.length === 4) {
+        sendJson(response, 200, { data: auth.listUsers() });
+        return true;
+      }
+      if (request.method === "POST" && segments[5] === "status" && segments.length === 6) {
+        const updated = await auth.setUserStatus(segments[4], (await readJson(request)).status, user.username);
+        sendJson(response, 200, { data: updated });
+        return true;
+      }
+      if (request.method === "POST" && segments[5] === "role" && segments.length === 6) {
+        const updated = await auth.updateUserRole(segments[4], await readJson(request), user.id, user.username);
+        sendJson(response, 200, { data: updated });
+        return true;
+      }
+      if (request.method === "DELETE" && segments.length === 5) {
+        const deleted = await auth.deleteUser(segments[4], user.id, user.username);
+        sendJson(response, 200, { data: deleted });
+        return true;
+      }
     }
 
     if (resource === "uploads") {
@@ -218,6 +309,20 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
         sendJson(response, 200, { data: dataset });
         return true;
       }
+    }
+
+    if (request.method === "DELETE" && resource === "datasets" && segments.length === 4) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const result = await storage.deleteDataset(segments[3], user.username);
+      sendJson(response, 200, { data: result });
+      return true;
+    }
+
+    if (request.method === "DELETE" && resource === "episodes" && segments.length === 4) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const result = await storage.deleteEpisode(segments[3], user.username);
+      sendJson(response, 200, { data: result });
+      return true;
     }
 
     if (resource === "datasets" && request.method === "GET" && segments[3] && segments[4] === "files") {

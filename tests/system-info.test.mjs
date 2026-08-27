@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
-import { SystemInfo } from "../server/system-info.mjs";
+import { SystemInfo } from "../apps/api/src/system-info.mjs";
 
 test("系统信息模块读取数据根目录磁盘空间", async () => {
   const directory = await mkdtemp(join(tmpdir(), "htstation-system-"));

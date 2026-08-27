@@ -6,8 +6,8 @@ import { Readable } from "node:stream";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import test from "node:test";
-import { DataService, scanDatasetDirectory } from "../server/data-service.mjs";
-import { JsonStore } from "../server/store.mjs";
+import { DataService, scanDatasetDirectory } from "../apps/api/src/data-service.mjs";
+import { JsonStore } from "../apps/api/src/store.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -65,6 +65,29 @@ test("上传、校验、登记和读取完整数据集文件", async () => {
     const archiveListing = (await execFileAsync("unzip", ["-Z1", archive.path])).stdout.trim().split("\n").sort();
     assert.deepEqual(archiveListing, ["data/episode0.hdf5", "scene_info.json", "video/episode0.mp4"]);
     assert.throws(() => storage.datasetFilePath(dataset.id, ".cache/ignored.bin"), (error) => error.code === "CACHE_FILE_EXCLUDED");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("数据集和轨迹可以删除并保留删除审计", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-delete-data-"));
+  try {
+    const store = await new JsonStore(join(root, "state.json"), () => ({ version: 1, datasets: [], episodes: [], auditLogs: [], jobs: [] })).init();
+    const storage = new DataService({ store, dataRoot: join(root, "server-data") });
+    const source = join(root, "source");
+    await mkdir(join(source, "data"), { recursive: true });
+    await writeFile(join(source, "data", "episode0.hdf5"), "sample");
+    const manifest = await scanDatasetDirectory(source);
+    const upload = await storage.createUpload({ datasetId: "DS-DELETE", stationId: "ST-01", name: "删除测试", manifest }, "admin");
+    await storage.writeUploadFile(upload.id, manifest.files[0].path, Readable.from("sample"));
+    await storage.completeUpload(upload.id);
+    const episodeId = store.snapshot().episodes[0].id;
+    await storage.deleteEpisode(episodeId, "admin");
+    assert.equal(store.snapshot().episodes.length, 0);
+    await storage.deleteDataset("DS-DELETE", "admin");
+    assert.equal(store.snapshot().datasets.length, 0);
+    assert.equal(store.snapshot().auditLogs.length, 2);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

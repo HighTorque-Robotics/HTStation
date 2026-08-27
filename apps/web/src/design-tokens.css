@@ -1,0 +1,59 @@
+:root {
+  color-scheme: light;
+  --ht-color-canvas: #f3f6fa;
+  --ht-color-surface: #ffffff;
+  --ht-color-surface-subtle: #eef2f7;
+  --ht-color-surface-muted: #e2e8f0;
+  --ht-color-border: #cbd5e1;
+  --ht-color-border-strong: #94a3b8;
+  --ht-color-text-primary: #0f172a;
+  --ht-color-text-secondary: #475569;
+  --ht-color-text-muted: #64748b;
+  --ht-color-primary-700: #1e3a8a;
+  --ht-color-primary-600: #2563eb;
+  --ht-color-primary-100: #dbeafe;
+  --ht-color-success-700: #166534;
+  --ht-color-success-100: #dcfce7;
+  --ht-color-warning-700: #92400e;
+  --ht-color-warning-100: #fef3c7;
+  --ht-color-danger-700: #b91c1c;
+  --ht-color-danger-100: #fee2e2;
+  --ht-color-focus: #2563eb;
+  --ht-font-sans: Inter, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --ht-font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  --ht-space-1: 4px;
+  --ht-space-2: 8px;
+  --ht-space-3: 12px;
+  --ht-space-4: 16px;
+  --ht-space-5: 24px;
+  --ht-space-6: 32px;
+  --ht-space-7: 40px;
+  --ht-space-8: 48px;
+  --ht-radius-sm: 6px;
+  --ht-radius-md: 8px;
+  --ht-radius-lg: 12px;
+  --ht-radius-xl: 16px;
+  --ht-radius-pill: 999px;
+  --ht-shadow-rest: 0 1px 2px rgb(15 23 42 / 8%);
+  --ht-shadow-hover: 0 4px 12px rgb(15 23 42 / 12%);
+  --ht-focus-ring: 0 0 0 3px rgb(37 99 235 / 28%);
+  --ht-motion-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ht-motion-ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ht-motion-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ht-motion-duration-quick: 160ms;
+  --ht-motion-duration-base: 200ms;
+  --ht-motion-duration-module: 240ms;
+  --ht-motion-duration-panel: 280ms;
+  --ht-motion-duration-drawer: 300ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+}

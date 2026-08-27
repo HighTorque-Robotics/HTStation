@@ -53,18 +53,21 @@ const setJobStatus = (job, status) => {
 };
 
 export class JobService {
-  constructor({ store, adapter, catalog, systemInfo }) {
+  constructor({ store, adapter, catalog, systemInfo, executionMode = "server_mock", heartbeatTimeoutMs = 15000 }) {
     this.store = store;
     this.adapter = adapter;
     this.catalog = catalog;
     this.systemInfo = systemInfo;
+    this.executionMode = executionMode;
+    this.heartbeatTimeoutMs = heartbeatTimeoutMs;
   }
 
   async recoverInterruptedJobs() {
     return this.store.transaction((draft) => {
       const recovered = [];
       draft.jobs.forEach((job) => {
-        if (!activeJobStatuses.has(job.status)) return;
+        // 尚未被 Agent 领取的 queued 任务可以在服务重启后继续排队。
+        if (!activeJobStatuses.has(job.status) || job.status === "queued") return;
         job.status = "failed";
         job.updatedAt = isoNow();
         job.endedAt = job.updatedAt;
@@ -86,13 +89,55 @@ export class JobService {
     return {
       status: "ok",
       adapter: "mock",
+      executionMode: this.executionMode,
       stateVersion: state.version,
       timestamp: isoNow(),
     };
   }
 
   getCatalog() {
-    return structuredClone(this.catalog);
+    return structuredClone(this.store.snapshot().catalog || this.catalog);
+  }
+
+  async updateCatalog(input, updatedBy = "admin") {
+    invariant(isPlainObject(input?.collection), 400, "INVALID_CATALOG", "采集配置必须包含 collection");
+    invariant(Array.isArray(input.collection.methods) && input.collection.methods.length > 0, 400, "COLLECTION_METHODS_REQUIRED", "至少保留一种采集方式");
+    invariant(Array.isArray(input.collection.tasks) && input.collection.tasks.length > 0, 400, "COLLECTION_TASKS_REQUIRED", "至少保留一个仿真场景");
+    const currentCatalog = this.getCatalog();
+    const methods = input.collection.methods.map((method) => {
+      invariant(nonEmptyString(method.id) && nonEmptyString(method.label), 400, "INVALID_COLLECTION_METHOD", "采集方式 ID 和名称不能为空");
+      invariant(["agent", "manual"].includes(method.id), 400, "INVALID_COLLECTION_METHOD", "第一阶段只支持 agent 和 manual 两种采集方式");
+      return { id: method.id, label: method.label.trim(), requiresAgent: method.id === "agent" };
+    });
+    invariant(new Set(methods.map((method) => method.id)).size === methods.length, 409, "DUPLICATE_COLLECTION_METHOD", "采集方式不能重复");
+    const tasks = input.collection.tasks.map((task) => {
+      invariant(nonEmptyString(task.taskName) && nonEmptyString(task.label), 400, "INVALID_CATALOG_TASK", "场景标识和名称不能为空");
+      invariant(Array.isArray(task.configs) && task.configs.length > 0 && task.configs.every(nonEmptyString), 400, "TASK_CONFIG_REQUIRED", `场景 ${task.taskName} 至少需要一个任务配置`);
+      return { taskName: task.taskName.trim(), label: task.label.trim(), configs: [...new Set(task.configs.map((config) => config.trim()))] };
+    });
+    invariant(new Set(tasks.map((task) => task.taskName)).size === tasks.length, 409, "DUPLICATE_CATALOG_TASK", "仿真场景标识不能重复");
+    const referencedJobs = this.store.snapshot().jobs.filter((job) => job.kind === "robotwin.collection");
+    for (const job of referencedJobs) {
+      const task = tasks.find((item) => item.taskName === job.spec.taskName);
+      invariant(task, 409, "CATALOG_ITEM_IN_USE", `场景 ${job.spec.taskName} 已被历史任务引用，不能删除`);
+      invariant(task.configs.includes(job.spec.taskConfig), 409, "CATALOG_ITEM_IN_USE", `配置 ${job.spec.taskConfig} 已被历史任务引用，不能删除`);
+    }
+    for (const job of referencedJobs) {
+      const methodId = job.spec.collectionMode || (this.executionMode === "agent" ? "agent" : "manual");
+      invariant(methods.some((method) => method.id === methodId), 409, "CATALOG_ITEM_IN_USE", `采集方式 ${methodId} 已被历史任务引用，不能删除`);
+    }
+    const catalog = {
+      ...currentCatalog,
+      ...input,
+      provider: "robotwin",
+      collection: { ...currentCatalog.collection, ...input.collection, methods, tasks },
+    };
+    return this.store.transaction((draft) => {
+      draft.catalog = catalog;
+      draft.auditLogs ||= [];
+      draft.auditLogs.push({ id: createId("AUD"), action: "catalog.updated", actorId: updatedBy, targetId: "robotwin", createdAt: isoNow() });
+      return catalog;
+    });
   }
 
   getSystemStorage() {
@@ -105,11 +150,14 @@ export class JobService {
 
   listStations() {
     const state = this.store.snapshot();
-    return state.stations.map((station) => {
+    const now = Date.now();
+    return state.stations.filter((station) => !station.deletedAt).map((station) => {
       const activeJob = state.jobs.find((job) => job.stationId === station.id && activeJobStatuses.has(job.status));
+      const heartbeatExpired = !station.lastSeenAt
+        || now - new Date(station.lastSeenAt).getTime() > this.heartbeatTimeoutMs;
       return publicStation({
         ...station,
-        status: station.availability === "offline" ? "offline" : activeJob ? "busy" : "online",
+        status: station.availability === "offline" || heartbeatExpired ? "offline" : activeJob ? "busy" : "online",
         activeJobId: activeJob?.id || null,
       });
     });
@@ -129,10 +177,10 @@ export class JobService {
         name: input.name.trim(),
         host: nonEmptyString(input.host) ? input.host.trim() : id.toLowerCase(),
         ip: nonEmptyString(input.ip) ? input.ip.trim() : null,
-        availability: "online",
+        availability: "offline",
         gpu: nonEmptyString(input.gpu) ? input.gpu.trim() : "未上报",
         gpuCount: Number.isInteger(input.gpuCount) ? input.gpuCount : 0,
-        load: 0,
+        load: null,
         capabilities: Array.isArray(input.capabilities) ? input.capabilities.filter(nonEmptyString) : [],
         agentTokenHash: hashAgentToken(token),
         agentTokenHint: `...${token.slice(-6)}`,
@@ -145,15 +193,40 @@ export class JobService {
     });
   }
 
+  async deleteStation(stationId, deletedBy = "admin") {
+    const deletedAt = isoNow();
+    return this.store.transaction((draft) => {
+      const station = draft.stations.find((item) => item.id === stationId);
+      invariant(station && !station.deletedAt, 404, "STATION_NOT_FOUND", `工位 ${stationId} 不存在`);
+      const activeJob = draft.jobs.find((job) => job.stationId === stationId && activeJobStatuses.has(job.status));
+      invariant(!activeJob, 409, "STATION_OCCUPIED", `工位 ${stationId} 正在执行任务，不能删除`, { activeJobId: activeJob?.id });
+      const hasHistory = draft.jobs.some((job) => job.stationId === stationId)
+        || draft.datasets.some((dataset) => dataset.stationId === stationId)
+        || draft.episodes.some((episode) => episode.stationId === stationId);
+      draft.users.forEach((user) => {
+        if (user.assignedStationId === stationId) user.assignedStationId = null;
+      });
+      if (hasHistory) {
+        station.deletedAt = deletedAt;
+        station.deletedBy = deletedBy;
+        station.availability = "offline";
+        station.agentTokenHash = null;
+        station.agentTokenHint = null;
+        return { stationId, mode: "disabled", deletedAt };
+      }
+      draft.stations = draft.stations.filter((item) => item.id !== stationId);
+      return { stationId, mode: "deleted", deletedAt };
+    });
+  }
+
   async heartbeat(stationId, payload, agentToken = null) {
     invariant(isPlainObject(payload), 400, "INVALID_BODY", "心跳请求必须是 JSON 对象");
     return this.store.transaction((draft) => {
       const station = draft.stations.find((item) => item.id === stationId);
       invariant(station, 404, "STATION_NOT_FOUND", `工位 ${stationId} 不存在`);
-      if (station.agentTokenHash) {
-        invariant(nonEmptyString(agentToken), 401, "INVALID_AGENT_TOKEN", "工位 Agent 凭证缺失");
-        invariant(hashAgentToken(agentToken) === station.agentTokenHash, 401, "INVALID_AGENT_TOKEN", "工位 Agent 凭证无效");
-      }
+      invariant(!station.deletedAt, 404, "STATION_NOT_FOUND", `工位 ${stationId} 不存在`);
+      invariant(nonEmptyString(agentToken), 401, "INVALID_AGENT_TOKEN", "工位 Agent 凭证缺失");
+      invariant(station.agentTokenHash && hashAgentToken(agentToken) === station.agentTokenHash, 401, "INVALID_AGENT_TOKEN", "工位 Agent 凭证无效");
       if (typeof payload.load === "number") station.load = Math.max(0, Math.min(100, payload.load));
       if (nonEmptyString(payload.host)) station.host = payload.host.trim();
       if (nonEmptyString(payload.ip)) station.ip = payload.ip.trim();
@@ -199,14 +272,19 @@ export class JobService {
 
   async createCollection(input, requestedBy = "operator") {
     this.#validateCollection(input);
+    const collectionMode = input.spec.collectionMode || (this.executionMode === "agent" ? "agent" : "manual");
     const createdAt = isoNow();
     const jobId = createId("COL");
     const datasetId = createId("DS");
     const job = await this.store.transaction((draft) => {
       const station = draft.stations.find((item) => item.id === input.stationId);
       invariant(station, 404, "STATION_NOT_FOUND", `工位 ${input.stationId} 不存在`);
-      invariant(station.availability !== "offline", 409, "STATION_OFFLINE", `工位 ${input.stationId} 当前离线`);
-      invariant(station.capabilities.includes("robotwin.collection"), 409, "CAPABILITY_UNAVAILABLE", "该工位不支持 RoboTwin 仿真采集");
+      if (collectionMode === "agent") {
+        const heartbeatActive = station.lastSeenAt
+          && Date.now() - new Date(station.lastSeenAt).getTime() <= this.heartbeatTimeoutMs;
+        invariant(station.availability !== "offline" && heartbeatActive, 409, "STATION_OFFLINE", `工位 ${input.stationId} 当前离线`);
+        invariant(station.capabilities.includes("robotwin.collection"), 409, "CAPABILITY_UNAVAILABLE", "该工位不支持 RoboTwin 仿真采集");
+      }
       this.#assertStationAvailable(draft, input.stationId);
 
       const nextJob = {
@@ -222,6 +300,7 @@ export class JobService {
           taskConfig: input.spec.taskConfig,
           gpuId: input.spec.gpuId,
           episodeCount: input.spec.episodeCount,
+          collectionMode,
         },
         datasetId,
         createdAt,
@@ -249,11 +328,15 @@ export class JobService {
       return nextJob;
     });
 
-    void this.adapter.startCollection(job, (event) => this.reportJobEvent(job.id, event))
-      .catch((error) => this.reportJobEvent(job.id, {
-        status: "failed",
-        message: error instanceof Error ? error.message : String(error),
-      }));
+    const useAgent = job.spec.collectionMode === "agent"
+      || (!job.spec.collectionMode && this.executionMode === "agent");
+    if (!useAgent) {
+      void this.adapter.startCollection(job, (event) => this.reportJobEvent(job.id, event))
+        .catch((error) => this.reportJobEvent(job.id, {
+          status: "failed",
+          message: error instanceof Error ? error.message : String(error),
+        }));
+    }
     return job;
   }
 
@@ -261,7 +344,7 @@ export class JobService {
     invariant(isPlainObject(input), 400, "INVALID_BODY", "回放请求必须是 JSON 对象");
     invariant(nonEmptyString(input.episodeId), 400, "EPISODE_REQUIRED", "必须选择一条轨迹");
     invariant(nonEmptyString(input.stationId), 400, "STATION_REQUIRED", "必须选择执行回放的工位");
-    const renderFrequency = Number(input.renderFrequency ?? this.catalog.replay.renderFrequency.default);
+    const renderFrequency = Number(input.renderFrequency ?? this.getCatalog().replay.renderFrequency.default);
     invariant(Number.isInteger(renderFrequency) && renderFrequency >= 1 && renderFrequency <= 120, 400, "INVALID_RENDER_FREQUENCY", "回放渲染频率必须为 1 到 120 的整数");
 
     const createdAt = isoNow();
@@ -299,12 +382,37 @@ export class JobService {
       return nextJob;
     });
 
-    void this.adapter.startReplay(job, (event) => this.reportJobEvent(job.id, event))
-      .catch((error) => this.reportJobEvent(job.id, {
-        status: "failed",
-        message: error instanceof Error ? error.message : String(error),
-      }));
+    if (this.executionMode !== "agent") {
+      void this.adapter.startReplay(job, (event) => this.reportJobEvent(job.id, event))
+        .catch((error) => this.reportJobEvent(job.id, {
+          status: "failed",
+          message: error instanceof Error ? error.message : String(error),
+        }));
+    }
     return job;
+  }
+
+  getNextAgentJob(stationId) {
+    const job = this.store.snapshot().jobs.find((item) => item.stationId === stationId && item.status === "queued");
+    return job || null;
+  }
+
+  async acceptAgentJob(jobId, stationId) {
+    return this.store.transaction((draft) => {
+      const job = draft.jobs.find((item) => item.id === jobId);
+      invariant(job, 404, "JOB_NOT_FOUND", `任务 ${jobId} 不存在`);
+      invariant(job.stationId === stationId, 403, "STATION_BINDING_MISMATCH", "Agent 只能领取自身工位的任务");
+      invariant(job.status === "queued", 409, "JOB_NOT_QUEUED", "任务当前不可领取");
+      setJobStatus(job, "preparing");
+      appendEvent(draft, job, { type: "job.accepted", message: `工位 ${stationId} 已领取任务` });
+      return job;
+    });
+  }
+
+  async reportAgentEvent(jobId, stationId, event) {
+    const job = this.getJob(jobId);
+    invariant(job.stationId === stationId, 403, "STATION_BINDING_MISMATCH", "Agent 只能上报自身工位的任务");
+    return this.reportJobEvent(jobId, event);
   }
 
   async stopJob(jobId) {
@@ -375,7 +483,8 @@ export class JobService {
     invariant(isPlainObject(input.spec), 400, "SPEC_REQUIRED", "必须提供 RoboTwin 任务参数");
     invariant(nonEmptyString(input.spec.taskName), 400, "TASK_NAME_REQUIRED", "必须选择 RoboTwin 任务");
     invariant(nonEmptyString(input.spec.taskConfig), 400, "TASK_CONFIG_REQUIRED", "必须选择 RoboTwin 任务配置");
-    const catalogTask = this.catalog.collection.tasks.find((task) => task.taskName === input.spec.taskName);
+    invariant(["agent", "manual"].includes(input.spec.collectionMode || (this.executionMode === "agent" ? "agent" : "manual")), 400, "INVALID_COLLECTION_MODE", "采集模式必须为 agent 或 manual");
+    const catalogTask = this.getCatalog().collection.tasks.find((task) => task.taskName === input.spec.taskName);
     invariant(catalogTask, 400, "UNKNOWN_TASK", `未登记的 RoboTwin 任务：${input.spec.taskName}`);
     invariant(catalogTask.configs.includes(input.spec.taskConfig), 400, "UNKNOWN_TASK_CONFIG", `任务配置 ${input.spec.taskConfig} 不属于 ${input.spec.taskName}`);
     invariant(Number.isInteger(input.spec.episodeCount) && input.spec.episodeCount >= 1 && input.spec.episodeCount <= 1000, 400, "INVALID_EPISODE_COUNT", "目标轨迹数必须为 1 到 1000 的整数");

@@ -1,65 +1,21 @@
 import { api, ApiError } from "./api.js";
-import { stations as fallbackStations, tasks as fallbackTasks, trajectories as fallbackTrajectories } from "./data.js";
 
 const app = document.querySelector("#app");
 
 const activeJobStatuses = new Set(["queued", "preparing", "running", "stopping"]);
 
-const fallbackJobs = fallbackTasks.map((task) => ({
-  ...task,
-  kind: "robotwin.collection",
-  requestedBy: task.owner,
-  progress: { completed: task.completed, target: task.target, percent: task.progress },
-  spec: { taskName: task.scene, taskConfig: "move_pillbottle_pad_panthera_single", episodeCount: task.target, gpuId: 0 },
-  createdAt: new Date().toISOString(),
-  updatedAt: new Date().toISOString(),
-}));
-
-const fallbackEpisodes = fallbackTrajectories.map((trajectory, index) => ({
-  ...trajectory,
-  datasetId: `DEMO-${trajectory.id}`,
-  jobId: fallbackJobs[0]?.id || `DEMO-JOB-${index}`,
-  sequence: index + 1,
-  taskName: "move_pillbottle_pad",
-  durationSeconds: Number.parseFloat(trajectory.duration) || 0,
-  sizeBytes: Number.parseFloat(trajectory.size) * 1024 * 1024 || 0,
-  artifacts: { hdf5Path: null, trajectoryPath: null, simulated: true },
-}));
-
-const fallbackDatasets = fallbackJobs.map((job, index) => ({
-  id: `DEMO-DS-${String(index + 1).padStart(3, "0")}`,
-  jobId: job.id,
-  stationId: job.stationId,
-  name: job.name,
-  provider: "robotwin",
-  status: job.status === "completed" ? "ready" : "collecting",
-  taskName: job.spec.taskName,
-  taskConfig: job.spec.taskConfig,
-  episodeCount: fallbackEpisodes.filter((episode) => episode.jobId === job.id).length,
-  storage: { backend: "local", rootPath: null },
-  createdAt: job.createdAt,
-  updatedAt: job.updatedAt,
-}));
-
 const initialView = window.location.hash.replace(/^#/, "");
 
 const state = {
-  stations: fallbackStations.map((station) => ({
-    ...station,
-    availability: station.status === "offline" ? "offline" : "online",
-  })),
-  jobs: fallbackJobs,
-  episodes: fallbackEpisodes,
-  catalog: {
-    collection: {
-      tasks: [{ taskName: "move_pillbottle_pad", label: "抓取药瓶并放置到托盘", configs: ["move_pillbottle_pad_panthera_single"] }],
-    },
-  },
+  stations: [],
+  jobs: [],
+  episodes: [],
+  catalog: { collection: { tasks: [] } },
   system: { storage: null, resources: null },
   selectedStationId: sessionStorage.getItem("htstation.station") || "",
-  currentView: ["stations", "datasets", "collection"].includes(initialView) ? initialView : "collection",
+  currentView: ["stations", "datasets", "collection", "settings", "catalog", "accounts"].includes(initialView) ? initialView : "collection",
   stationDetailId: sessionStorage.getItem("htstation.station") || "",
-  datasets: fallbackDatasets,
+  datasets: [],
   assetFilter: "all",
   assetSearch: "",
   assetDetailId: sessionStorage.getItem("htstation.asset") || "",
@@ -69,6 +25,11 @@ const state = {
   boundStationId: "",
   apiOnline: false,
   previewEpisodeId: "",
+  authMode: "login",
+  registrationResult: null,
+  registrationRequests: [],
+  users: [],
+  stationRegistrationResult: null,
 };
 
 let refreshTimer;
@@ -80,6 +41,8 @@ const accountInitials = (user) => {
     ? source.slice(0, 1)
     : source.split(/[\s_-]+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase();
 };
+
+const roleLabel = (role) => ({ admin: "管理员", operator: "操作员", viewer: "查看者" }[role] || role || "未知");
 
 const escapeHtml = (value) => String(value)
   .replaceAll("&", "&amp;")
@@ -117,28 +80,30 @@ const stationLabel = (status) => ({
   online: "可用",
   busy: "执行中",
   offline: "离线",
+  unknown: "未知",
 }[status]);
 
 const stationStatus = (station) => {
-  if (!station || station.availability === "offline" || station.status === "offline") return "offline";
+  if (!station) return "unknown";
+  if (station.availability === "offline" || station.status === "offline") return "offline";
   return station.status || (state.jobs.some((job) => job.stationId === station.id && activeJobStatuses.has(job.status)) ? "busy" : "online");
 };
 
-const renderStationCards = () => state.stations.map((station) => {
+const renderStationCards = () => state.stations.length ? state.stations.map((station) => {
   const status = stationStatus(station);
   return `
-  <button class="station-card ${status} ${state.selectedStationId === station.id ? "selected" : ""}" data-select-station="${station.id}" ${status === "offline" ? "disabled" : ""}>
+  <button class="station-card ${status} ${state.selectedStationId === station.id ? "selected" : ""}" data-select-station="${station.id}">
     <span class="station-card__top">
       <span class="station-icon">${icon("monitor")}</span>
       <span class="status-pill ${status}"><i></i>${state.selectedStationId === station.id ? "当前工位" : stationLabel(status)}</span>
     </span>
     <strong>${station.name}</strong>
-    <small>${station.id} · ${station.ip}</small>
-    <span class="station-meta"><span>${station.gpu}</span><span>负载 ${station.load}%</span></span>
-    <span class="load-track"><i style="width:${station.load}%"></i></span>
+    <small>${station.id} · ${station.ip || "未上报"}</small>
+    <span class="station-meta"><span>${station.gpu || "未上报"}</span><span>负载 ${Number.isFinite(Number(station.load)) ? `${station.load}%` : "--"}</span></span>
+    <span class="load-track"><i style="width:${Number.isFinite(Number(station.load)) ? Math.max(0, Math.min(100, Number(station.load))) : 0}%"></i></span>
   </button>
   `;
-}).join("");
+}).join("") : `<div class="empty-task station-empty"><span>${icon("monitor")}</span><h2>暂无已登记工位</h2><p>请管理员先登记工位，Station Agent 上线后会在这里显示。</p></div>`;
 
 const taskSource = (task) => task.kind === "robotwin.replay" ? "SAPIEN 回放" : "RoboTwin";
 const taskScene = (task) => task.spec?.taskName || task.scene || "--";
@@ -161,7 +126,7 @@ const renderActiveTask = (task, { embedded = false } = {}) => {
     <div class="task-title"><span class="task-symbol">${icon("radio")}</span><div><small>${escapeHtml(task.id)}</small><h2>${escapeHtml(task.name)}</h2><p>${escapeHtml(taskSource(task))} · ${escapeHtml(taskScene(task))}</p></div><span class="running-badge">${task.status === "stopping" ? "停止中" : task.status === "preparing" ? "准备中" : "运行中"}</span></div>
     <div class="progress-copy"><span>采集进度</span><strong>${taskCompleted(task)} / ${taskTarget(task)} 条</strong></div>
     <div class="progress-track"><i style="width:${taskPercent(task)}%"></i></div>
-    <div class="task-stats"><div><small>当前工位</small><strong>${escapeHtml(task.stationId)}</strong></div><div><small>任务负责人</small><strong>${escapeHtml(taskOwner(task))}</strong></div><div><small>启动时间</small><strong>${escapeHtml(taskStartedAt(task))}</strong></div><div><small>成功率</small><strong>${taskCompleted(task) ? "模拟" : "--"}</strong></div></div>
+    <div class="task-stats"><div><small>当前工位</small><strong>${escapeHtml(task.stationId)}</strong></div><div><small>任务负责人</small><strong>${escapeHtml(taskOwner(task))}</strong></div><div><small>启动时间</small><strong>${escapeHtml(taskStartedAt(task))}</strong></div><div><small>完成进度</small><strong>${taskPercent(task)}%</strong></div></div>
     <div class="task-foot"><span>${icon("activity")} ${task.status === "preparing" ? "正在准备 RoboTwin 运行环境" : "服务端已同步任务状态"}</span><button class="danger-button" id="stop-task" data-task-id="${escapeHtml(task.id)}" ${task.status === "stopping" ? "disabled" : ""}>停止任务</button></div>
   </${wrapper}>`;
 };
@@ -174,10 +139,10 @@ const renderActiveTasks = (tasks) => {
   `;
 };
 
-const renderStationHealth = () => state.stations.map((station) => {
+const renderStationHealth = () => state.stations.length ? state.stations.map((station) => {
   const status = stationStatus(station);
   return `<div class="health-row"><span class="station-mini ${status}">${icon("monitor")}</span><div><strong>${station.id}</strong><small>${station.host}</small></div><span class="health-state ${status}">${stationLabel(status)}</span></div>`;
-}).join("");
+}).join("") : `<div class="empty-task station-empty"><span>${icon("wifi")}</span><h2>暂无工位心跳</h2><p>登记工位并启动 Agent 后，状态会自动同步。</p></div>`;
 
 const formatLastSeen = (value) => {
   if (!value) return "从未上报";
@@ -203,7 +168,7 @@ const renderStationManagementPage = () => {
   const busyStations = state.stations.filter((station) => stationStatus(station) === "busy").length;
   const offlineStations = state.stations.length - onlineStations;
   const selected = state.stations.find((station) => station.id === state.stationDetailId) || state.stations[0];
-  const selectedStatus = stationStatus(selected);
+  const selectedStatus = selected ? stationStatus(selected) : "unknown";
   const selectedJob = state.jobs.find((job) => job.id === selected?.activeJobId)
     || state.jobs.find((job) => job.stationId === selected?.id && activeJobStatuses.has(job.status));
 
@@ -224,7 +189,7 @@ const renderStationManagementPage = () => {
       <section class="panel station-directory-panel">
         <div class="panel-heading"><div><span>工位列表</span><small>固定 ID 用于任务分配和状态同步</small></div><span class="panel-count">${state.stations.length} 个</span></div>
         <div class="station-directory">
-          ${state.stations.map((station) => {
+          ${state.stations.length ? state.stations.map((station) => {
             const status = stationStatus(station);
             return `<button class="station-directory-row ${state.stationDetailId === station.id ? "selected" : ""}" data-station-detail="${escapeHtml(station.id)}">
               <span class="station-directory-icon ${status}">${icon("monitor")}</span>
@@ -233,7 +198,7 @@ const renderStationManagementPage = () => {
               <span class="status-pill ${status}"><i></i>${stationLabel(status) || "未知"}</span>
               <span class="station-directory-arrow">${icon("chevron")}</span>
             </button>`;
-          }).join("")}
+          }).join("") : `<div class="settings-empty"><span>${icon("monitor")}</span><strong>暂无已登记工位</strong><small>请在平台设置中登记真实工位。</small></div>`}
         </div>
       </section>
 
@@ -252,6 +217,70 @@ const renderStationManagementPage = () => {
           <div class="station-capabilities"><small>已登记能力</small><div>${(selected.capabilities || []).length ? selected.capabilities.map((capability) => `<span>${escapeHtml(capability)}</span>`).join("") : "<span>尚未登记执行能力</span>"}</div></div>
           <div class="station-detail-note">${selectedStatus === "offline" ? `${icon("activity")}工位当前离线，后续 Agent 接入后将自动更新心跳。` : selectedJob ? `${icon("activity")}该工位正在执行任务，其他用户将看到相同状态。` : `${icon("wifi")}工位当前可用于创建 RoboTwin 仿真采集任务。`}</div>
         </div>` : `<div class="empty-task"><span>${icon("monitor")}</span><h2>暂无工位</h2><p>等待管理员登记工位。</p></div>`}
+      </section>
+    </div>
+  `;
+};
+
+const renderSettingsPage = () => {
+  if (state.currentUser?.role !== "admin") {
+    return `<div class="panel empty-task"><span>${icon("settings")}</span><h2>无权访问平台设置</h2><p>只有管理员可以审核账户和登记工位。</p></div>`;
+  }
+  return `
+    <div class="page-heading"><div><span class="eyebrow">PLATFORM SETTINGS</span><h1>平台设置</h1><p>登记、查看和管理真实执行工位。</p></div><button class="ghost-button" id="refresh-settings">${icon("activity")}刷新</button></div>
+    <div class="settings-grid">
+      <section class="panel settings-panel">
+        <div class="panel-heading"><div><span>登记工位</span><small>创建后将生成一次性 Agent Token</small></div></div>
+        <form id="station-register-form" class="settings-form">
+          <div class="form-row"><label><span>工位 ID（可选）</span><input name="stationId" placeholder="例如 ST-01" /></label><label><span>工位名称</span><input name="name" placeholder="真实工位名称" required /></label></div>
+          <div class="form-row"><label><span>主机名</span><input name="host" /></label><label><span>局域网 IP</span><input name="ip" /></label></div>
+          <div class="form-row"><label><span>GPU 型号</span><input name="gpu" placeholder="由 Agent 心跳更新" /></label><label><span>GPU 数量</span><input name="gpuCount" type="number" min="0" value="0" /></label></div>
+          <label><span>能力（逗号分隔）</span><input name="capabilities" value="robotwin.collection,robotwin.replay" /></label>
+          <button class="primary-button" type="submit">${icon("plus")}登记并生成 Token</button>
+          ${state.stationRegistrationResult ? `<div class="token-result"><strong>请立即保存 Agent Token</strong><code>${escapeHtml(state.stationRegistrationResult.agentToken)}</code><small>服务端只返回这一次；之后只能重新签发。</small></div>` : ""}
+        </form>
+      </section>
+
+      <section class="panel settings-panel">
+        <div class="panel-heading"><div><span>已登记工位</span><small>删除没有历史数据的工位；有历史数据的工位会被安全停用</small></div></div>
+        <div class="settings-list">${state.stations.length ? state.stations.map((station) => `<div class="user-row"><div><strong>${escapeHtml(station.name)}</strong><small>${escapeHtml(station.id)} · ${escapeHtml(station.host || "未上报")} · ${escapeHtml(station.ip || "未上报")}</small></div><span class="status-pill ${stationStatus(station)}"><i></i>${stationLabel(stationStatus(station))}</span><button class="danger-button" data-delete-station="${escapeHtml(station.id)}">删除工位</button></div>`).join("") : `<div class="settings-empty"><span>${icon("monitor")}</span><strong>暂无已登记工位</strong><small>登记真实工位后会显示在这里。</small></div>`}</div>
+      </section>
+
+    </div>
+  `;
+};
+
+const renderCatalogSettingsPage = () => {
+  if (state.currentUser?.role !== "admin") {
+    return `<div class="panel empty-task"><span>${icon("settings")}</span><h2>无权访问采集配置</h2><p>只有管理员可以修改采集方式、仿真场景和任务配置。</p></div>`;
+  }
+  const methods = state.catalog.collection?.methods || [];
+  const tasks = state.catalog.collection?.tasks || [];
+  return `
+    <div class="page-heading"><div><span class="eyebrow">COLLECTION CATALOG</span><h1>采集配置</h1><p>维护任务创建页的采集方式、仿真场景和任务配置。</p></div><button class="primary-button" id="save-catalog">${icon("archive")}保存配置</button></div>
+    <form id="catalog-form" class="catalog-editor">
+      <section class="panel settings-panel"><div class="panel-heading"><div><span>采集方式</span><small>Agent 采集需要 Station Agent；人工采集由服务端直接处理</small></div></div><div class="catalog-methods">${methods.map((method) => `<label><span>${escapeHtml(method.id)}</span><input data-method-id="${escapeHtml(method.id)}" value="${escapeHtml(method.label)}" required /></label>`).join("")}</div></section>
+      <section class="panel settings-panel"><div class="panel-heading"><div><span>仿真场景与任务配置</span><small>每个场景至少保留一个任务配置</small></div><button type="button" class="ghost-button" id="add-catalog-task">${icon("plus")}新增场景</button></div><div id="catalog-tasks" class="catalog-tasks">${tasks.map((task, index) => `<div class="catalog-task-row" data-task-index="${index}"><label><span>场景标识</span><input data-task-name value="${escapeHtml(task.taskName)}" required /></label><label><span>场景名称</span><input data-task-label value="${escapeHtml(task.label)}" required /></label><label><span>任务配置（逗号分隔）</span><input data-task-configs value="${escapeHtml(task.configs.join(","))}" required /></label><button type="button" class="danger-button" data-remove-catalog-task>删除</button></div>`).join("")}</div></section>
+    </form>
+  `;
+};
+
+const renderAccountManagementPage = () => {
+  if (state.currentUser?.role !== "admin") {
+    return `<div class="panel empty-task"><span>${icon("user")}</span><h2>无权访问账户管理</h2><p>只有管理员可以处理注册申请和用户状态。</p></div>`;
+  }
+  const pendingRequests = state.registrationRequests.filter((item) => item.status === "pending");
+  const statusText = { active: "正常", disabled: "已停用", pending: "待审核", rejected: "已拒绝" };
+  return `
+    <div class="page-heading"><div><span class="eyebrow">ACCOUNT MANAGEMENT</span><h1>账户管理</h1><p>处理注册申请，维护用户角色、工位绑定和账户状态。</p></div><button class="ghost-button" id="refresh-accounts">${icon("activity")}刷新</button></div>
+    <div class="settings-grid">
+      <section class="panel settings-panel settings-accounts-panel">
+        <div class="panel-heading"><div><span>注册申请</span><small>${pendingRequests.length} 个待审核</small></div></div>
+        <div class="settings-list">${pendingRequests.length ? pendingRequests.map((item) => `<div class="registration-row" data-request-id="${escapeHtml(item.id)}"><div><strong>${escapeHtml(item.displayName)}</strong><small>${escapeHtml(item.username)} · ${escapeHtml(item.createdAt)}</small></div><select data-review-role aria-label="审核角色"><option value="viewer">查看者</option><option value="operator">操作员</option><option value="admin">管理员</option></select><select data-review-station aria-label="绑定工位" disabled><option value="">仅操作员需要绑定工位</option>${state.stations.map((station) => `<option value="${escapeHtml(station.id)}">${escapeHtml(station.id)}</option>`).join("")}</select><button class="secondary-button" data-review="approve">通过</button><button class="danger-button" data-review="reject">拒绝</button></div>`).join("") : `<div class="settings-empty"><span>${icon("user")}</span><strong>暂无待审核申请</strong><small>新用户提交注册后会显示在这里。</small></div>`}</div>
+      </section>
+      <section class="panel settings-panel settings-accounts-panel">
+        <div class="panel-heading"><div><span>用户账户</span><small>角色和状态由服务端数据库管理</small></div></div>
+        <div class="settings-list">${state.users.length ? state.users.map((user) => `<div class="user-row" data-user-manage-id="${escapeHtml(user.id)}" data-user-role="${escapeHtml(user.role)}" data-user-station="${escapeHtml(user.assignedStationId || "")}"><div><strong>${escapeHtml(user.displayName || user.username)}</strong><small>${escapeHtml(user.username)} · ${escapeHtml(roleLabel(user.role))} · ${escapeHtml(user.assignedStationId || "未绑定工位")}</small></div><span class="status-pill ${user.status}"><i></i>${statusText[user.status] || user.status}</span>${user.role === "admin" ? "" : `<button class="ghost-button" data-user-status="${escapeHtml(user.id)}" data-status="${user.status === "disabled" ? "active" : "disabled"}">${user.status === "disabled" ? "启用" : "停用"}</button>`}</div>`).join("") : `<div class="settings-empty"><span>${icon("user")}</span><strong>暂无账户</strong><small>账户数据由服务端返回。</small></div>`}</div>
       </section>
     </div>
   `;
@@ -357,7 +386,7 @@ const renderAssetManagementPage = () => {
           ${filteredDatasets.length ? filteredDatasets.map((dataset) => {
             const datasetEpisodes = episodes.filter((episode) => episode.datasetId === dataset.id);
             const size = datasetEpisodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
-            return `<button class="asset-row ${selected?.id === dataset.id ? "selected" : ""}" data-asset-detail="${escapeHtml(dataset.id)}">
+            return `<button class="asset-row ${selected?.id === dataset.id ? "selected" : ""}" data-asset-detail="${escapeHtml(dataset.id)}" data-resource-type="dataset" data-resource-id="${escapeHtml(dataset.id)}">
               <span class="asset-row-icon ${assetStatusClass(dataset.status)}">${icon("database")}</span>
               <span class="asset-row-main"><strong>${escapeHtml(dataset.name)}</strong><small>${escapeHtml(dataset.id)} · ${escapeHtml(dataset.taskName || "RoboTwin")}</small></span>
               <span class="asset-row-owner"><small>采集人</small><strong>${escapeHtml(dataset.requestedByName || dataset.requestedBy || "--")}</strong></span>
@@ -367,7 +396,7 @@ const renderAssetManagementPage = () => {
               <span class="asset-status ${assetStatusClass(dataset.status)}">${assetStatusLabel(dataset.status)}</span>
               <span class="asset-row-arrow">${icon("chevron")}</span>
             </button>`;
-          }).join("") : `<div class="asset-empty"><span>${icon("database")}</span><h2>没有匹配的数据集</h2><p>调整搜索关键词或筛选条件后重试。</p></div>`}
+          }).join("") : `<div class="asset-empty"><span>${icon("database")}</span><h2>${datasets.length ? "没有匹配的数据集" : "暂无数据集"}</h2><p>${datasets.length ? "调整搜索关键词或筛选条件后重试。" : "完成采集或上传真实数据后，数据集会显示在这里。"}</p></div>`}
         </div>
       </section>
 
@@ -379,25 +408,25 @@ const renderAssetManagementPage = () => {
           <div class="asset-files-heading"><span>数据文件</span><small>${selectedFiles.length ? `${selectedFiles.length} 个文件` : "暂无文件"}</small></div>
           ${selectedFiles.length ? `<div class="asset-download-card"><span class="asset-download-icon">${icon("archive")}</span><div class="asset-download-copy"><strong>完整数据集</strong><span>${selectedFiles.length} 个文件 · ${formatBytes(selectedSize)}</span><small>包含完整目录结构，已自动排除 .cache 缓存文件</small></div><a class="asset-download-button" href="${api.getDatasetArchiveUrl(selected.id)}" download aria-label="下载完整数据集 ZIP">${icon("download")}<span>下载 ZIP</span></a></div>` : `<div class="asset-file-empty">该数据集暂无可下载文件。</div>`}
           <div class="asset-episodes-heading"><span>包含轨迹</span><small>${selectedEpisodes.length} 条</small></div>
-          <div class="asset-episodes">${selectedEpisodes.length ? selectedEpisodes.slice(0, 8).map((episode) => `<div class="asset-episode-row"><span>${icon("layers")}</span><div><strong>${escapeHtml(episode.id)}</strong><small>${episode.frames || 0} 帧 · ${formatDuration(episode.durationSeconds)} · ${formatBytes(episode.sizeBytes)}</small></div><span class="quality ${episode.quality === "passed" ? "passed" : "pending"}">${episode.quality === "passed" ? "通过" : "待检查"}</span></div>`).join("") : `<div class="asset-episode-empty">当前数据集还没有登记轨迹。</div>`}</div>
+          <div class="asset-episodes">${selectedEpisodes.length ? selectedEpisodes.slice(0, 8).map((episode) => `<div class="asset-episode-row" data-resource-type="episode" data-resource-id="${escapeHtml(episode.id)}"><span>${icon("layers")}</span><div><strong>${escapeHtml(episode.id)}</strong><small>${episode.frames || 0} 帧 · ${formatDuration(episode.durationSeconds)} · ${formatBytes(episode.sizeBytes)}</small></div><span class="quality ${episode.quality === "passed" ? "passed" : "pending"}">${episode.quality === "passed" ? "通过" : "待检查"}</span></div>`).join("") : `<div class="asset-episode-empty">当前数据集还没有登记轨迹。</div>`}</div>
           <div class="asset-detail-note">${icon("activity")}文件上传、目录扫描和校验链路已可用；真实 RoboTwin 任务完成后的 Agent 自动关联仍待接入。</div>
         </div>` : `<div class="asset-empty"><span>${icon("database")}</span><h2>暂无数据集</h2><p>完成一次采集后，数据集会显示在这里。</p></div>`}
       </section>
     </div>
   `;
 };
-const renderTrajectories = () => state.episodes.map((trajectory) => `
-  <tr>
+const renderTrajectories = () => state.episodes.length ? state.episodes.map((trajectory) => `
+  <tr data-resource-type="episode" data-resource-id="${escapeHtml(trajectory.id)}">
     <td><strong>${escapeHtml(trajectory.id)}</strong><small>${escapeHtml(new Date(trajectory.createdAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }))}</small></td>
     <td>${escapeHtml(trajectory.task || trajectory.taskName || "RoboTwin 轨迹")}</td>
     <td><span class="source-tag">${escapeHtml(trajectory.stationId)}</span></td>
-    <td>${trajectory.frames} 帧</td>
+    <td>${trajectory.frames ?? 0} 帧</td>
     <td>${formatDuration(trajectory.durationSeconds)}</td>
     <td>${formatBytes(trajectory.sizeBytes)}</td>
     <td><span class="quality ${trajectory.quality === "passed" || trajectory.quality === "通过" ? "passed" : "pending"}">${trajectory.quality === "passed" || trajectory.quality === "通过" ? "通过" : "待检查"}</span></td>
     <td><button class="table-action" data-preview="${escapeHtml(trajectory.id)}">${icon("play")}预览</button></td>
   </tr>
-`).join("");
+`).join("") : `<tr><td colspan="8"><div class="table-empty"><span>${icon("layers")}</span><strong>暂无采集轨迹</strong><small>完成采集任务并通过校验后，轨迹会显示在这里。</small></div></td></tr>`;
 
 const renderApp = () => {
   const selectedStation = state.stations.find((station) => station.id === state.selectedStationId);
@@ -416,26 +445,28 @@ const renderApp = () => {
         <div class="scope-label">数据采集平台</div>
         <nav>
           <a class="${state.currentView === "overview" ? "active" : ""}" href="#overview">${icon("grid")}<span>总览</span></a>
-          <a class="${state.currentView === "collection" ? "active" : ""}" href="#collection">${icon("radio")}<span>采集中心</span><b>2</b></a>
+          <a class="${state.currentView === "collection" ? "active" : ""}" href="#collection">${icon("radio")}<span>采集中心</span></a>
           <a class="${state.currentView === "datasets" ? "active" : ""}" href="#datasets">${icon("database")}<span>数据资产</span></a>
           <a href="#playback">${icon("play")}<span>轨迹回放</span></a>
         </nav>
         <div class="scope-label secondary">系统</div>
         <nav>
           <a class="${state.currentView === "stations" ? "active" : ""}" href="#stations">${icon("monitor")}<span>工位管理</span></a>
-          <a href="#settings">${icon("settings")}<span>平台设置</span></a>
+          <a class="${state.currentView === "settings" ? "active" : ""}" href="#settings">${icon("settings")}<span>平台设置</span></a>
+          ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "catalog" ? "active" : ""}" href="#catalog">${icon("layers")}<span>采集配置</span></a>` : ""}
+          ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "accounts" ? "active" : ""}" href="#accounts">${icon("user")}<span>账户管理</span></a>` : ""}
         </nav>
         <div class="sidebar-foot">
           <span class="agent-dot"></span>
-          <span><strong>${state.apiOnline ? "服务端同步正常" : "演示数据模式"}</strong><small>${state.stations.length} 个工位 · ${onlineStations} 个在线</small></span>
+          <span><strong>${state.apiOnline ? "服务端同步正常" : "服务端未连接"}</strong><small>${state.stations.length} 个工位 · ${onlineStations} 个在线</small></span>
         </div>
       </aside>
 
       <main class="workspace">
         <header class="topbar">
-          <div class="breadcrumb"><span>${state.currentView === "stations" ? "系统" : state.currentView === "datasets" ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : "仿真采集"}</strong></div>
+          <div class="breadcrumb"><span>${["stations", "settings", "catalog", "accounts"].includes(state.currentView) ? "系统" : state.currentView === "datasets" ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : state.currentView === "settings" ? "平台设置" : state.currentView === "catalog" ? "采集配置" : state.currentView === "accounts" ? "账户管理" : "仿真采集"}</strong></div>
           <div class="top-actions">
-            <span class="network-state">${icon("wifi")}${state.apiOnline ? "服务端在线" : "演示数据"}</span>
+            <span class="network-state">${icon("wifi")}${state.apiOnline ? "服务端在线" : "服务端未连接"}</span>
             <button class="station-switch ${canSelectStation ? "" : "locked"}" id="station-switch" ${canSelectStation ? "" : "disabled title=\"普通操作员使用绑定工位\""}>${icon("monitor")}<span>${stationLabelText}</span>${canSelectStation ? icon("chevron") : icon("archive")}</button>
             <button class="avatar" id="account-button" title="${state.currentUser ? `${escapeHtml(state.currentUser.displayName)} · 退出登录` : "账户"}">${escapeHtml(accountInitials(state.currentUser))}</button>
           </div>
@@ -458,7 +489,7 @@ const renderApp = () => {
           </section>
 
           <div class="content-grid">
-            <section class="panel task-panel" id="active-task-panel">${renderActiveTasks(state.jobs.filter((job) => activeJobStatuses.has(job.status)))}</section>
+          <section class="panel task-panel" id="active-task-panel">${renderActiveTasks(state.jobs.filter((job) => activeJobStatuses.has(job.status)))}</section>
 
             <section class="panel health-panel">
               <div class="panel-heading"><div><span>工位运行状态</span></div><button class="icon-button" id="open-stations">${icon("grid")}</button></div>
@@ -482,14 +513,28 @@ const renderApp = () => {
         <div class="auth-copy"><span class="eyebrow">EMBODIED DATA OPERATIONS</span><h1>让每一次采集<br />都有迹可循</h1><p>连接仿真与真实工位，统一任务状态、轨迹数据和采集流程。</p><div class="auth-features"><span>${icon("radio")}实时任务同步</span><span>${icon("layers")}轨迹资产管理</span><span>${icon("monitor")}多工位协同</span></div></div>
       </div>
       <div class="auth-panel">
-        <form class="login-card" id="login-form">
+        <div class="login-card">
           <div class="brand login-brand">${brandLogo()}<span><strong>HT</strong>Station</span></div>
-          <span class="eyebrow">INTERNAL ACCESS</span><h2>登录采集平台</h2><p>使用个人账户登录，任务将记录实际操作人。</p>
-          <label><span>账户</span><div class="login-input">${icon("user")}<input name="username" autocomplete="username" value="operator" required /></div></label>
-          <label><span>密码</span><div class="login-input">${icon("archive")}<input name="password" type="password" autocomplete="current-password" value="htstation" required /></div></label>
-          <button class="primary-button login-button" type="submit">登录并选择工位${icon("chevron")}</button>
-          <div class="login-note"><i></i>局域网身份服务已连接 · 第一版</div>
-        </form>
+          <div class="auth-tabs" role="tablist" aria-label="账户操作"><button type="button" class="${state.authMode === "login" ? "active" : ""}" data-auth-mode="login">登录</button><button type="button" class="${state.authMode === "register" ? "active" : ""}" data-auth-mode="register">注册账户</button></div>
+          <form id="login-form" class="${state.authMode === "login" ? "" : "hidden"}">
+            <span class="eyebrow">INTERNAL ACCESS</span><h2>登录采集平台</h2><p>使用个人账户登录，任务将记录实际操作人。</p>
+            <label><span>账户</span><div class="login-input">${icon("user")}<input name="username" autocomplete="username" required /></div></label>
+            <label><span>密码</span><div class="login-input">${icon("archive")}<input name="password" type="password" autocomplete="current-password" required /></div></label>
+            <button class="primary-button login-button" type="submit">登录并选择工位${icon("chevron")}</button>
+            <div class="login-note"><i></i>${state.apiOnline ? "身份服务已连接" : "等待身份服务连接"}</div>
+          </form>
+          <form id="register-form" class="${state.authMode === "register" ? "" : "hidden"}">
+            <span class="eyebrow">REQUEST ACCESS</span><h2>注册账户</h2><p>提交后由管理员审核，审核通过后即可登录。</p>
+            <label><span>用户名</span><div class="login-input">${icon("user")}<input name="username" autocomplete="username" minlength="3" maxlength="32" required /></div></label>
+            <label><span>显示名称</span><div class="login-input">${icon("user")}<input name="displayName" maxlength="64" required /></div></label>
+            <label><span>密码</span><div class="login-input">${icon("archive")}<input name="password" type="password" autocomplete="new-password" minlength="8" required /></div></label>
+            <label><span>确认密码</span><div class="login-input">${icon("archive")}<input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" required /></div></label>
+            <label><span>工号（可选）</span><div class="login-input">${icon("layers")}<input name="employeeId" maxlength="64" /></div></label>
+            <button class="primary-button login-button" type="submit">提交注册申请${icon("chevron")}</button>
+            <div class="registration-feedback hidden" id="registration-feedback" role="alert"></div>
+            ${state.registrationResult ? `<div class="login-note registration-success"><i></i>申请已提交：${escapeHtml(state.registrationResult.requestId)}，审核通过后可登录。</div>` : ""}
+          </form>
+        </div>
       </div>
     </div>
 
@@ -505,8 +550,8 @@ const renderApp = () => {
       <section class="modal task-modal">
         <header><div><span class="eyebrow">NEW COLLECTION</span><h2>新建仿真采集任务</h2><p>配置 RoboTwin 场景与采集数量，首版使用模拟进程。</p></div><button class="modal-close" data-close="task-modal">${icon("x")}</button></header>
         <form id="task-form">
-          <label><span>任务名称</span><input name="name" value="抓取药瓶并放置到托盘" required /></label>
-          <div class="form-row"><label><span>采集方式</span><select name="source"><option>RoboTwin 仿真采集</option><option disabled>Panthera 摇操采集（后续）</option></select></label><label><span>执行工位</span><select name="station" ${canSelectStation ? "" : "disabled"}>${state.stations.filter((station) => stationStatus(station) !== "offline" && (canSelectStation || station.id === state.boundStationId)).map((station) => `<option value="${station.id}" ${state.selectedStationId === station.id ? "selected" : ""}>${station.name} · ${station.id}</option>`).join("")}</select>${canSelectStation ? "" : `<input type="hidden" name="station" value="${escapeHtml(state.boundStationId)}" />`}<small class="field-note">${canSelectStation ? "管理员可调度其他工位" : `当前账户绑定：${escapeHtml(state.boundStationId || "未绑定")}`}</small></label></div>
+          <label><span>任务名称</span><input name="name" placeholder="填写本次采集任务名称" required /></label>
+          <div class="form-row"><label><span>采集方式</span><select name="collectionMode">${(state.catalog.collection?.methods || []).map((method) => `<option value="${escapeHtml(method.id)}" ${method.id === "manual" ? "selected" : ""}>${escapeHtml(method.label)}</option>`).join("")}</select><small class="field-note">人工采集不要求 Agent 在线；Agent 采集由目标工位领取任务。</small></label><label><span>执行工位</span><select name="station" ${canSelectStation ? "" : "disabled"}>${state.stations.filter((station) => canSelectStation || station.id === state.boundStationId).map((station) => `<option value="${station.id}" ${state.selectedStationId === station.id ? "selected" : ""}>${station.name} · ${station.id} · ${stationLabel(stationStatus(station))}</option>`).join("")}</select>${canSelectStation ? "" : `<input type="hidden" name="station" value="${escapeHtml(state.boundStationId)}" />`}<small class="field-note">${canSelectStation ? "管理员可调度其他工位，人工采集可使用离线工位" : `当前账户绑定：${escapeHtml(state.boundStationId || "未绑定")}`}</small></label></div>
           <label><span>仿真场景</span><select name="scene">${(state.catalog.collection?.tasks || []).map((task) => `<option value="${escapeHtml(task.taskName)}">${escapeHtml(task.taskName)} · ${escapeHtml(task.label || "")}</option>`).join("")}</select></label>
           <label><span>任务配置</span><select name="taskConfig">${(state.catalog.collection?.tasks || []).flatMap((task) => (task.configs || []).map((config) => `<option value="${escapeHtml(config)}">${escapeHtml(config)}</option>`)).join("")}</select></label>
           <div class="form-row"><label><span>目标轨迹数</span><input name="target" type="number" min="1" max="1000" value="50" /></label><label><span>GPU 编号</span><input name="gpuId" type="number" min="0" max="15" value="0" /></label></div>
@@ -518,9 +563,22 @@ const renderApp = () => {
     </div>
 
     <div class="modal-backdrop hidden" id="preview-modal" role="dialog" aria-modal="true" aria-label="轨迹预览">
-      <section class="modal preview-modal"><header><div><span class="eyebrow">TRAJECTORY PREVIEW</span><h2>轨迹预览</h2><p id="preview-subtitle">EP-000034 · RoboTwin</p></div><button class="modal-close" data-close="preview-modal">${icon("x")}</button></header><div class="preview-stage"><div class="sim-grid"></div><div class="sim-object object-a"></div><div class="sim-object object-b"></div><div class="robot-arm arm-left"><i></i><b></b></div><div class="robot-arm arm-right"><i></i><b></b></div><span class="camera-label">CAMERA / HEAD</span><button class="preview-play">${icon("play")}</button><div class="timeline"><i></i></div></div><div class="preview-meta"><span><small>帧</small><strong>001 / 428</strong></span><span><small>关节数</small><strong>14 DoF</strong></span><span><small>图像流</small><strong>3 路</strong></span><span><small>采样频率</small><strong>25 Hz</strong></span></div></section>
+      <section class="modal preview-modal"><header><div><span class="eyebrow">TRAJECTORY PREVIEW</span><h2>轨迹预览</h2><p id="preview-subtitle">尚未选择轨迹</p></div><button class="modal-close" data-close="preview-modal">${icon("x")}</button></header><div class="preview-stage"><div class="sim-grid"></div><div class="sim-object object-a"></div><div class="sim-object object-b"></div><div class="robot-arm arm-left"><i></i><b></b></div><div class="robot-arm arm-right"><i></i><b></b></div><span class="camera-label">SAPIEN VIEWER</span><button class="preview-play">${icon("play")}</button><div class="timeline"><i></i></div></div><div class="preview-meta"><span><small>数据帧</small><strong class="preview-frames">--</strong></span><span><small>轨迹时长</small><strong class="preview-duration">--</strong></span><span><small>数据大小</small><strong class="preview-size">--</strong></span><span><small>质量状态</small><strong class="preview-quality">--</strong></span></div></section>
     </div>
 
+    <div class="modal-backdrop hidden" id="account-modal" role="dialog" aria-modal="true" aria-label="个人信息">
+      <section class="modal account-modal">
+        <header><div><span class="eyebrow">PERSONAL PROFILE</span><h2>个人信息</h2><p>当前登录账户和权限信息。</p></div><button class="modal-close" data-close="account-modal">${icon("x")}</button></header>
+        <div class="account-profile">
+          <div class="account-profile-head"><span class="account-profile-avatar">${escapeHtml(accountInitials(state.currentUser))}</span><div><h3>${escapeHtml(state.currentUser?.displayName || "未登录")}</h3><p>${escapeHtml(state.currentUser?.username || "--")}</p></div><span class="status-pill ${state.currentUser?.status || "active"}"><i></i>${state.currentUser?.status === "disabled" ? "已停用" : "正常"}</span></div>
+          <div class="account-profile-grid"><div><small>用户 ID</small><strong>${escapeHtml(state.currentUser?.id || "--")}</strong></div><div><small>身份</small><strong>${escapeHtml(roleLabel(state.currentUser?.role))}</strong></div><div><small>用户名</small><strong>${escapeHtml(state.currentUser?.username || "--")}</strong></div><div><small>绑定工位</small><strong>${escapeHtml(state.currentUser?.assignedStationId || "未绑定工位")}</strong></div></div>
+        </div>
+        <footer><span>${icon("user")}账户权限由管理员统一维护</span><button class="danger-button" id="logout-button">${icon("logout")}退出登录</button></footer>
+      </section>
+    </div>
+
+    <div class="context-menu hidden" id="resource-context-menu" role="menu"><button type="button" data-context-delete>${icon("archive")}删除<span>永久删除当前资源</span></button></div>
+    <div class="context-menu user-context-menu hidden" id="user-context-menu" role="menu"><button type="button" data-set-user-role="admin">${icon("user")}设为管理员</button><button type="button" data-set-user-role="operator">${icon("monitor")}设为操作员</button><button type="button" data-set-user-role="viewer">${icon("archive")}设为查看者</button><hr /><button type="button" class="context-danger" data-delete-user>${icon("x")}删除用户</button></div>
     <div class="toast-region" aria-live="polite"></div>
   `;
 };
@@ -543,11 +601,153 @@ const showToast = (message) => {
   window.setTimeout(() => toast.remove(), 3200);
 };
 
+const logoutCurrentUser = async () => {
+  try {
+    await api.logout();
+  } catch {
+    // 服务端不可用时也清理本地界面，避免继续显示已登录状态。
+  }
+  state.currentUser = null;
+  state.boundStationId = "";
+  state.selectedStationId = "";
+  state.registrationRequests = [];
+  state.users = [];
+  sessionStorage.removeItem("htstation.auth");
+  sessionStorage.removeItem("htstation.user");
+  sessionStorage.removeItem("htstation.station");
+  renderAndBind();
+};
+
+let contextMenuTarget = null;
+let contextMenuBound = false;
+let userContextTarget = null;
+let userContextMenuBound = false;
+
+const hideContextMenu = () => {
+  document.querySelector("#resource-context-menu")?.classList.add("hidden");
+  contextMenuTarget = null;
+};
+
+const hideUserContextMenu = () => {
+  document.querySelector("#user-context-menu")?.classList.add("hidden");
+  userContextTarget = null;
+};
+
+const bindResourceContextMenu = () => {
+  if (contextMenuBound) return;
+  contextMenuBound = true;
+  document.addEventListener("contextmenu", (event) => {
+    const target = event.target.closest?.("[data-resource-type][data-resource-id]");
+    if (!target || !["admin", "operator"].includes(state.currentUser?.role)) return;
+    event.preventDefault();
+    const menu = document.querySelector("#resource-context-menu");
+    if (!menu) return;
+    contextMenuTarget = { type: target.dataset.resourceType, id: target.dataset.resourceId };
+    menu.classList.remove("hidden");
+    menu.style.left = `${Math.min(event.clientX, window.innerWidth - 220)}px`;
+    menu.style.top = `${Math.min(event.clientY, window.innerHeight - 70)}px`;
+  });
+  document.addEventListener("click", (event) => {
+    if (event.target.closest?.("#resource-context-menu")) return;
+    hideContextMenu();
+  });
+  document.addEventListener("scroll", hideContextMenu, true);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hideContextMenu();
+  });
+  document.addEventListener("click", async (event) => {
+    if (!event.target.closest?.("[data-context-delete]") || !contextMenuTarget) return;
+    const target = contextMenuTarget;
+    hideContextMenu();
+    if (!window.confirm(`确认删除${target.type === "dataset" ? "数据集" : "轨迹"} ${target.id}？此操作不可恢复。`)) return;
+    try {
+      if (target.type === "dataset") {
+        await api.deleteDataset(target.id);
+        if (state.assetDetailId === target.id) {
+          state.assetDetailId = "";
+          state.assetFiles = [];
+        }
+      } else {
+        await api.deleteEpisode(target.id);
+      }
+      await refreshData({ silent: true });
+      showToast("资源已删除");
+    } catch (error) {
+      showToast(`删除失败：${error.message}`);
+    }
+  });
+};
+
+const bindUserContextMenu = () => {
+  if (userContextMenuBound) return;
+  userContextMenuBound = true;
+  document.addEventListener("contextmenu", (event) => {
+    const row = event.target.closest?.("[data-user-manage-id]");
+    if (!row || state.currentUser?.role !== "admin") return;
+    event.preventDefault();
+    const menu = document.querySelector("#user-context-menu");
+    if (!menu) return;
+    userContextTarget = {
+      id: row.dataset.userManageId,
+      role: row.dataset.userRole,
+      stationId: row.dataset.userStation || null,
+    };
+    menu.querySelectorAll("[data-set-user-role]").forEach((button) => {
+      button.disabled = button.dataset.setUserRole === userContextTarget.role || userContextTarget.id === state.currentUser.id;
+    });
+    const deleteButton = menu.querySelector("[data-delete-user]");
+    if (deleteButton) deleteButton.disabled = userContextTarget.id === state.currentUser.id;
+    menu.classList.remove("hidden");
+    menu.style.left = `${Math.min(event.clientX, window.innerWidth - 210)}px`;
+    menu.style.top = `${Math.min(event.clientY, window.innerHeight - 190)}px`;
+  });
+  document.addEventListener("click", (event) => {
+    if (event.target.closest?.("#user-context-menu")) return;
+    hideUserContextMenu();
+  });
+  document.addEventListener("scroll", hideUserContextMenu, true);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hideUserContextMenu();
+  });
+  document.addEventListener("click", async (event) => {
+    const roleButton = event.target.closest?.("[data-set-user-role]");
+    const deleteButton = event.target.closest?.("[data-delete-user]");
+    if ((!roleButton && !deleteButton) || !userContextTarget) return;
+    const target = userContextTarget;
+    hideUserContextMenu();
+    try {
+      if (roleButton) {
+        const role = roleButton.dataset.setUserRole;
+        let assignedStationId = null;
+        if (role === "operator") {
+          assignedStationId = window.prompt("请输入要绑定的工位 ID；留空表示暂不绑定", target.stationId || "")?.trim() || null;
+          if (assignedStationId && !state.stations.some((station) => station.id === assignedStationId)) {
+            showToast(`工位 ${assignedStationId} 不存在`);
+            return;
+          }
+        }
+        await api.updateUserRole(target.id, { role, assignedStationId });
+        showToast(`用户身份已修改为${roleLabel(role)}`);
+      } else {
+        if (!window.confirm("确认删除该用户？其会话和未完成注册申请也会被删除。")) return;
+        await api.deleteUser(target.id);
+        showToast("用户已删除");
+      }
+      await refreshData({ silent: true });
+    } catch (error) {
+      showToast(`用户操作失败：${error.message}`);
+    }
+  });
+};
+
 const applyCurrentView = () => {
   const page = document.querySelector("#page-content");
   if (!page) return;
   if (state.currentView === "stations") page.innerHTML = renderStationManagementPage();
   if (state.currentView === "datasets") page.innerHTML = renderAssetManagementPage();
+  if (state.currentView === "settings") page.innerHTML = renderSettingsPage();
+  if (state.currentView === "catalog") page.innerHTML = renderCatalogSettingsPage();
+  if (state.currentView === "accounts") page.innerHTML = renderAccountManagementPage();
 };
 
 const renderAndBind = () => {
@@ -557,6 +757,13 @@ const renderAndBind = () => {
 };
 
 const isModalOpen = () => Boolean(document.querySelector(".modal-backdrop:not(.hidden)"));
+const hasFocusedForm = () => Boolean(document.querySelector("form:focus-within"));
+const hasActiveTextSelection = () => {
+  const selection = window.getSelection?.();
+  return Boolean(selection && !selection.isCollapsed && selection.toString().trim());
+};
+
+const sameJson = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
 const refreshData = async ({ silent = false } = {}) => {
   if (!state.currentUser) return;
@@ -571,18 +778,40 @@ const refreshData = async ({ silent = false } = {}) => {
       api.getStorage(),
       api.getResources(),
     ]);
+    let dataChanged = !sameJson(state.stations, stations)
+      || !sameJson(state.jobs, jobs)
+      || !sameJson(state.datasets, datasets)
+      || !sameJson(state.episodes, episodes)
+      || !sameJson(state.catalog, catalog)
+      || !sameJson(state.system, { storage, resources });
     state.stations = stations;
     state.jobs = jobs;
     state.datasets = datasets;
     state.episodes = episodes;
     state.catalog = catalog;
     state.system = { storage, resources };
+    if (state.currentUser.role === "admin") {
+      const previousRequests = state.registrationRequests;
+      const previousUsers = state.users;
+      [state.registrationRequests, state.users] = await Promise.all([
+        api.getRegistrationRequests(),
+        api.getUsers(),
+      ]);
+      dataChanged = dataChanged
+        || !sameJson(previousRequests, state.registrationRequests)
+        || !sameJson(previousUsers, state.users);
+    } else {
+      state.registrationRequests = [];
+      state.users = [];
+    }
     state.apiOnline = true;
     if (state.selectedStationId && !state.stations.some((station) => station.id === state.selectedStationId)) {
       state.selectedStationId = "";
       sessionStorage.removeItem("htstation.station");
     }
-    renderAndBind();
+    // 轮询期间不要重绘正在编辑的表单，否则会丢失用户名、工位和任务草稿。
+    // 没有数据变化时不重绘；用户选中文字、复制或编辑表单时绝不替换 DOM。
+    if (dataChanged && !isModalOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
   } catch (error) {
     state.apiOnline = false;
     if (error instanceof ApiError && error.code === "AUTH_REQUIRED") {
@@ -597,7 +826,7 @@ const refreshData = async ({ silent = false } = {}) => {
       return;
     }
     if (!silent && !(error instanceof ApiError && error.code === "STATION_NOT_FOUND")) {
-      showToast(`服务端暂不可用，当前显示演示数据：${error.message}`);
+      showToast(`服务端暂不可用，列表保持为空：${error.message}`);
     }
   }
 };
@@ -612,6 +841,15 @@ const openTaskForm = () => {
 };
 
 const bindInteractions = () => {
+  bindResourceContextMenu();
+  bindUserContextMenu();
+  document.querySelectorAll("[data-auth-mode]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.authMode = button.dataset.authMode || "login";
+      renderAndBind();
+    });
+  });
+
   const loginForm = document.querySelector("#login-form");
   loginForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -638,20 +876,45 @@ const bindInteractions = () => {
     }
   });
 
-  document.querySelector("#account-button")?.addEventListener("click", async () => {
+  const registerForm = document.querySelector("#register-form");
+  const showRegistrationFeedback = (message, tone = "error") => {
+    const feedback = document.querySelector("#registration-feedback");
+    if (!feedback) return;
+    feedback.textContent = message;
+    feedback.className = `registration-feedback ${tone}`;
+  };
+  registerForm?.addEventListener("invalid", (event) => {
+    const label = event.target.closest("label")?.querySelector(":scope > span")?.textContent || "注册信息";
+    showRegistrationFeedback(`请检查“${label}”：${event.target.validationMessage}`);
+  }, true);
+  registerForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const formData = new FormData(registerForm);
+    const submitButton = registerForm.querySelector("button[type=submit]");
+    submitButton.disabled = true;
+    submitButton.textContent = "正在提交注册申请…";
+    showRegistrationFeedback("正在连接身份服务，请稍候…", "pending");
     try {
-      await api.logout();
-    } catch {
-      // 即使服务端暂时不可用，也清理本地界面状态，避免误以为仍在登录。
+      state.registrationResult = await api.register({
+        username: String(formData.get("username") || ""),
+        displayName: String(formData.get("displayName") || ""),
+        password: String(formData.get("password") || ""),
+        confirmPassword: String(formData.get("confirmPassword") || ""),
+        employeeId: String(formData.get("employeeId") || "") || null,
+      });
+      registerForm.reset();
+      renderAndBind();
+      showToast(`注册申请已提交：${state.registrationResult.requestId}`);
+    } catch (error) {
+      showRegistrationFeedback(`注册失败：${error.message}`);
+      showToast(`注册失败：${error.message}`);
+      submitButton.disabled = false;
+      submitButton.innerHTML = `提交注册申请${icon("chevron")}`;
     }
-    state.currentUser = null;
-    state.boundStationId = "";
-    state.selectedStationId = "";
-    sessionStorage.removeItem("htstation.auth");
-    sessionStorage.removeItem("htstation.user");
-    sessionStorage.removeItem("htstation.station");
-    renderAndBind();
   });
+
+  document.querySelector("#account-button")?.addEventListener("click", () => openModal("account-modal"));
+  document.querySelector("#logout-button")?.addEventListener("click", () => void logoutCurrentUser());
 
   document.querySelectorAll("#station-switch, #open-stations").forEach((button) => {
     button.addEventListener("click", () => {
@@ -676,6 +939,8 @@ const bindInteractions = () => {
       renderAndBind();
       showToast(isBusy
         ? `已进入 ${selectedStation.name}，该工位当前为监控模式`
+        : stationStatus(selectedStation) === "offline"
+          ? `已选择 ${selectedStation.name}，但该工位当前离线`
         : `已切换至 ${selectedStation.name}`);
     });
   });
@@ -695,6 +960,154 @@ const bindInteractions = () => {
     event.currentTarget.disabled = true;
     await refreshData({ silent: true });
     showToast("工位状态已刷新");
+  });
+
+  document.querySelector("#refresh-settings")?.addEventListener("click", async (event) => {
+    event.currentTarget.disabled = true;
+    await refreshData({ silent: true });
+    showToast("平台设置已刷新");
+  });
+
+  document.querySelector("#refresh-accounts")?.addEventListener("click", async (event) => {
+    event.currentTarget.disabled = true;
+    await refreshData({ silent: true });
+    showToast("账户数据已刷新");
+  });
+
+  document.querySelector("#save-catalog")?.addEventListener("click", async () => {
+    const form = document.querySelector("#catalog-form");
+    if (!form?.reportValidity()) return;
+    const methods = [...form.querySelectorAll("[data-method-id]")].map((input) => ({
+      id: input.dataset.methodId,
+      label: input.value.trim(),
+      requiresAgent: input.dataset.methodId === "agent",
+    }));
+    const tasks = [...form.querySelectorAll("[data-task-index]")].map((row) => ({
+      taskName: row.querySelector("[data-task-name]").value.trim(),
+      label: row.querySelector("[data-task-label]").value.trim(),
+      configs: row.querySelector("[data-task-configs]").value.split(",").map((item) => item.trim()).filter(Boolean),
+    }));
+    try {
+      state.catalog = await api.updateCatalog({ ...state.catalog, collection: { ...state.catalog.collection, methods, tasks } });
+      renderAndBind();
+      showToast("采集配置已保存");
+    } catch (error) {
+      showToast(`保存采集配置失败：${error.message}`);
+    }
+  });
+
+  document.querySelector("#add-catalog-task")?.addEventListener("click", () => {
+    const container = document.querySelector("#catalog-tasks");
+    if (!container) return;
+    const index = container.querySelectorAll("[data-task-index]").length;
+    const row = document.createElement("div");
+    row.className = "catalog-task-row";
+    row.dataset.taskIndex = index;
+    row.innerHTML = `<label><span>场景标识</span><input data-task-name required /></label><label><span>场景名称</span><input data-task-label required /></label><label><span>任务配置（逗号分隔）</span><input data-task-configs required /></label><button type="button" class="danger-button" data-remove-catalog-task>删除</button>`;
+    container.append(row);
+    row.querySelector("[data-task-name]")?.focus();
+  });
+
+  document.querySelectorAll("[data-remove-catalog-task]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      const rows = document.querySelectorAll("[data-task-index]");
+      if (rows.length <= 1) {
+        showToast("至少保留一个仿真场景");
+        return;
+      }
+      event.currentTarget.closest("[data-task-index]")?.remove();
+    });
+  });
+
+  document.querySelector("#station-register-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const formData = new FormData(form);
+    const submitButton = form.querySelector("button[type=submit]");
+    submitButton.disabled = true;
+    try {
+      state.stationRegistrationResult = await api.registerStation({
+        stationId: String(formData.get("stationId") || "").trim() || undefined,
+        name: String(formData.get("name") || "").trim(),
+        host: String(formData.get("host") || "").trim() || undefined,
+        ip: String(formData.get("ip") || "").trim() || undefined,
+        gpu: String(formData.get("gpu") || "").trim() || undefined,
+        gpuCount: Number(formData.get("gpuCount") || 0),
+        capabilities: String(formData.get("capabilities") || "").split(",").map((item) => item.trim()).filter(Boolean),
+      });
+      form.reset();
+      await refreshData({ silent: true });
+      renderAndBind();
+      showToast(`工位 ${state.stationRegistrationResult.station.id} 已登记，请保存 Agent Token`);
+    } catch (error) {
+      showToast(`登记工位失败：${error.message}`);
+      submitButton.disabled = false;
+    }
+  });
+
+  document.querySelectorAll("[data-delete-station]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      const stationId = event.currentTarget.dataset.deleteStation;
+      if (!window.confirm(`确认删除工位 ${stationId}？有历史任务或数据的工位会被安全停用。`)) return;
+      event.currentTarget.disabled = true;
+      try {
+        const result = await api.deleteStation(stationId);
+        state.stationRegistrationResult = null;
+        await refreshData({ silent: true });
+        showToast(result.mode === "disabled" ? `${stationId} 已停用并保留历史数据` : `${stationId} 已删除`);
+      } catch (error) {
+        showToast(`删除工位失败：${error.message}`);
+        event.currentTarget.disabled = false;
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-review]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      const row = event.currentTarget.closest("[data-request-id]");
+      if (!row) return;
+      const decision = event.currentTarget.dataset.review;
+      const role = row.querySelector("[data-review-role]")?.value || "viewer";
+      const assignedStationId = role === "operator" ? row.querySelector("[data-review-station]")?.value || null : null;
+      event.currentTarget.disabled = true;
+      try {
+        await api.reviewRegistration(row.dataset.requestId, {
+          decision,
+          role,
+          assignedStationId: decision === "approve" ? assignedStationId : null,
+          rejectionReason: decision === "reject" ? "管理员审核未通过" : null,
+        });
+        await refreshData({ silent: true });
+        showToast(decision === "approve" ? "注册申请已通过" : "注册申请已拒绝");
+      } catch (error) {
+        showToast(`处理注册申请失败：${error.message}`);
+        event.currentTarget.disabled = false;
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-review-role]").forEach((select) => {
+    select.addEventListener("change", () => {
+      const stationSelect = select.closest("[data-request-id]")?.querySelector("[data-review-station]");
+      if (!stationSelect) return;
+      stationSelect.disabled = select.value !== "operator";
+      if (stationSelect.disabled) stationSelect.value = "";
+    });
+  });
+
+  document.querySelectorAll("[data-user-status]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      const target = event.currentTarget;
+      target.disabled = true;
+      try {
+        await api.setUserStatus(target.dataset.userStatus, target.dataset.status);
+        await refreshData({ silent: true });
+        showToast("用户状态已更新");
+      } catch (error) {
+        showToast(`更新用户状态失败：${error.message}`);
+        target.disabled = false;
+      }
+    });
   });
 
   document.querySelectorAll("[data-asset-detail]").forEach((button) => {
@@ -787,6 +1200,7 @@ const bindInteractions = () => {
           taskConfig: String(formData.get("taskConfig")),
           gpuId: Number(formData.get("gpuId")),
           episodeCount: Number(formData.get("target")),
+          collectionMode: String(formData.get("collectionMode") || "manual"),
         },
       });
       state.selectedStationId = stationId;
@@ -823,7 +1237,10 @@ const bindInteractions = () => {
       if (!trajectory) return;
       state.previewEpisodeId = trajectory.id;
       document.querySelector("#preview-subtitle").textContent = `${trajectory.id} · ${trajectory.stationId} · RoboTwin`;
-      document.querySelector(".preview-meta strong").textContent = `001 / ${trajectory.frames || 0}`;
+      document.querySelector(".preview-frames").textContent = `${trajectory.frames || 0} 帧`;
+      document.querySelector(".preview-duration").textContent = formatDuration(trajectory.durationSeconds);
+      document.querySelector(".preview-size").textContent = formatBytes(trajectory.sizeBytes);
+      document.querySelector(".preview-quality").textContent = trajectory.quality === "passed" ? "通过" : "待检查";
       document.querySelector(".preview-stage")?.classList.remove("playing");
       openModal("preview-modal");
     });
@@ -853,7 +1270,7 @@ const bindInteractions = () => {
   document.querySelectorAll(".sidebar a").forEach((link) => {
     link.addEventListener("click", (event) => {
       const view = link.getAttribute("href")?.replace(/^#/, "");
-      if (["collection", "stations", "datasets"].includes(view)) {
+      if (["collection", "stations", "datasets", "settings", "catalog", "accounts"].includes(view)) {
         event.preventDefault();
         state.currentView = view;
         if (view === "stations" && !state.stationDetailId) {
