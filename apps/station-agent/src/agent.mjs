@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
+import { createServer } from "node:http";
 import { hostname, networkInterfaces } from "node:os";
 import { promisify } from "node:util";
 
@@ -9,9 +12,56 @@ const numberFromEnv = (value, fallback) => {
   return Number.isFinite(number) && number > 0 ? number : fallback;
 };
 
+const isoOrNull = (timestamp) => (timestamp ? new Date(timestamp).toISOString() : null);
+const assertLoopbackHost = (host) => {
+  if (!["127.0.0.1", "localhost", "::1"].includes(host)) {
+    throw new Error("Station Agent 状态接口只能监听本机回环地址");
+  }
+  return host;
+};
+
 const localIPv4 = () => Object.values(networkInterfaces())
   .flatMap((entries) => entries || [])
   .find((entry) => entry.family === "IPv4" && !entry.internal)?.address || null;
+
+const readFirstHardwareValue = async (paths) => {
+  for (const path of paths) {
+    try {
+      const value = (await readFile(path, "utf8")).trim();
+      if (value) return value;
+    } catch {
+      // 某些系统没有 DMI 或 machine-id 文件，继续尝试其他稳定标识。
+    }
+  }
+  return null;
+};
+
+const readCpuModel = async () => {
+  try {
+    const content = await readFile("/proc/cpuinfo", "utf8");
+    return content.match(/^model name\s*:\s*(.+)$/m)?.[1]?.trim() || null;
+  } catch {
+    return null;
+  }
+};
+
+const collectHardwareFingerprint = async () => {
+  const values = {
+    machineId: await readFirstHardwareValue(["/etc/machine-id", "/var/lib/dbus/machine-id"]),
+    productUuid: await readFirstHardwareValue(["/sys/class/dmi/id/product_uuid"]),
+    boardSerial: await readFirstHardwareValue(["/sys/class/dmi/id/board_serial"]),
+    cpuModel: await readCpuModel(),
+    architecture: process.arch,
+  };
+  const stableValues = Object.fromEntries(Object.entries(values).filter(([, value]) => value));
+  if (!Object.keys(stableValues).length) return { fingerprint: null, sources: [] };
+  return {
+    fingerprint: createHash("sha256")
+      .update(`htstation-hardware-v1:${JSON.stringify(stableValues)}`)
+      .digest("hex"),
+    sources: Object.keys(stableValues),
+  };
+};
 
 const readGpuInfo = async () => {
   try {
@@ -35,14 +85,12 @@ const readGpuInfo = async () => {
 };
 
 export const loadConfig = (env = process.env) => {
-  const stationId = String(env.HTSTATION_AGENT_STATION_ID || "").trim().toUpperCase();
-  const token = String(env.HTSTATION_AGENT_TOKEN || "").trim();
-  if (!stationId) throw new Error("HTSTATION_AGENT_STATION_ID 未配置");
-  if (!token) throw new Error("HTSTATION_AGENT_TOKEN 未配置");
   return {
     serverUrl: String(env.HTSTATION_AGENT_SERVER_URL || "http://127.0.0.1:4173").replace(/\/$/, ""),
-    stationId,
-    token,
+    statusHost: String(env.HTSTATION_AGENT_STATUS_HOST || "127.0.0.1"),
+    statusPort: numberFromEnv(env.HTSTATION_AGENT_STATUS_PORT, 4174),
+    stationId: null,
+    token: null,
     intervalMs: numberFromEnv(env.HTSTATION_AGENT_INTERVAL_MS, 5000),
     jobPollIntervalMs: numberFromEnv(env.HTSTATION_AGENT_JOB_POLL_INTERVAL_MS, 1000),
     mockEpisodeMs: numberFromEnv(env.HTSTATION_AGENT_MOCK_EPISODE_MS, 100),
@@ -54,30 +102,50 @@ export const loadConfig = (env = process.env) => {
 
 export const collectHardwareInfo = async () => {
   const gpuInfo = await readGpuInfo();
+  const hardware = await collectHardwareFingerprint();
   return {
     host: hostname(),
     ip: localIPv4(),
     ...gpuInfo,
+    hardwareFingerprint: hardware.fingerprint,
+    hardwareFingerprintVersion: "v1",
+    hardwareSources: hardware.sources,
     capabilities: undefined,
   };
 };
 
-const agentRequest = async (fetchImpl, config, path, method = "GET", body) => {
+const agentRequest = async (fetchImpl, config, path, method = "GET", body, token = config.token) => {
+  const headers = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  };
+  if (token) headers["X-HTStation-Agent-Token"] = token;
   const response = await fetchImpl(config.serverUrl + "/api/v1" + path, {
     method,
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "X-HTStation-Agent-Token": config.token,
-    },
+    headers,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload?.error?.message || "请求失败：HTTP " + response.status);
+  if (!response.ok) {
+    const error = new Error(payload?.error?.message || "请求失败：HTTP " + response.status);
+    error.code = payload?.error?.code || "REQUEST_FAILED";
+    throw error;
+  }
   return payload.data;
 };
 
 const wait = (durationMs) => new Promise((resolve) => setTimeout(resolve, durationMs));
+
+const readJsonBody = async (request) => {
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  if (!chunks.length) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new Error("请求体不是有效的 JSON");
+  }
+};
 
 const runMockJob = async ({ job, config, report }) => {
   await report(job.id, { status: "running", message: "Station Agent 已启动模拟执行" });
@@ -94,43 +162,62 @@ const runMockJob = async ({ job, config, report }) => {
 };
 
 export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectHardwareInfo, jobRunner = runMockJob } = {}) => {
-  let stopped = false;
+  let stopped = true;
   let heartbeatTimer = null;
   let pollTimer = null;
   let activeJobId = null;
-
-  const heartbeat = async () => {
-    const info = await hardwareInfo();
-    return agentRequest(fetchImpl, config, "/stations/" + encodeURIComponent(config.stationId) + "/heartbeat", "POST", {
-      ...info,
-      capabilities: config.capabilities,
-    });
+  let startedAt = null;
+  let lastHeartbeatAt = null;
+  let lastSuccessfulHeartbeatAt = null;
+  let lastHeartbeatError = null;
+  const runtime = {
+    stationId: config.stationId || null,
+    token: config.token || null,
+    identityStatus: config.stationId && config.token ? "registered" : "awaiting_login",
   };
 
-  const reportJobEvent = (jobId, event) => agentRequest(fetchImpl, config, "/agent/jobs/" + encodeURIComponent(jobId) + "/events", "POST", event);
+  const heartbeat = async () => {
+    if (!runtime.stationId || !runtime.token) throw new Error("Agent 尚未绑定工位，请先登录采集平台");
+    lastHeartbeatAt = Date.now();
+    try {
+      const info = await hardwareInfo();
+      const result = await agentRequest(fetchImpl, config, "/stations/" + encodeURIComponent(runtime.stationId) + "/heartbeat", "POST", {
+        ...info,
+        capabilities: config.capabilities,
+      }, runtime.token);
+      lastSuccessfulHeartbeatAt = Date.now();
+      lastHeartbeatError = null;
+      return result;
+    } catch (error) {
+      lastHeartbeatError = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+  };
+
+  const reportJobEvent = (jobId, event) => agentRequest(fetchImpl, config, "/agent/jobs/" + encodeURIComponent(jobId) + "/events", "POST", event, runtime.token);
 
   const pollJobs = async () => {
-    if (stopped || activeJobId || !config.enableJobPolling) return;
+    if (stopped || activeJobId || !config.enableJobPolling || !runtime.stationId || !runtime.token) return;
     try {
-      const nextJob = await agentRequest(fetchImpl, config, "/agent/jobs/next");
+      const nextJob = await agentRequest(fetchImpl, { ...config, token: runtime.token }, "/agent/jobs/next", "GET", undefined, runtime.token);
       if (!nextJob) return;
-      const job = await agentRequest(fetchImpl, config, "/agent/jobs/" + encodeURIComponent(nextJob.id) + "/accept", "POST", {});
+      const job = await agentRequest(fetchImpl, { ...config, token: runtime.token }, "/agent/jobs/" + encodeURIComponent(nextJob.id) + "/accept", "POST", {}, runtime.token);
       activeJobId = job.id;
       await jobRunner({ job, config, report: reportJobEvent });
     } catch (error) {
-      console.error("[Station Agent] " + config.stationId + " 任务执行失败：" + error.message);
+      console.error("[Station Agent] " + (runtime.stationId || "未绑定工位") + " 任务执行失败：" + error.message);
     } finally {
       activeJobId = null;
     }
   };
 
   const scheduleHeartbeat = () => {
-    if (stopped) return;
+    if (stopped || !runtime.stationId || !runtime.token) return;
     heartbeatTimer = setTimeout(() => void runHeartbeat(), config.intervalMs);
   };
 
   const schedulePoll = () => {
-    if (stopped || !config.enableJobPolling) return;
+    if (stopped || !config.enableJobPolling || !runtime.stationId || !runtime.token) return;
     pollTimer = setTimeout(() => void runPoll(), config.jobPollIntervalMs);
   };
 
@@ -138,9 +225,16 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
     if (stopped) return;
     try {
       await heartbeat();
-      console.log("[Station Agent] " + config.stationId + " 心跳正常");
+      console.log("[Station Agent] " + runtime.stationId + " 心跳正常");
     } catch (error) {
-      console.error("[Station Agent] " + config.stationId + " 心跳失败：" + error.message);
+      if (["INVALID_AGENT_TOKEN", "STATION_NOT_FOUND"].includes(error.code)) {
+        runtime.stationId = null;
+        runtime.token = null;
+        runtime.identityStatus = "awaiting_login";
+        console.error("[Station Agent] 当前工位凭证已失效，请登录采集平台重新绑定");
+      } else if (runtime.stationId) {
+        console.error("[Station Agent] " + runtime.stationId + " 心跳失败：" + error.message);
+      }
     } finally {
       scheduleHeartbeat();
     }
@@ -158,10 +252,43 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   return {
     heartbeat,
     pollJobs,
+    bindSession: (challenge) => agentRequest(fetchImpl, { ...config, token: runtime.token }, "/auth/station-context/bind", "POST", { challenge }, runtime.token),
+    async enrollSession(challenge) {
+      const info = await hardwareInfo();
+      const result = await agentRequest(fetchImpl, config, "/agent/enroll", "POST", {
+        challenge,
+        ...info,
+        capabilities: config.capabilities,
+      }, null);
+      runtime.stationId = result.station.id;
+      runtime.token = result.agentToken;
+      runtime.identityStatus = "registered";
+      await heartbeat();
+      scheduleHeartbeat();
+      if (config.enableJobPolling) schedulePoll();
+      return { station: result.station, matched: result.matched };
+    },
+    getStatus() {
+      const heartbeatFresh = lastSuccessfulHeartbeatAt
+        && Date.now() - lastSuccessfulHeartbeatAt <= Math.max(config.intervalMs * 3, 15000);
+      return {
+        status: !stopped && !runtime.token ? "unregistered" : !stopped && heartbeatFresh ? "online" : "offline",
+        process: stopped || startedAt === null ? "stopped" : "running",
+        stationId: runtime.stationId,
+        identityStatus: runtime.identityStatus,
+        lastHeartbeatAt: isoOrNull(lastHeartbeatAt),
+        lastSuccessfulHeartbeatAt: isoOrNull(lastSuccessfulHeartbeatAt),
+        lastHeartbeatError: lastHeartbeatError || null,
+        checkedAt: new Date().toISOString(),
+      };
+    },
     async start() {
       stopped = false;
-      await runHeartbeat();
-      if (config.enableJobPolling) await runPoll();
+      startedAt = startedAt || Date.now();
+      if (runtime.stationId && runtime.token) {
+        await runHeartbeat();
+        if (config.enableJobPolling) await runPoll();
+      }
     },
     async stop() {
       stopped = true;
@@ -173,15 +300,99 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   };
 };
 
+export const createAgentStatusServer = (agent, { host = "127.0.0.1", port = 4174 } = {}) => {
+  assertLoopbackHost(host);
+  const server = createServer((request, response) => {
+    const origin = request.headers.origin;
+    response.setHeader("Access-Control-Allow-Origin", origin || "*");
+    response.setHeader("Vary", "Origin");
+    response.setHeader("Cache-Control", "no-store");
+
+    if (request.method === "OPTIONS") {
+      response.writeHead(204, {
+        Allow: "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Accept, Content-Type",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      });
+      response.end();
+      return;
+    }
+
+    const pathname = new URL(request.url || "/", `http://${request.headers.host || host}`).pathname;
+    if (request.method === "POST" && ["/bind-session", "/enroll-session"].includes(pathname)) {
+      void readJsonBody(request).then(async ({ challenge }) => {
+        const result = pathname === "/enroll-session"
+          ? await agent.enrollSession(challenge)
+          : await agent.bindSession(challenge);
+        const body = JSON.stringify({ data: result });
+        response.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(body),
+        });
+        response.end(body);
+      }).catch((error) => {
+        const body = JSON.stringify({ error: { code: "SESSION_BIND_FAILED", message: error.message } });
+        response.writeHead(502, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(body),
+        });
+        response.end(body);
+      });
+      return;
+    }
+
+    if (request.method !== "GET" || pathname !== "/status") {
+      response.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ error: { code: "NOT_FOUND", message: "状态接口不存在" } }));
+      return;
+    }
+
+    const body = JSON.stringify({ data: agent.getStatus() });
+    response.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": Buffer.byteLength(body),
+    });
+    response.end(body);
+  });
+
+  return {
+    server,
+    host,
+    port,
+    listen() {
+      return new Promise((resolve, reject) => {
+        const onError = (error) => {
+          server.off("listening", onListening);
+          reject(error);
+        };
+        const onListening = () => {
+          server.off("error", onError);
+          resolve(server);
+        };
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(port, host);
+      });
+    },
+    close() {
+      if (!server.listening) return Promise.resolve();
+      return new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    },
+  };
+};
+
 const isEntryPoint = process.argv[1] && process.argv[1].endsWith("/agent.mjs");
 if (isEntryPoint) {
   const config = loadConfig();
   const agent = createAgent({ config });
+  const statusServer = createAgentStatusServer(agent, { host: config.statusHost, port: config.statusPort });
   const stop = async () => {
     await agent.stop();
+    await statusServer.close();
     process.exit(0);
   };
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
+  await statusServer.listen();
   await agent.start();
 }

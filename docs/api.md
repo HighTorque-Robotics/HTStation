@@ -8,16 +8,18 @@
 除健康检查、登录和工位 Agent 心跳外，接口都要求浏览器持有服务端签发的
 `HttpOnly` 会话 Cookie。当前是局域网第一版身份实现，服务重启后会话失效。
 
-普通 `operator` 账号使用服务端返回的 `assignedStationId` 绑定工位，只能在该工位创建、
-停止和上报任务事件；`admin` 可以从非工位电脑登录，并选择、调度其他已注册工位。没有
-绑定工位的操作员仍可查看和监控，但不能创建任务。工位刚登记时默认离线，收到有效
-Station Agent 心跳后才变为在线。
+普通 `operator` 账号登录后由本机 Station Agent 绑定当前会话工位，只能在该工位创建、
+停止和上报任务事件；`admin` 登录后可以使用当前本机工位，也可以切换并调度其他已注册
+工位。没有成功绑定当前工位的操作员仍可查看和监控，但不能创建任务。工位刚登记时默认
+离线，收到有效 Station Agent 心跳后才变为在线。
 
 ## 登录与权限
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
 | `POST` | `/api/v1/auth/login` | 使用个人账户登录并写入会话 Cookie |
+| `POST` | `/api/v1/auth/station-context/challenge` | 为当前登录会话创建一次性工位绑定挑战 |
+| `POST` | `/api/v1/auth/station-context/bind` | 由 Agent 使用 Token 完成当前会话工位绑定 |
 | `POST` | `/api/v1/auth/register` | 提交普通用户注册申请，默认进入 pending |
 | `GET` | `/api/v1/auth/registration-status` | 按申请 ID 查询注册审核状态 |
 | `GET` | `/api/v1/auth/me` | 获取当前登录用户 |
@@ -66,17 +68,40 @@ Station Agent 心跳后才变为在线。
 删除规则：没有关联任务、数据集或 Episode 的工位会被物理删除；已有历史数据的工位会被
 标记为停用并从当前工位列表隐藏，历史记录保留；存在活动任务时返回 `STATION_OCCUPIED`。
 
-Station Agent 任务接口：
+Station Agent 入网和任务接口：
 
 ```text
+POST /api/v1/agent/enroll
 GET  /api/v1/agent/jobs/next
 POST /api/v1/agent/jobs/:jobId/accept
 POST /api/v1/agent/jobs/:jobId/events
 ```
 
-Agent 使用 `X-HTStation-Agent-Token` 主动拉取目标任务，在本地执行 adapter，并通过
-事件接口回报状态；浏览器不直接连接或启动工位电脑上的进程。当前内置 Agent runner
+Agent 首次启动时不要求预置 `stationId` 或 Agent Token。用户登录后，浏览器请求一次性
+挑战并转发到本机 Agent 的 `POST /enroll-session` 接口；Agent 携带硬件指纹调用
+`POST /api/v1/agent/enroll`。服务端按硬件指纹匹配已有工位，或自动创建新工位，并向
+Agent 返回新的凭证。浏览器不会看到 Agent Token，也不需要管理员手动登记 Token。
+
+完成入网后，Agent 使用 `X-HTStation-Agent-Token` 主动拉取目标任务，在本地执行 adapter，
+并通过事件接口回报状态；浏览器不直接连接或启动工位电脑上的进程。当前内置 Agent runner
 用于完整链路验证，真实 RoboTwin adapter 仍需按工位环境接入。
+
+登录后的自动匹配流程：浏览器先使用登录会话请求一次性挑战，再将挑战转发到本机
+Station Agent 的 `POST /enroll-session` 接口。Agent 携带硬件指纹调用
+`POST /api/v1/agent/enroll`；服务端按指纹匹配已有工位，或自动创建新工位，并将
+Agent 凭证安全返回给本机 Agent。Agent 再发送心跳并将工位写入当前会话。挑战默认
+60 秒有效且只能使用一次；浏览器无法访问本机 Agent 时不影响登录，但操作员不能创建
+需要 Agent 执行的任务。
+
+Station Agent 本机状态接口：
+
+```text
+GET  http://127.0.0.1:4174/status
+POST http://127.0.0.1:4174/enroll-session
+```
+
+本机接口只监听回环地址；`/status` 只返回进程、工位 ID 和心跳状态，`/enroll-session`
+只接受一次性挑战，不返回 Agent Token，也不提供启动或执行任意命令的能力。
 
 ## 数据集文件上传与下载
 
@@ -107,8 +132,8 @@ Agent 可使用自身 Agent Token 上传；Agent 只能为自己的 stationId �
 IP、主机名和 GPU 信息由心跳更新，只用于连接诊断。Agent Token 放在
 `X-HTStation-Agent-Token` 请求头中，服务端不会在工位列表返回其哈希值。
 
-干净环境不会预置工位 Token。管理员通过注册接口生成一次性 Agent Token；服务端只保存
-哈希，Token 应通过安全渠道交给对应工位 Agent。
+干净环境不会预置工位 Token。服务端只保存 Agent Token 哈希；首次登录绑定和后续重新
+绑定由一次性登录挑战和本机 Agent 自动完成。
 
 ## 采集任务
 

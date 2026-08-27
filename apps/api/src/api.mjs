@@ -95,12 +95,13 @@ const routeNotFound = () => {
 
 export const requireJobStationAccess = (user, job) => {
   if (user.role !== "operator") return;
-  invariant(user.assignedStationId, 403, "STATION_NOT_BOUND", "当前操作员尚未绑定工位");
+  const stationId = user.currentStationId || user.assignedStationId;
+  invariant(stationId, 403, "STATION_NOT_BOUND", "当前操作员尚未匹配工位");
   invariant(
-    job.stationId === user.assignedStationId,
+    job.stationId === stationId,
     403,
     "STATION_BINDING_MISMATCH",
-    `普通操作员只能操作绑定工位 ${user.assignedStationId} 上的任务`,
+    `普通操作员只能操作当前工位 ${stationId} 上的任务`,
   );
 };
 
@@ -164,6 +165,19 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       return true;
     }
 
+    if (request.method === "POST" && resource === "auth" && segments[3] === "station-context" && segments[4] === "challenge" && segments.length === 5) {
+      const challenge = await auth.createStationBindingChallenge(sessionTokenFrom(request));
+      sendJson(response, 200, { data: challenge });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "agent" && segments[3] === "enroll" && segments.length === 4) {
+      const body = await readJson(request);
+      const enrollment = await auth.enrollStationForSession(body.challenge, body);
+      sendJson(response, 201, { data: enrollment });
+      return true;
+    }
+
     if (request.method === "POST" && resource === "stations" && segments[4] === "heartbeat" && segments.length === 5) {
       const station = await service.heartbeat(segments[3], await readJson(request), agentTokenFrom(request));
       sendJson(response, 200, { data: station });
@@ -173,6 +187,13 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     let user = auth.authenticate(sessionTokenFrom(request));
     const agentStation = storage?.authenticateAgentStation(agentTokenFrom(request));
     if (!user && !agentStation) user = auth.requireUser(sessionTokenFrom(request));
+
+    if (request.method === "POST" && resource === "auth" && segments[3] === "station-context" && segments[4] === "bind" && segments.length === 5) {
+      invariant(agentStation, 401, "INVALID_AGENT_TOKEN", "需要有效的 Station Agent 凭证");
+      const result = await auth.bindStationContext((await readJson(request)).challenge, agentStation.id);
+      sendJson(response, 200, { data: result });
+      return true;
+    }
 
     if (resource === "agent" && segments[3] === "jobs") {
       invariant(agentStation, 401, "INVALID_AGENT_TOKEN", "需要有效的 Station Agent 凭证");
@@ -351,8 +372,9 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
         const body = await readJson(request);
         invariant(body.kind === "robotwin.collection", 400, "UNSUPPORTED_JOB_KIND", "当前只支持 robotwin.collection 任务");
         if (user.role === "operator") {
-          invariant(user.assignedStationId, 403, "STATION_NOT_BOUND", "当前操作员尚未绑定工位");
-          invariant(body.stationId === user.assignedStationId, 403, "STATION_BINDING_MISMATCH", `普通操作员只能在绑定工位 ${user.assignedStationId} 上创建任务`);
+          const stationId = user.currentStationId || user.assignedStationId;
+          invariant(stationId, 403, "STATION_NOT_BOUND", "当前操作员尚未匹配工位");
+          invariant(body.stationId === stationId, 403, "STATION_BINDING_MISMATCH", `普通操作员只能在当前工位 ${stationId} 上创建任务`);
         }
         const job = await service.createCollection(body, user.username);
         sendJson(response, 202, { data: job });
@@ -399,8 +421,9 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       auth.requireRole(user, ["admin", "operator"]);
       const body = await readJson(request);
       if (user.role === "operator") {
-        invariant(user.assignedStationId, 403, "STATION_NOT_BOUND", "当前操作员尚未绑定工位");
-        invariant(body.stationId === user.assignedStationId, 403, "STATION_BINDING_MISMATCH", `普通操作员只能在绑定工位 ${user.assignedStationId} 上回放`);
+        const stationId = user.currentStationId || user.assignedStationId;
+        invariant(stationId, 403, "STATION_NOT_BOUND", "当前操作员尚未匹配工位");
+        invariant(body.stationId === stationId, 403, "STATION_BINDING_MISMATCH", `普通操作员只能在当前工位 ${stationId} 上回放`);
       }
       const replay = await service.createReplay(body, user.username);
       sendJson(response, 202, { data: replay });
@@ -411,6 +434,7 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       auth.requireRole(user, ["admin", "operator"]);
       const replay = service.getJob(segments[3]);
       invariant(replay.kind === "robotwin.replay", 409, "NOT_A_REPLAY_JOB", `${segments[3]} 不是回放任务`);
+      requireJobStationAccess(user, replay);
       const stoppedReplay = await service.stopJob(segments[3]);
       sendJson(response, 202, { data: stoppedReplay });
       return true;

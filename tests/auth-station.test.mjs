@@ -40,6 +40,26 @@ test("个人账户登录后由服务端会话识别用户", async () => withStat
   );
 }));
 
+test("Station Agent 可以把登录会话绑定到当前工位", async () => withStation(async ({ auth, service }) => {
+  const registration = await service.registerStation({
+    stationId: "ST-CONTEXT",
+    name: "会话绑定测试工位",
+    capabilities: ["robotwin.collection"],
+  });
+  await service.heartbeat("ST-CONTEXT", { host: "context-host" }, registration.agentToken);
+  const session = await auth.login("operator", "htstation");
+  const challenge = await auth.createStationBindingChallenge(session.token);
+
+  const bound = await auth.bindStationContext(challenge.challenge, "ST-CONTEXT");
+  assert.deepEqual(bound, { stationId: "ST-CONTEXT" });
+  assert.equal(auth.requireUser(session.token).currentStationId, "ST-CONTEXT");
+  assert.doesNotThrow(() => requireJobStationAccess(auth.requireUser(session.token), { stationId: "ST-CONTEXT" }));
+  await assert.rejects(
+    () => auth.bindStationContext(challenge.challenge, "ST-CONTEXT"),
+    (error) => error.code === "STATION_BINDING_CHALLENGE_INVALID",
+  );
+}));
+
 test("viewer 为只读角色，不能获得操作权限", async () => withStation(async ({ auth }) => {
   const session = await auth.login("viewer", "htstation-viewer");
   assert.throws(

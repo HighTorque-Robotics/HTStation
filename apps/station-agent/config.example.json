@@ -1,7 +1,7 @@
 {
   "serverUrl": "http://127.0.0.1:4173",
-  "stationId": "ST-01",
-  "agentToken": "replace-with-real-agent-token",
+  "statusHost": "127.0.0.1",
+  "statusPort": 4174,
   "intervalMs": 5000,
   "jobPollIntervalMs": 1000,
   "mockEpisodeMs": 100,

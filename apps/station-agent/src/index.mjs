@@ -1,1 +1,1 @@
-export { createAgent, loadConfig, collectHardwareInfo } from "./agent.mjs";
+export { createAgent, createAgentStatusServer, loadConfig, collectHardwareInfo } from "./agent.mjs";

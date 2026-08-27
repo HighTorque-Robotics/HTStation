@@ -20,7 +20,7 @@ const isPlainObject = (value) => value && typeof value === "object" && !Array.is
 const nonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
 
 const publicStation = (station) => {
-  const { agentTokenHash, ...safeStation } = station;
+  const { agentTokenHash, hardwareFingerprintHash, ...safeStation } = station;
   return safeStation;
 };
 
@@ -205,6 +205,9 @@ export class JobService {
         || draft.episodes.some((episode) => episode.stationId === stationId);
       draft.users.forEach((user) => {
         if (user.assignedStationId === stationId) user.assignedStationId = null;
+      });
+      draft.sessions?.forEach((session) => {
+        if (session.stationId === stationId) session.stationId = null;
       });
       if (hasHistory) {
         station.deletedAt = deletedAt;

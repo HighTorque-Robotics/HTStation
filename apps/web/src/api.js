@@ -25,13 +25,47 @@ const request = async (path, options = {}) => {
 
 const json = (method, body) => ({ method, body: JSON.stringify(body) });
 
+const localAgentRequest = async (path, options = {}, { timeoutMs = 1200 } = {}) => {
+  const controller = new AbortController();
+  const timeout = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`http://127.0.0.1:4174${path}`, {
+      ...options,
+      mode: "cors",
+      cache: "no-store",
+      headers: { Accept: "application/json", "Content-Type": "application/json", ...(options.headers || {}) },
+      signal: controller.signal,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload?.error?.message || `本机 Agent 返回 HTTP ${response.status}`);
+    return payload.data;
+  } finally {
+    globalThis.clearTimeout(timeout);
+  }
+};
+
+const getLocalAgentStatus = () => localAgentRequest("/status", { method: "GET" });
+const bindLocalAgentSession = (challenge) => localAgentRequest("/bind-session", {
+  method: "POST",
+  body: JSON.stringify({ challenge }),
+});
+
+const enrollLocalAgentSession = (challenge) => localAgentRequest("/enroll-session", {
+  method: "POST",
+  body: JSON.stringify({ challenge }),
+});
+
 export const api = {
   getHealth: () => request("/health"),
+  getLocalAgentStatus,
+  bindLocalAgentSession,
+  enrollLocalAgentSession,
   login: (username, password) => request("/auth/login", json("POST", { username, password })),
   register: (body) => request("/auth/register", json("POST", body)),
   getRegistrationStatus: (requestId) => request(`/auth/registration-status?requestId=${encodeURIComponent(requestId)}`),
   logout: () => request("/auth/logout", { method: "POST" }),
   getCurrentUser: () => request("/auth/me"),
+  createStationContextChallenge: () => request("/auth/station-context/challenge", json("POST", {})),
   getRegistrationRequests: (status = "") => request(`/auth/registration-requests${status ? `?status=${encodeURIComponent(status)}` : ""}`),
   reviewRegistration: (requestId, body) => request(`/auth/registration-requests/${encodeURIComponent(requestId)}/review`, json("POST", body)),
   getUsers: () => request("/auth/users"),

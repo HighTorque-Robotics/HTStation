@@ -16,10 +16,10 @@ const start = (label, command, args, env = {}) => {
 
 start("HTStation", process.execPath, ["apps/api/src/server.mjs"]);
 
-if (process.env.HTSTATION_AGENT_STATION_ID && process.env.HTSTATION_AGENT_TOKEN) {
+if (process.env.HTSTATION_AGENT_DISABLE !== "true") {
   start("Station Agent", process.execPath, ["apps/station-agent/src/agent.mjs"]);
 } else {
-  console.log("[Station Agent] 未配置 stationId/token，仅启动中心服务");
+  console.log("[Station Agent] 已通过 HTSTATION_AGENT_DISABLE=true 禁用");
 }
 
 const stop = () => {

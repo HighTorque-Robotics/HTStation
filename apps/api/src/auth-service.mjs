@@ -9,6 +9,7 @@ const RESERVED_USERNAMES = new Set(["admin", "administrator", "root", "system", 
 
 const digest = (prefix, value) => createHash("sha256").update(`${prefix}${value}`).digest("hex");
 const hashSessionToken = (token) => digest("htstation-session-v1:", String(token));
+const hashHardwareFingerprint = (fingerprint) => digest("htstation-hardware-v1:", String(fingerprint));
 
 export const hashPassword = (password) => {
   const salt = randomBytes(16);
@@ -47,6 +48,11 @@ const publicUser = (user) => ({
   role: user.role,
   status: user.status || (user.active === false ? "disabled" : "active"),
   assignedStationId: user.assignedStationId || null,
+});
+
+const publicSessionUser = (user, currentStationId = null) => ({
+  ...publicUser(user),
+  currentStationId: currentStationId || null,
 });
 
 const defaultUsers = () => [
@@ -101,6 +107,7 @@ export class AuthService {
     this.store = store;
     this.sessionTtlMs = sessionTtlMs;
     this.sessions = new Map();
+    this.stationBindingChallenges = new Map();
     this.loginAttempts = new Map();
     this.registrationAttempts = new Map();
   }
@@ -157,18 +164,18 @@ export class AuthService {
     const token = randomBytes(32).toString("base64url");
     const expiresAt = new Date(Date.now() + this.sessionTtlMs).toISOString();
     this.#clearMemorySessions(user.id);
-    this.sessions.set(token, { userId: user.id, expiresAt: new Date(expiresAt).getTime() });
+    this.sessions.set(token, { userId: user.id, stationId: null, expiresAt: new Date(expiresAt).getTime() });
     await this.store.transaction((draft) => {
       const now = new Date().toISOString();
       draft.sessions ||= [];
       draft.sessions = draft.sessions.filter((session) => session.expiresAt > now && session.userId !== user.id);
-      draft.sessions.push({ tokenHash: hashSessionToken(token), userId: user.id, createdAt: now, expiresAt });
+      draft.sessions.push({ tokenHash: hashSessionToken(token), userId: user.id, stationId: null, createdAt: now, expiresAt });
       const current = draft.users.find((item) => item.id === user.id);
       if (current) current.lastLoginAt = now;
       audit(draft, "auth.login", user.id, user.id);
       return null;
     });
-    return { token, user: publicUser(user), expiresAt };
+    return { token, user: publicSessionUser(user), expiresAt };
   }
 
   authenticate(token) {
@@ -177,7 +184,11 @@ export class AuthService {
     if (!session) {
       const persisted = this.store.snapshot().sessions?.find((item) => item.tokenHash === hashSessionToken(token));
       if (!persisted) return null;
-      session = { userId: persisted.userId, expiresAt: new Date(persisted.expiresAt).getTime() };
+      session = {
+        userId: persisted.userId,
+        stationId: persisted.stationId || null,
+        expiresAt: new Date(persisted.expiresAt).getTime(),
+      };
       this.sessions.set(token, session);
     }
     if (session.expiresAt <= Date.now()) {
@@ -186,12 +197,133 @@ export class AuthService {
     }
     const user = this.store.snapshot().users?.find((item) => item.id === session.userId);
     if (!user || user.status !== "active" || user.active === false) return null;
-    return publicUser(user);
+    return publicSessionUser(user, session.stationId);
+  }
+
+  async createStationBindingChallenge(sessionToken) {
+    const user = this.requireUser(sessionToken);
+    invariant(["admin", "operator"].includes(user.role), 403, "FORBIDDEN", "当前账户不能绑定工位上下文");
+    const now = Date.now();
+    for (const [challenge, item] of this.stationBindingChallenges) {
+      if (item.expiresAt <= now) this.stationBindingChallenges.delete(challenge);
+    }
+    const challenge = randomBytes(24).toString("base64url");
+    const expiresAt = new Date(now + 60 * 1000).toISOString();
+    this.stationBindingChallenges.set(challenge, {
+      sessionHash: hashSessionToken(sessionToken),
+      userId: user.id,
+      expiresAt: new Date(expiresAt).getTime(),
+    });
+    return { challenge, expiresAt };
+  }
+
+  async bindStationContext(challenge, stationId) {
+    invariant(typeof challenge === "string" && challenge.trim(), 400, "STATION_BINDING_CHALLENGE_REQUIRED", "工位绑定挑战缺失");
+    invariant(typeof stationId === "string" && stationId.trim(), 400, "STATION_REQUIRED", "工位 ID 缺失");
+    const normalizedStationId = stationId.trim().toUpperCase();
+    const binding = this.stationBindingChallenges.get(challenge);
+    invariant(binding && binding.expiresAt > Date.now(), 401, "STATION_BINDING_CHALLENGE_INVALID", "工位绑定挑战无效或已过期");
+    this.stationBindingChallenges.delete(challenge);
+    await this.store.transaction((draft) => {
+      const session = draft.sessions?.find((item) => item.tokenHash === binding.sessionHash);
+      invariant(session && session.expiresAt > new Date().toISOString(), 401, "AUTH_REQUIRED", "登录会话已失效");
+      const station = draft.stations?.find((item) => item.id === normalizedStationId && !item.deletedAt);
+      invariant(station, 404, "STATION_NOT_FOUND", `工位 ${normalizedStationId} 不存在`);
+      session.stationId = normalizedStationId;
+      audit(draft, "auth.station_context_bound", binding.userId, normalizedStationId);
+      return null;
+    });
+    for (const [token, session] of this.sessions) {
+      if (session.userId === binding.userId && hashSessionToken(token) === binding.sessionHash) {
+        session.stationId = normalizedStationId;
+      }
+    }
+    return { stationId: normalizedStationId };
+  }
+
+  async enrollStationForSession(challenge, {
+    hardwareFingerprint,
+    hardwareFingerprintVersion = "v1",
+    host = null,
+    ip = null,
+    gpu = null,
+    gpuCount = 0,
+    capabilities = [],
+  } = {}) {
+    invariant(typeof challenge === "string" && challenge.trim(), 400, "STATION_BINDING_CHALLENGE_REQUIRED", "工位绑定挑战缺失");
+    invariant(typeof hardwareFingerprint === "string" && /^[a-f0-9]{64}$/i.test(hardwareFingerprint), 400, "HARDWARE_FINGERPRINT_REQUIRED", "Agent 未提供有效的硬件指纹");
+    const binding = this.stationBindingChallenges.get(challenge);
+    invariant(binding && binding.expiresAt > Date.now(), 401, "STATION_BINDING_CHALLENGE_INVALID", "工位绑定挑战无效或已过期");
+    this.stationBindingChallenges.delete(challenge);
+    const token = createAgentToken();
+    const normalizedFingerprint = hardwareFingerprint.toLowerCase();
+    const safeCapabilities = Array.isArray(capabilities)
+      ? capabilities.filter((item) => typeof item === "string" && item.trim()).slice(0, 32)
+      : [];
+    const result = await this.store.transaction((draft) => {
+      const session = draft.sessions?.find((item) => item.tokenHash === binding.sessionHash);
+      invariant(session && session.expiresAt > new Date().toISOString(), 401, "AUTH_REQUIRED", "登录会话已失效");
+      const user = draft.users?.find((item) => item.id === binding.userId);
+      invariant(user && ["admin", "operator"].includes(user.role), 403, "FORBIDDEN", "当前账户不能注册工位");
+      const fingerprintHash = hashHardwareFingerprint(normalizedFingerprint);
+      let station = draft.stations?.find((item) => item.hardwareFingerprintHash === fingerprintHash && !item.deletedAt);
+      const matched = Boolean(station);
+      const now = new Date().toISOString();
+      if (!station) {
+        const usedIds = new Set((draft.stations || []).map((item) => item.id));
+        let sequence = 1;
+        while (usedIds.has(`ST-${String(sequence).padStart(2, "0")}`)) sequence += 1;
+        const stationId = `ST-${String(sequence).padStart(2, "0")}`;
+        station = {
+          id: stationId,
+          name: `工位 ${stationId}`,
+          host: typeof host === "string" && host.trim() ? host.trim() : stationId.toLowerCase(),
+          ip: typeof ip === "string" && ip.trim() ? ip.trim() : null,
+          availability: "offline",
+          gpu: typeof gpu === "string" && gpu.trim() ? gpu.trim() : "未上报",
+          gpuCount: Number.isInteger(gpuCount) && gpuCount >= 0 ? gpuCount : 0,
+          load: null,
+          capabilities: safeCapabilities,
+          agentTokenHash: hashAgentToken(token),
+          agentTokenHint: `...${token.slice(-6)}`,
+          hardwareFingerprintHash: fingerprintHash,
+          hardwareFingerprintVersion: String(hardwareFingerprintVersion || "v1"),
+          registeredAt: now,
+          registeredBy: `user:${user.username}`,
+          lastSeenAt: null,
+        };
+        draft.stations.push(station);
+      } else {
+        station.agentTokenHash = hashAgentToken(token);
+        station.agentTokenHint = `...${token.slice(-6)}`;
+        station.hardwareFingerprintVersion = String(hardwareFingerprintVersion || station.hardwareFingerprintVersion || "v1");
+        if (typeof host === "string" && host.trim()) station.host = host.trim();
+        if (typeof ip === "string" && ip.trim()) station.ip = ip.trim();
+        if (typeof gpu === "string" && gpu.trim()) station.gpu = gpu.trim();
+        if (Number.isInteger(gpuCount) && gpuCount >= 0) station.gpuCount = gpuCount;
+        if (safeCapabilities.length) station.capabilities = safeCapabilities;
+        station.availability = "offline";
+        station.lastSeenAt = null;
+      }
+      session.stationId = station.id;
+      audit(draft, matched ? "station.auto_matched" : "station.auto_registered", binding.userId, station.id);
+      const { agentTokenHash, hardwareFingerprintHash: ignoredFingerprint, ...safeStation } = station;
+      return { station: safeStation, agentToken: token, matched };
+    });
+    for (const [tokenValue, session] of this.sessions) {
+      if (session.userId === binding.userId && hashSessionToken(tokenValue) === binding.sessionHash) {
+        session.stationId = result.station.id;
+      }
+    }
+    return result;
   }
 
   logout(token) {
     if (!token) return Promise.resolve();
     this.sessions.delete(token);
+    for (const [challenge, item] of this.stationBindingChallenges) {
+      if (item.sessionHash === hashSessionToken(token)) this.stationBindingChallenges.delete(challenge);
+    }
     return this.store.transaction((draft) => {
       draft.sessions = (draft.sessions || []).filter((session) => session.tokenHash !== hashSessionToken(token));
       return null;

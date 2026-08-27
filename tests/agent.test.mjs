@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAgent, loadConfig } from "../apps/station-agent/src/agent.mjs";
+import { createAgent, createAgentStatusServer, loadConfig } from "../apps/station-agent/src/agent.mjs";
 import { createHTStation } from "../apps/api/src/server.mjs";
 import { downloadDatasetFile } from "../apps/station-agent/src/uploader.mjs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -29,14 +29,168 @@ test("Station Agent 从环境读取工位配置", () => {
 
   assert.deepEqual(config, {
     serverUrl: "http://server:4173",
-    stationId: "ST-02",
-    token: "sta_test",
+    statusHost: "127.0.0.1",
+    statusPort: 4174,
+    stationId: null,
+    token: null,
     intervalMs: 1200,
     jobPollIntervalMs: 1000,
     mockEpisodeMs: 100,
     enableJobPolling: true,
     capabilities: ["robotwin.collection", "robotwin.replay"],
   });
+});
+
+test("Station Agent 无需预置工位 ID 和 Token 也能启动并等待登录绑定", async () => {
+  const config = loadConfig({ HTSTATION_AGENT_SERVER_URL: "http://server:4173" });
+  assert.equal(config.stationId, null);
+  assert.equal(config.token, null);
+  const agent = createAgent({ config, hardwareInfo: async () => ({}) });
+  await agent.start();
+  try {
+    assert.equal(agent.getStatus().status, "unregistered");
+    assert.equal(agent.getStatus().stationId, null);
+  } finally {
+    await agent.stop();
+  }
+});
+
+test("Station Agent 提供不含凭证的本机只读状态接口", async () => {
+  const agent = createAgent({
+    config: {
+      serverUrl: "http://server:4173",
+      stationId: "ST-STATUS",
+      token: "sta_secret",
+      intervalMs: 1000,
+      capabilities: ["robotwin.collection"],
+    },
+    hardwareInfo: async () => ({ host: "status-host", ip: "127.0.0.1", gpu: null, gpuCount: 0 }),
+    fetchImpl: async () => ({ ok: true, async json() { return { data: { id: "ST-STATUS" } }; } }),
+  });
+  const statusServer = createAgentStatusServer(agent, { port: 0 });
+  await statusServer.listen();
+  try {
+    const address = statusServer.server.address();
+    const beforeStart = await fetch(`http://127.0.0.1:${address.port}/status`);
+    const beforePayload = await beforeStart.json();
+    assert.equal(beforeStart.status, 200);
+    assert.equal(beforePayload.data.status, "offline");
+    assert.equal("token" in beforePayload.data, false);
+
+    await agent.start();
+    const online = await fetch(`http://127.0.0.1:${address.port}/status`, { headers: { Origin: "http://127.0.0.1:4173" } });
+    const onlinePayload = await online.json();
+    assert.equal(onlinePayload.data.status, "online");
+    assert.equal(online.headers.get("access-control-allow-origin"), "http://127.0.0.1:4173");
+
+    await agent.stop();
+    const afterStop = await fetch(`http://127.0.0.1:${address.port}/status`);
+    assert.equal((await afterStop.json()).data.status, "offline");
+  } finally {
+    await agent.stop();
+    await statusServer.close();
+  }
+});
+
+test("Station Agent 可以通过本机接口绑定登录会话", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-agent-session-"));
+  const app = await createHTStation({
+    dataFile: join(root, "state.json"),
+    dataRoot: join(root, "data"),
+    recoverInterrupted: false,
+  });
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  const apiAddress = app.server.address();
+  const registration = await app.service.registerStation({
+    stationId: "ST-SESSION",
+    name: "登录会话工位",
+    capabilities: ["robotwin.collection"],
+  });
+  const session = await app.auth.login("operator", "htstation");
+  const challenge = await app.auth.createStationBindingChallenge(session.token);
+  const agent = createAgent({
+    config: {
+      serverUrl: `http://127.0.0.1:${apiAddress.port}`,
+      stationId: "ST-SESSION",
+      token: registration.agentToken,
+      intervalMs: 1000,
+      enableJobPolling: false,
+      capabilities: ["robotwin.collection"],
+    },
+    hardwareInfo: async () => ({ host: "session-host", ip: "127.0.0.1", gpu: null, gpuCount: 0 }),
+  });
+  const statusServer = createAgentStatusServer(agent, { port: 0 });
+  await statusServer.listen();
+  try {
+    const statusAddress = statusServer.server.address();
+    const response = await fetch(`http://127.0.0.1:${statusAddress.port}/bind-session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ challenge: challenge.challenge }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).data, { stationId: "ST-SESSION" });
+    assert.equal(app.auth.requireUser(session.token).currentStationId, "ST-SESSION");
+  } finally {
+    await agent.stop();
+    await statusServer.close();
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Station Agent 首次登录可以自动创建工位，重复登录匹配同一硬件工位", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-agent-enroll-"));
+  const app = await createHTStation({
+    dataFile: join(root, "state.json"),
+    dataRoot: join(root, "data"),
+    recoverInterrupted: false,
+  });
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  const apiAddress = app.server.address();
+  const hardware = {
+    host: "auto-host",
+    ip: "127.0.0.1",
+    gpu: "test-gpu",
+    gpuCount: 1,
+    hardwareFingerprint: "a".repeat(64),
+    hardwareFingerprintVersion: "v1",
+    hardwareSources: ["machineId", "productUuid"],
+  };
+  const agent = createAgent({
+    config: {
+      serverUrl: `http://127.0.0.1:${apiAddress.port}`,
+      intervalMs: 1000,
+      enableJobPolling: false,
+      capabilities: ["robotwin.collection"],
+    },
+    hardwareInfo: async () => hardware,
+  });
+  const statusServer = createAgentStatusServer(agent, { port: 0 });
+  await statusServer.listen();
+  try {
+    await agent.start();
+    const firstSession = await app.auth.login("operator", "htstation");
+    const firstChallenge = await app.auth.createStationBindingChallenge(firstSession.token);
+    const first = await agent.enrollSession(firstChallenge.challenge);
+    assert.equal(first.matched, false);
+    assert.equal(first.station.name, "工位 ST-01");
+    assert.equal(app.auth.requireUser(firstSession.token).currentStationId, "ST-01");
+    assert.equal(agent.getStatus().status, "online");
+
+    const secondSession = await app.auth.login("admin", "htstation-admin");
+    const secondChallenge = await app.auth.createStationBindingChallenge(secondSession.token);
+    const second = await agent.enrollSession(secondChallenge.challenge);
+    assert.equal(second.matched, true);
+    assert.equal(second.station.id, "ST-01");
+    assert.equal(app.auth.requireUser(secondSession.token).currentStationId, "ST-01");
+    assert.equal(app.service.listStations().length, 1);
+  } finally {
+    await agent.stop();
+    await statusServer.close();
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("Station Agent 使用 Agent Token 发送心跳", async () => {

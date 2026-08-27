@@ -30,9 +30,12 @@ const state = {
   registrationRequests: [],
   users: [],
   stationRegistrationResult: null,
+  agentStatus: { status: "checking", stationId: null, checkedAt: null, lastSuccessfulHeartbeatAt: null },
 };
 
 let refreshTimer;
+let agentStatusTimer = null;
+let agentStatusRequestId = 0;
 
 const accountInitials = (user) => {
   if (!user) return "--";
@@ -75,6 +78,99 @@ const icon = (name) => {
 };
 
 const brandLogo = () => '<img class="brand-logo" src="/assets/htstation-gear-logo.png" alt="" aria-hidden="true" />';
+
+const agentStatusCopy = {
+  checking: { label: "检测中", detail: "正在检查本机 Agent" },
+  online: { label: "Agent 在线", detail: "本机 Agent 可用，正在同步心跳" },
+  unregistered: { label: "Agent 在线，待登录绑定", detail: "登录后将自动创建或匹配当前工位" },
+  offline: { label: "Agent 离线", detail: "请检查 Agent 进程和网络连接" },
+  unavailable: { label: "无法检测", detail: "未安装、未启动或本地接口不可访问" },
+};
+
+const agentStatusTime = (value) => {
+  if (!value) return "尚未检测";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "检测时间未知";
+  return `最近检测 ${date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}`;
+};
+
+const renderAgentStatus = () => {
+  const status = state.agentStatus.status in agentStatusCopy ? state.agentStatus.status : "unavailable";
+  const copy = agentStatusCopy[status];
+  return `<div class="login-agent-status ${status}" id="login-agent-status" role="status" aria-live="polite"><span class="login-agent-status__dot"><i></i></span><span class="login-agent-status__copy"><strong>${copy.label}</strong><small>${copy.detail}</small></span><time>${agentStatusTime(state.agentStatus.checkedAt)}</time></div>`;
+};
+
+const updateAgentStatusDom = () => {
+  const container = document.querySelector("#login-agent-status");
+  if (!container) return;
+  const replacement = document.createRange().createContextualFragment(renderAgentStatus());
+  container.replaceWith(replacement);
+};
+
+const applySession = (session) => {
+  state.currentUser = session.user;
+  const currentStationId = session.user.currentStationId || session.user.assignedStationId || "";
+  state.boundStationId = currentStationId;
+  if (currentStationId) {
+    state.selectedStationId = currentStationId;
+    state.stationDetailId = currentStationId;
+    sessionStorage.setItem("htstation.station", currentStationId);
+  } else if (state.currentUser.role === "operator") {
+    state.selectedStationId = "";
+    state.stationDetailId = "";
+    sessionStorage.removeItem("htstation.station");
+  }
+};
+
+const bindLocalAgentToSession = async () => {
+  if (!state.currentUser || !["admin", "operator"].includes(state.currentUser.role)) return null;
+  const challenge = await api.createStationContextChallenge();
+  await api.enrollLocalAgentSession(challenge.challenge);
+  const session = await api.getCurrentUser();
+  applySession(session);
+  return session;
+};
+
+const checkLocalAgentStatus = async () => {
+  const requestId = ++agentStatusRequestId;
+  state.agentStatus = { ...state.agentStatus, status: "checking" };
+  updateAgentStatusDom();
+  try {
+    const result = await api.getLocalAgentStatus();
+    if (requestId !== agentStatusRequestId) return;
+    const status = ["online", "unregistered"].includes(result?.status) ? result.status : "offline";
+    state.agentStatus = {
+      status,
+      stationId: result?.stationId || null,
+      checkedAt: new Date().toISOString(),
+      lastSuccessfulHeartbeatAt: result?.lastSuccessfulHeartbeatAt || null,
+    };
+  } catch {
+    if (requestId !== agentStatusRequestId) return;
+    state.agentStatus = {
+      status: "unavailable",
+      stationId: null,
+      checkedAt: new Date().toISOString(),
+      lastSuccessfulHeartbeatAt: null,
+    };
+  }
+  updateAgentStatusDom();
+};
+
+const stopAgentStatusPolling = () => {
+  if (agentStatusTimer) window.clearInterval(agentStatusTimer);
+  agentStatusTimer = null;
+  agentStatusRequestId += 1;
+};
+
+const startAgentStatusPolling = () => {
+  if (agentStatusTimer || state.currentUser) return;
+  void checkLocalAgentStatus();
+  agentStatusTimer = window.setInterval(() => {
+    if (document.visibilityState === "hidden" || state.currentUser) return;
+    void checkLocalAgentStatus();
+  }, 5000);
+};
 
 const stationLabel = (status) => ({
   online: "可用",
@@ -191,13 +287,13 @@ const renderStationManagementPage = () => {
         <div class="station-directory">
           ${state.stations.length ? state.stations.map((station) => {
             const status = stationStatus(station);
-            return `<button class="station-directory-row ${state.stationDetailId === station.id ? "selected" : ""}" data-station-detail="${escapeHtml(station.id)}">
+            return `<div class="station-directory-entry"><button class="station-directory-row ${state.stationDetailId === station.id ? "selected" : ""}" data-station-detail="${escapeHtml(station.id)}" aria-label="查看工位 ${escapeHtml(station.name)}">
               <span class="station-directory-icon ${status}">${icon("monitor")}</span>
               <span class="station-directory-main"><strong>${escapeHtml(station.name)}</strong><small>${escapeHtml(station.id)} · ${escapeHtml(station.host || "未上报")}</small></span>
               <span class="station-directory-type">${escapeHtml(stationType(station))}</span>
               <span class="status-pill ${status}"><i></i>${stationLabel(status) || "未知"}</span>
               <span class="station-directory-arrow">${icon("chevron")}</span>
-            </button>`;
+            </button>${state.currentUser?.role === "admin" ? `<button type="button" class="station-directory-delete" data-delete-station="${escapeHtml(station.id)}" aria-label="删除工位 ${escapeHtml(station.name)}">${icon("x")}<span>删除</span></button>` : ""}</div>`;
           }).join("") : `<div class="settings-empty"><span>${icon("monitor")}</span><strong>暂无已登记工位</strong><small>请在平台设置中登记真实工位。</small></div>`}
         </div>
       </section>
@@ -227,18 +323,11 @@ const renderSettingsPage = () => {
     return `<div class="panel empty-task"><span>${icon("settings")}</span><h2>无权访问平台设置</h2><p>只有管理员可以审核账户和登记工位。</p></div>`;
   }
   return `
-    <div class="page-heading"><div><span class="eyebrow">PLATFORM SETTINGS</span><h1>平台设置</h1><p>登记、查看和管理真实执行工位。</p></div><button class="ghost-button" id="refresh-settings">${icon("activity")}刷新</button></div>
+    <div class="page-heading"><div><span class="eyebrow">PLATFORM SETTINGS</span><h1>平台设置</h1><p>查看和管理真实执行工位。</p></div><button class="ghost-button" id="refresh-settings">${icon("activity")}刷新</button></div>
     <div class="settings-grid">
       <section class="panel settings-panel">
-        <div class="panel-heading"><div><span>登记工位</span><small>创建后将生成一次性 Agent Token</small></div></div>
-        <form id="station-register-form" class="settings-form">
-          <div class="form-row"><label><span>工位 ID（可选）</span><input name="stationId" placeholder="例如 ST-01" /></label><label><span>工位名称</span><input name="name" placeholder="真实工位名称" required /></label></div>
-          <div class="form-row"><label><span>主机名</span><input name="host" /></label><label><span>局域网 IP</span><input name="ip" /></label></div>
-          <div class="form-row"><label><span>GPU 型号</span><input name="gpu" placeholder="由 Agent 心跳更新" /></label><label><span>GPU 数量</span><input name="gpuCount" type="number" min="0" value="0" /></label></div>
-          <label><span>能力（逗号分隔）</span><input name="capabilities" value="robotwin.collection,robotwin.replay" /></label>
-          <button class="primary-button" type="submit">${icon("plus")}登记并生成 Token</button>
-          ${state.stationRegistrationResult ? `<div class="token-result"><strong>请立即保存 Agent Token</strong><code>${escapeHtml(state.stationRegistrationResult.agentToken)}</code><small>服务端只返回这一次；之后只能重新签发。</small></div>` : ""}
-        </form>
+        <div class="panel-heading"><div><span>自动登记工位</span><small>不需要手动生成或填写 Agent Token</small></div></div>
+        <div class="settings-empty station-auto-register"><span>${icon("radio")}</span><strong>启动 Agent 后登录平台</strong><small>平台会根据当前电脑硬件指纹自动创建或匹配工位，并将 Agent 凭证安全交给本机进程。</small><span class="status-pill ${state.agentStatus.status}"><i></i>${agentStatusCopy[state.agentStatus.status]?.label || "等待检测"}</span></div>
       </section>
 
       <section class="panel settings-panel">
@@ -521,6 +610,7 @@ const renderApp = () => {
             <label><span>账户</span><div class="login-input">${icon("user")}<input name="username" autocomplete="username" required /></div></label>
             <label><span>密码</span><div class="login-input">${icon("archive")}<input name="password" type="password" autocomplete="current-password" required /></div></label>
             <button class="primary-button login-button" type="submit">登录并选择工位${icon("chevron")}</button>
+            ${renderAgentStatus()}
             <div class="login-note"><i></i>${state.apiOnline ? "身份服务已连接" : "等待身份服务连接"}</div>
           </form>
           <form id="register-form" class="${state.authMode === "register" ? "" : "hidden"}">
@@ -571,7 +661,7 @@ const renderApp = () => {
         <header><div><span class="eyebrow">PERSONAL PROFILE</span><h2>个人信息</h2><p>当前登录账户和权限信息。</p></div><button class="modal-close" data-close="account-modal">${icon("x")}</button></header>
         <div class="account-profile">
           <div class="account-profile-head"><span class="account-profile-avatar">${escapeHtml(accountInitials(state.currentUser))}</span><div><h3>${escapeHtml(state.currentUser?.displayName || "未登录")}</h3><p>${escapeHtml(state.currentUser?.username || "--")}</p></div><span class="status-pill ${state.currentUser?.status || "active"}"><i></i>${state.currentUser?.status === "disabled" ? "已停用" : "正常"}</span></div>
-          <div class="account-profile-grid"><div><small>用户 ID</small><strong>${escapeHtml(state.currentUser?.id || "--")}</strong></div><div><small>身份</small><strong>${escapeHtml(roleLabel(state.currentUser?.role))}</strong></div><div><small>用户名</small><strong>${escapeHtml(state.currentUser?.username || "--")}</strong></div><div><small>绑定工位</small><strong>${escapeHtml(state.currentUser?.assignedStationId || "未绑定工位")}</strong></div></div>
+          <div class="account-profile-grid"><div><small>用户 ID</small><strong>${escapeHtml(state.currentUser?.id || "--")}</strong></div><div><small>身份</small><strong>${escapeHtml(roleLabel(state.currentUser?.role))}</strong></div><div><small>用户名</small><strong>${escapeHtml(state.currentUser?.username || "--")}</strong></div><div><small>当前工位</small><strong>${escapeHtml(state.currentUser?.currentStationId || state.currentUser?.assignedStationId || "未匹配工位")}</strong></div></div>
         </div>
         <footer><span>${icon("user")}账户权限由管理员统一维护</span><button class="danger-button" id="logout-button">${icon("logout")}退出登录</button></footer>
       </section>
@@ -754,6 +844,8 @@ const renderAndBind = () => {
   renderApp();
   applyCurrentView();
   bindInteractions();
+  if (state.currentUser) stopAgentStatusPolling();
+  else startAgentStatusPolling();
 };
 
 const isModalOpen = () => Boolean(document.querySelector(".modal-backdrop:not(.hidden)"));
@@ -858,18 +950,24 @@ const bindInteractions = () => {
     submitButton.disabled = true;
     try {
       const session = await api.login(String(formData.get("username") || ""), String(formData.get("password") || ""));
-      state.currentUser = session.user;
-      state.boundStationId = session.user.assignedStationId || "";
-      if (state.currentUser.role === "operator") {
-        state.selectedStationId = state.boundStationId;
-        sessionStorage.setItem("htstation.station", state.selectedStationId);
-      }
+      applySession(session);
       sessionStorage.setItem("htstation.auth", "true");
       sessionStorage.setItem("htstation.user", session.user.username);
       renderAndBind();
       await refreshData({ silent: true });
-      showToast(`${session.user.displayName} 登录成功，正在发现局域网工位`);
-      if (!state.selectedStationId) openModal("station-modal");
+      let matchedSession = null;
+      try {
+        matchedSession = await bindLocalAgentToSession();
+        if (matchedSession) {
+          renderAndBind();
+          await refreshData({ silent: true });
+        }
+      } catch {
+        // Agent 未运行或尚未登记时允许进入平台，任务操作仍由服务端权限校验保护。
+      }
+      showToast(matchedSession?.user?.currentStationId
+        ? `${matchedSession.user.displayName} 登录成功，已自动进入工位 ${matchedSession.user.currentStationId}`
+        : `${session.user.displayName} 登录成功`);
     } catch (error) {
       showToast(`登录失败：${error.message}`);
       submitButton.disabled = false;
@@ -1019,32 +1117,6 @@ const bindInteractions = () => {
     });
   });
 
-  document.querySelector("#station-register-form")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const formData = new FormData(form);
-    const submitButton = form.querySelector("button[type=submit]");
-    submitButton.disabled = true;
-    try {
-      state.stationRegistrationResult = await api.registerStation({
-        stationId: String(formData.get("stationId") || "").trim() || undefined,
-        name: String(formData.get("name") || "").trim(),
-        host: String(formData.get("host") || "").trim() || undefined,
-        ip: String(formData.get("ip") || "").trim() || undefined,
-        gpu: String(formData.get("gpu") || "").trim() || undefined,
-        gpuCount: Number(formData.get("gpuCount") || 0),
-        capabilities: String(formData.get("capabilities") || "").split(",").map((item) => item.trim()).filter(Boolean),
-      });
-      form.reset();
-      await refreshData({ silent: true });
-      renderAndBind();
-      showToast(`工位 ${state.stationRegistrationResult.station.id} 已登记，请保存 Agent Token`);
-    } catch (error) {
-      showToast(`登记工位失败：${error.message}`);
-      submitButton.disabled = false;
-    }
-  });
-
   document.querySelectorAll("[data-delete-station]").forEach((button) => {
     button.addEventListener("click", async (event) => {
       const stationId = event.currentTarget.dataset.deleteStation;
@@ -1053,7 +1125,13 @@ const bindInteractions = () => {
       try {
         const result = await api.deleteStation(stationId);
         state.stationRegistrationResult = null;
+        if (state.selectedStationId === stationId) {
+          state.selectedStationId = "";
+          sessionStorage.removeItem("htstation.station");
+        }
+        if (state.stationDetailId === stationId) state.stationDetailId = "";
         await refreshData({ silent: true });
+        renderAndBind();
         showToast(result.mode === "disabled" ? `${stationId} 已停用并保留历史数据` : `${stationId} 已删除`);
       } catch (error) {
         showToast(`删除工位失败：${error.message}`);
@@ -1297,16 +1375,19 @@ const restoreSession = async () => {
   if (!sessionStorage.getItem("htstation.auth")) return;
   try {
     const session = await api.getCurrentUser();
-    state.currentUser = session.user;
-    state.boundStationId = session.user.assignedStationId || "";
-    if (state.currentUser.role === "operator") {
-      state.selectedStationId = state.boundStationId;
-      sessionStorage.setItem("htstation.station", state.selectedStationId);
-    }
+    applySession(session);
     sessionStorage.setItem("htstation.user", session.user.username);
     renderAndBind();
     await refreshData({ silent: true });
-    if (!state.selectedStationId) openModal("station-modal");
+    try {
+      const matchedSession = await bindLocalAgentToSession();
+      if (matchedSession) {
+        renderAndBind();
+        await refreshData({ silent: true });
+      }
+    } catch {
+      // 已有会话仍可继续使用；Agent 状态和服务端工位状态会单独提示。
+    }
   } catch {
     sessionStorage.removeItem("htstation.auth");
     sessionStorage.removeItem("htstation.user");

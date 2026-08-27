@@ -27,9 +27,11 @@ const schemaStatements = [
   `CREATE TABLE IF NOT EXISTS sessions (
     token_hash text PRIMARY KEY,
     user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    station_id text,
     created_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL
   )`,
+  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS station_id text",
   `CREATE TABLE IF NOT EXISTS registration_requests (
     id text PRIMARY KEY,
     user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -165,8 +167,8 @@ export class PostgresStore {
 
     for (const session of state.sessions || []) {
       await client.query(
-        "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ($1, $2, $3, $4)",
-        [session.tokenHash, session.userId, safeDate(session.createdAt), safeDate(session.expiresAt)],
+        "INSERT INTO sessions (token_hash, user_id, station_id, created_at, expires_at) VALUES ($1, $2, $3, $4, $5)",
+        [session.tokenHash, session.userId, session.stationId || null, safeDate(session.createdAt), safeDate(session.expiresAt)],
       );
     }
 
