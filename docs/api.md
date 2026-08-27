@@ -82,6 +82,10 @@ Agent 首次启动时不要求预置 `stationId` 或 Agent Token。用户登录�
 `POST /api/v1/agent/enroll`。服务端按硬件指纹匹配已有工位，或自动创建新工位，并向
 Agent 返回新的凭证。浏览器不会看到 Agent Token，也不需要管理员手动登记 Token。
 
+当 Agent 与 API 服务不在同一台主机时，登录页面会通过本机接口请求的 `Origin` 自动
+把当前 HTStation 服务地址传给 Agent；Agent 会使用该地址完成首次入网并发送后续心跳，
+不再默认把远程设备上的 `127.0.0.1:4173` 当作服务端。
+
 完成入网后，Agent 使用 `X-HTStation-Agent-Token` 主动拉取目标任务，在本地执行 adapter，
 并通过事件接口回报状态；浏览器不直接连接或启动工位电脑上的进程。当前内置 Agent runner
 用于完整链路验证，真实 RoboTwin adapter 仍需按工位环境接入。

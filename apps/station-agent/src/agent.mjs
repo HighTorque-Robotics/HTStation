@@ -12,6 +12,14 @@ const numberFromEnv = (value, fallback) => {
   return Number.isFinite(number) && number > 0 ? number : fallback;
 };
 
+const normalizeServerUrl = (value) => {
+  const url = new URL(String(value || "http://127.0.0.1:4173"));
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+    throw new Error("Station Agent 服务端地址无效");
+  }
+  return url.toString().replace(/\/$/, "");
+};
+
 const isoOrNull = (timestamp) => (timestamp ? new Date(timestamp).toISOString() : null);
 const assertLoopbackHost = (host) => {
   if (!["127.0.0.1", "localhost", "::1"].includes(host)) {
@@ -86,7 +94,7 @@ const readGpuInfo = async () => {
 
 export const loadConfig = (env = process.env) => {
   return {
-    serverUrl: String(env.HTSTATION_AGENT_SERVER_URL || "http://127.0.0.1:4173").replace(/\/$/, ""),
+    serverUrl: normalizeServerUrl(env.HTSTATION_AGENT_SERVER_URL || "http://127.0.0.1:4173"),
     statusHost: String(env.HTSTATION_AGENT_STATUS_HOST || "127.0.0.1"),
     statusPort: numberFromEnv(env.HTSTATION_AGENT_STATUS_PORT, 4174),
     stationId: null,
@@ -173,15 +181,18 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   const runtime = {
     stationId: config.stationId || null,
     token: config.token || null,
+    serverUrl: normalizeServerUrl(config.serverUrl),
     identityStatus: config.stationId && config.token ? "registered" : "awaiting_login",
   };
+
+  const runtimeConfig = () => ({ ...config, serverUrl: runtime.serverUrl, token: runtime.token });
 
   const heartbeat = async () => {
     if (!runtime.stationId || !runtime.token) throw new Error("Agent 尚未绑定工位，请先登录采集平台");
     lastHeartbeatAt = Date.now();
     try {
       const info = await hardwareInfo();
-      const result = await agentRequest(fetchImpl, config, "/stations/" + encodeURIComponent(runtime.stationId) + "/heartbeat", "POST", {
+      const result = await agentRequest(fetchImpl, runtimeConfig(), "/stations/" + encodeURIComponent(runtime.stationId) + "/heartbeat", "POST", {
         ...info,
         capabilities: config.capabilities,
       }, runtime.token);
@@ -194,14 +205,14 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
     }
   };
 
-  const reportJobEvent = (jobId, event) => agentRequest(fetchImpl, config, "/agent/jobs/" + encodeURIComponent(jobId) + "/events", "POST", event, runtime.token);
+  const reportJobEvent = (jobId, event) => agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/" + encodeURIComponent(jobId) + "/events", "POST", event, runtime.token);
 
   const pollJobs = async () => {
     if (stopped || activeJobId || !config.enableJobPolling || !runtime.stationId || !runtime.token) return;
     try {
-      const nextJob = await agentRequest(fetchImpl, { ...config, token: runtime.token }, "/agent/jobs/next", "GET", undefined, runtime.token);
+      const nextJob = await agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/next", "GET", undefined, runtime.token);
       if (!nextJob) return;
-      const job = await agentRequest(fetchImpl, { ...config, token: runtime.token }, "/agent/jobs/" + encodeURIComponent(nextJob.id) + "/accept", "POST", {}, runtime.token);
+      const job = await agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/" + encodeURIComponent(nextJob.id) + "/accept", "POST", {}, runtime.token);
       activeJobId = job.id;
       await jobRunner({ job, config, report: reportJobEvent });
     } catch (error) {
@@ -252,16 +263,18 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   return {
     heartbeat,
     pollJobs,
-    bindSession: (challenge) => agentRequest(fetchImpl, { ...config, token: runtime.token }, "/auth/station-context/bind", "POST", { challenge }, runtime.token),
-    async enrollSession(challenge) {
+    bindSession: (challenge) => agentRequest(fetchImpl, runtimeConfig(), "/auth/station-context/bind", "POST", { challenge }, runtime.token),
+    async enrollSession(challenge, serverUrl = null) {
       const info = await hardwareInfo();
-      const result = await agentRequest(fetchImpl, config, "/agent/enroll", "POST", {
+      const enrollmentConfig = { ...runtimeConfig(), serverUrl: normalizeServerUrl(serverUrl || runtime.serverUrl) };
+      const result = await agentRequest(fetchImpl, enrollmentConfig, "/agent/enroll", "POST", {
         challenge,
         ...info,
         capabilities: config.capabilities,
       }, null);
       runtime.stationId = result.station.id;
       runtime.token = result.agentToken;
+      runtime.serverUrl = enrollmentConfig.serverUrl;
       runtime.identityStatus = "registered";
       await heartbeat();
       scheduleHeartbeat();
@@ -320,9 +333,11 @@ export const createAgentStatusServer = (agent, { host = "127.0.0.1", port = 4174
 
     const pathname = new URL(request.url || "/", `http://${request.headers.host || host}`).pathname;
     if (request.method === "POST" && ["/bind-session", "/enroll-session"].includes(pathname)) {
-      void readJsonBody(request).then(async ({ challenge }) => {
+      void readJsonBody(request).then(async ({ challenge, serverUrl }) => {
+        const requestOrigin = typeof request.headers.origin === "string" ? request.headers.origin : null;
+        const targetServerUrl = serverUrl || requestOrigin || null;
         const result = pathname === "/enroll-session"
-          ? await agent.enrollSession(challenge)
+          ? await agent.enrollSession(challenge, targetServerUrl)
           : await agent.bindSession(challenge);
         const body = JSON.stringify({ data: result });
         response.writeHead(200, {

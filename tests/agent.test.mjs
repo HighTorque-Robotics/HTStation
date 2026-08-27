@@ -159,7 +159,7 @@ test("Station Agent 首次登录可以自动创建工位，重复登录匹配同
   };
   const agent = createAgent({
     config: {
-      serverUrl: `http://127.0.0.1:${apiAddress.port}`,
+      serverUrl: "http://127.0.0.1:1",
       intervalMs: 1000,
       enableJobPolling: false,
       capabilities: ["robotwin.collection"],
@@ -172,7 +172,7 @@ test("Station Agent 首次登录可以自动创建工位，重复登录匹配同
     await agent.start();
     const firstSession = await app.auth.login("operator", "htstation");
     const firstChallenge = await app.auth.createStationBindingChallenge(firstSession.token);
-    const first = await agent.enrollSession(firstChallenge.challenge);
+    const first = await agent.enrollSession(firstChallenge.challenge, `http://127.0.0.1:${apiAddress.port}`);
     assert.equal(first.matched, false);
     assert.equal(first.station.name, "工位 ST-01");
     assert.equal(app.auth.requireUser(firstSession.token).currentStationId, "ST-01");
@@ -180,7 +180,7 @@ test("Station Agent 首次登录可以自动创建工位，重复登录匹配同
 
     const secondSession = await app.auth.login("admin", "htstation-admin");
     const secondChallenge = await app.auth.createStationBindingChallenge(secondSession.token);
-    const second = await agent.enrollSession(secondChallenge.challenge);
+    const second = await agent.enrollSession(secondChallenge.challenge, `http://127.0.0.1:${apiAddress.port}`);
     assert.equal(second.matched, true);
     assert.equal(second.station.id, "ST-01");
     assert.equal(app.auth.requireUser(secondSession.token).currentStationId, "ST-01");
