@@ -291,9 +291,8 @@ const renderStationManagementPage = () => {
               <span class="station-directory-icon ${status}">${icon("monitor")}</span>
               <span class="station-directory-main"><strong>${escapeHtml(station.name)}</strong><small>${escapeHtml(station.id)} · ${escapeHtml(station.host || "未上报")}</small></span>
               <span class="station-directory-type">${escapeHtml(stationType(station))}</span>
-              <span class="status-pill ${status}"><i></i>${stationLabel(status) || "未知"}</span>
               <span class="station-directory-arrow">${icon("chevron")}</span>
-            </button>${state.currentUser?.role === "admin" ? `<button type="button" class="station-directory-delete" data-delete-station="${escapeHtml(station.id)}" aria-label="删除工位 ${escapeHtml(station.name)}">${icon("x")}<span>删除</span></button>` : ""}</div>`;
+            </button><span class="station-directory-controls"><span class="status-pill ${status}"><i></i>${stationLabel(status) || "未知"}</span>${state.currentUser?.role === "admin" ? `<button type="button" class="station-directory-delete" data-delete-station="${escapeHtml(station.id)}" aria-label="删除工位 ${escapeHtml(station.name)}">${icon("x")}<span>删除</span></button>` : ""}</span></div>`;
           }).join("") : `<div class="settings-empty"><span>${icon("monitor")}</span><strong>暂无已登记工位</strong><small>请在平台设置中登记真实工位。</small></div>`}
         </div>
       </section>
@@ -475,16 +474,15 @@ const renderAssetManagementPage = () => {
           ${filteredDatasets.length ? filteredDatasets.map((dataset) => {
             const datasetEpisodes = episodes.filter((episode) => episode.datasetId === dataset.id);
             const size = datasetEpisodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
-            return `<button class="asset-row ${selected?.id === dataset.id ? "selected" : ""}" data-asset-detail="${escapeHtml(dataset.id)}" data-resource-type="dataset" data-resource-id="${escapeHtml(dataset.id)}">
+            return `<div class="asset-row-entry ${selected?.id === dataset.id ? "selected" : ""}"><button class="asset-row" data-asset-detail="${escapeHtml(dataset.id)}">
               <span class="asset-row-icon ${assetStatusClass(dataset.status)}">${icon("database")}</span>
               <span class="asset-row-main"><strong>${escapeHtml(dataset.name)}</strong><small>${escapeHtml(dataset.id)} · ${escapeHtml(dataset.taskName || "RoboTwin")}</small></span>
               <span class="asset-row-owner"><small>采集人</small><strong>${escapeHtml(dataset.requestedByName || dataset.requestedBy || "--")}</strong></span>
               <span class="asset-row-station"><small>工位</small><strong>${escapeHtml(dataset.stationId || "--")}</strong></span>
               <span class="asset-row-count"><strong>${dataset.episodeCount || datasetEpisodes.length}</strong><small>轨迹</small></span>
               <span class="asset-row-size"><strong>${formatBytes(size)}</strong><small>${escapeHtml(dataset.provider || "local")}</small></span>
-              <span class="asset-status ${assetStatusClass(dataset.status)}">${assetStatusLabel(dataset.status)}</span>
               <span class="asset-row-arrow">${icon("chevron")}</span>
-            </button>`;
+            </button><span class="asset-row-controls"><span class="asset-status ${assetStatusClass(dataset.status)}">${assetStatusLabel(dataset.status)}</span>${["admin", "operator"].includes(state.currentUser?.role) ? `<button type="button" class="asset-row-delete" data-delete-dataset="${escapeHtml(dataset.id)}" aria-label="删除数据集 ${escapeHtml(dataset.name)}">${icon("x")}<span>删除</span></button>` : ""}</span></div>`;
           }).join("") : `<div class="asset-empty"><span>${icon("database")}</span><h2>${datasets.length ? "没有匹配的数据集" : "暂无数据集"}</h2><p>${datasets.length ? "调整搜索关键词或筛选条件后重试。" : "完成采集或上传真实数据后，数据集会显示在这里。"}</p></div>`}
         </div>
       </section>
@@ -497,7 +495,7 @@ const renderAssetManagementPage = () => {
           <div class="asset-files-heading"><span>数据文件</span><small>${selectedFiles.length ? `${selectedFiles.length} 个文件` : "暂无文件"}</small></div>
           ${selectedFiles.length ? `<div class="asset-download-card"><span class="asset-download-icon">${icon("archive")}</span><div class="asset-download-copy"><strong>完整数据集</strong><span>${selectedFiles.length} 个文件 · ${formatBytes(selectedSize)}</span><small>包含完整目录结构，已自动排除 .cache 缓存文件</small></div><a class="asset-download-button" href="${api.getDatasetArchiveUrl(selected.id)}" download aria-label="下载完整数据集 ZIP">${icon("download")}<span>下载 ZIP</span></a></div>` : `<div class="asset-file-empty">该数据集暂无可下载文件。</div>`}
           <div class="asset-episodes-heading"><span>包含轨迹</span><small>${selectedEpisodes.length} 条</small></div>
-          <div class="asset-episodes">${selectedEpisodes.length ? selectedEpisodes.slice(0, 8).map((episode) => `<div class="asset-episode-row" data-resource-type="episode" data-resource-id="${escapeHtml(episode.id)}"><span>${icon("layers")}</span><div><strong>${escapeHtml(episode.id)}</strong><small>${episode.frames || 0} 帧 · ${formatDuration(episode.durationSeconds)} · ${formatBytes(episode.sizeBytes)}</small></div><span class="quality ${episode.quality === "passed" ? "passed" : "pending"}">${episode.quality === "passed" ? "通过" : "待检查"}</span></div>`).join("") : `<div class="asset-episode-empty">当前数据集还没有登记轨迹。</div>`}</div>
+          <div class="asset-episodes">${selectedEpisodes.length ? selectedEpisodes.slice(0, 8).map((episode) => `<div class="asset-episode-row"><span>${icon("layers")}</span><div><strong>${escapeHtml(episode.id)}</strong><small>${episode.frames || 0} 帧 · ${formatDuration(episode.durationSeconds)} · ${formatBytes(episode.sizeBytes)}</small></div><span class="quality ${episode.quality === "passed" ? "passed" : "pending"}">${episode.quality === "passed" ? "通过" : "待检查"}</span></div>`).join("") : `<div class="asset-episode-empty">当前数据集还没有登记轨迹。</div>`}</div>
           <div class="asset-detail-note">${icon("activity")}文件上传、目录扫描和校验链路已可用；真实 RoboTwin 任务完成后的 Agent 自动关联仍待接入。</div>
         </div>` : `<div class="asset-empty"><span>${icon("database")}</span><h2>暂无数据集</h2><p>完成一次采集后，数据集会显示在这里。</p></div>`}
       </section>
@@ -505,7 +503,7 @@ const renderAssetManagementPage = () => {
   `;
 };
 const renderTrajectories = () => state.episodes.length ? state.episodes.map((trajectory) => `
-  <tr data-resource-type="episode" data-resource-id="${escapeHtml(trajectory.id)}">
+  <tr>
     <td><strong>${escapeHtml(trajectory.id)}</strong><small>${escapeHtml(new Date(trajectory.createdAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }))}</small></td>
     <td>${escapeHtml(trajectory.task || trajectory.taskName || "RoboTwin 轨迹")}</td>
     <td><span class="source-tag">${escapeHtml(trajectory.stationId)}</span></td>
@@ -667,7 +665,6 @@ const renderApp = () => {
       </section>
     </div>
 
-    <div class="context-menu hidden" id="resource-context-menu" role="menu"><button type="button" data-context-delete>${icon("archive")}删除<span>永久删除当前资源</span></button></div>
     <div class="context-menu user-context-menu hidden" id="user-context-menu" role="menu"><button type="button" data-set-user-role="admin">${icon("user")}设为管理员</button><button type="button" data-set-user-role="operator">${icon("monitor")}设为操作员</button><button type="button" data-set-user-role="viewer">${icon("archive")}设为查看者</button><hr /><button type="button" class="context-danger" data-delete-user>${icon("x")}删除用户</button></div>
     <div class="toast-region" aria-live="polite"></div>
   `;
@@ -708,64 +705,12 @@ const logoutCurrentUser = async () => {
   renderAndBind();
 };
 
-let contextMenuTarget = null;
-let contextMenuBound = false;
 let userContextTarget = null;
 let userContextMenuBound = false;
-
-const hideContextMenu = () => {
-  document.querySelector("#resource-context-menu")?.classList.add("hidden");
-  contextMenuTarget = null;
-};
 
 const hideUserContextMenu = () => {
   document.querySelector("#user-context-menu")?.classList.add("hidden");
   userContextTarget = null;
-};
-
-const bindResourceContextMenu = () => {
-  if (contextMenuBound) return;
-  contextMenuBound = true;
-  document.addEventListener("contextmenu", (event) => {
-    const target = event.target.closest?.("[data-resource-type][data-resource-id]");
-    if (!target || !["admin", "operator"].includes(state.currentUser?.role)) return;
-    event.preventDefault();
-    const menu = document.querySelector("#resource-context-menu");
-    if (!menu) return;
-    contextMenuTarget = { type: target.dataset.resourceType, id: target.dataset.resourceId };
-    menu.classList.remove("hidden");
-    menu.style.left = `${Math.min(event.clientX, window.innerWidth - 220)}px`;
-    menu.style.top = `${Math.min(event.clientY, window.innerHeight - 70)}px`;
-  });
-  document.addEventListener("click", (event) => {
-    if (event.target.closest?.("#resource-context-menu")) return;
-    hideContextMenu();
-  });
-  document.addEventListener("scroll", hideContextMenu, true);
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") hideContextMenu();
-  });
-  document.addEventListener("click", async (event) => {
-    if (!event.target.closest?.("[data-context-delete]") || !contextMenuTarget) return;
-    const target = contextMenuTarget;
-    hideContextMenu();
-    if (!window.confirm(`确认删除${target.type === "dataset" ? "数据集" : "轨迹"} ${target.id}？此操作不可恢复。`)) return;
-    try {
-      if (target.type === "dataset") {
-        await api.deleteDataset(target.id);
-        if (state.assetDetailId === target.id) {
-          state.assetDetailId = "";
-          state.assetFiles = [];
-        }
-      } else {
-        await api.deleteEpisode(target.id);
-      }
-      await refreshData({ silent: true });
-      showToast("资源已删除");
-    } catch (error) {
-      showToast(`删除失败：${error.message}`);
-    }
-  });
 };
 
 const bindUserContextMenu = () => {
@@ -933,7 +878,6 @@ const openTaskForm = () => {
 };
 
 const bindInteractions = () => {
-  bindResourceContextMenu();
   bindUserContextMenu();
   document.querySelectorAll("[data-auth-mode]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -1135,6 +1079,28 @@ const bindInteractions = () => {
         showToast(result.mode === "disabled" ? `${stationId} 已停用并保留历史数据` : `${stationId} 已删除`);
       } catch (error) {
         showToast(`删除工位失败：${error.message}`);
+        event.currentTarget.disabled = false;
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-delete-dataset]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const datasetId = event.currentTarget.dataset.deleteDataset;
+      if (!window.confirm(`确认删除数据集 ${datasetId}？数据集文件和轨迹元数据会一起删除。`)) return;
+      event.currentTarget.disabled = true;
+      try {
+        await api.deleteDataset(datasetId);
+        if (state.assetDetailId === datasetId) {
+          state.assetDetailId = "";
+          state.assetFiles = [];
+        }
+        await refreshData({ silent: true });
+        renderAndBind();
+        showToast(`数据集 ${datasetId} 已删除`);
+      } catch (error) {
+        showToast(`删除数据集失败：${error.message}`);
         event.currentTarget.disabled = false;
       }
     });
