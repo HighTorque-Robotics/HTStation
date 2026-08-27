@@ -14,10 +14,10 @@ const start = (label, command, args, env = {}) => {
   return child;
 };
 
-start("HTStation", process.execPath, ["server.mjs"]);
+start("HTStation", process.execPath, ["apps/api/src/server.mjs"]);
 
 if (process.env.HTSTATION_AGENT_STATION_ID && process.env.HTSTATION_AGENT_TOKEN) {
-  start("Station Agent", process.execPath, ["agent/agent.mjs"]);
+  start("Station Agent", process.execPath, ["apps/station-agent/src/agent.mjs"]);
 } else {
   console.log("[Station Agent] 未配置 stationId/token，仅启动中心服务");
 }

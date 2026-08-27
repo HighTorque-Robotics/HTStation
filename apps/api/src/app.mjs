@@ -17,9 +17,10 @@ const serveStatic = (root, request, response) => {
   const pathname = new URL(request.url, `http://${request.headers.host || "localhost"}`).pathname;
   const requestedPath = pathname === "/" ? "/index.html" : pathname;
   const safePath = normalize(requestedPath).replace(/^(\.\.(\/|\\|$))+/, "");
-  const filePath = join(root, safePath);
+  const candidates = [join(root, safePath), join(root, "public", safePath)];
+  const filePath = candidates.find((candidate) => candidate.startsWith(root) && existsSync(candidate) && statSync(candidate).isFile());
 
-  if (!filePath.startsWith(root) || !existsSync(filePath) || !statSync(filePath).isFile()) {
+  if (!filePath) {
     response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     response.end("Not found");
     return;

@@ -201,6 +201,41 @@ export class DataService {
     return dataset.manifest?.files || [];
   }
 
+  async deleteDataset(id, deletedBy) {
+    const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
+    invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
+    const activeJob = this.store.snapshot().jobs?.find((job) => job.datasetId === id && ["queued", "preparing", "running", "stopping"].includes(job.status));
+    invariant(!activeJob, 409, "DATASET_IN_USE", "数据集仍关联活动任务，不能删除");
+    const rootPath = resolve(dataset.storage?.rootPath || join(this.datasetRoot, safeDatasetId(id)));
+    invariant(rootPath.startsWith(`${this.dataRoot}/`), 400, "INVALID_DATASET_PATH", "数据集目录不在允许的数据根目录内");
+    await rm(rootPath, { recursive: true, force: true });
+    await this.store.transaction((draft) => {
+      draft.datasets = (draft.datasets || []).filter((item) => item.id !== id);
+      draft.episodes = (draft.episodes || []).filter((item) => item.datasetId !== id);
+      draft.auditLogs ||= [];
+      draft.auditLogs.push({ id: randomUUID(), action: "dataset.deleted", actorId: deletedBy, targetId: id, createdAt: isoNow() });
+      return null;
+    });
+    return { datasetId: id, deleted: true };
+  }
+
+  async deleteEpisode(id, deletedBy) {
+    const episode = this.store.snapshot().episodes?.find((item) => item.id === id);
+    invariant(episode, 404, "EPISODE_NOT_FOUND", `轨迹 ${id} 不存在`);
+    await this.store.transaction((draft) => {
+      draft.episodes = (draft.episodes || []).filter((item) => item.id !== id);
+      const dataset = draft.datasets?.find((item) => item.id === episode.datasetId);
+      if (dataset) {
+        dataset.episodeCount = draft.episodes.filter((item) => item.datasetId === episode.datasetId).length;
+        dataset.updatedAt = isoNow();
+      }
+      draft.auditLogs ||= [];
+      draft.auditLogs.push({ id: randomUUID(), action: "episode.deleted", actorId: deletedBy, targetId: id, createdAt: isoNow() });
+      return null;
+    });
+    return { episodeId: id, datasetId: episode.datasetId, deleted: true };
+  }
+
   async createDatasetArchive(id) {
     const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);

@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-htstation}
+      POSTGRES_USER: ${POSTGRES_USER:-htstation}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在部署环境设置 POSTGRES_PASSWORD}
+    volumes:
+      - htstation-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  api:
+    build: .
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 4173
+      DATABASE_URL: postgresql://${POSTGRES_USER:-htstation}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-htstation}
+      HTSTATION_DATA_ROOT: /srv/htstation-data
+      HTSTATION_SESSION_COOKIE_SECURE: "true"
+      HTSTATION_REGISTRATION_MODE: ${HTSTATION_REGISTRATION_MODE:-open_review}
+      HTSTATION_EXECUTION_MODE: ${HTSTATION_EXECUTION_MODE:-agent}
+    ports:
+      - "${HTSTATION_PORT:-4173}:4173"
+    volumes:
+      - ${HTSTATION_DATA_VOLUME:-./.data}:/srv/htstation-data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  htstation-postgres:

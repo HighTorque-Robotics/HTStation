@@ -3,5 +3,8 @@
   "stationId": "ST-01",
   "agentToken": "replace-with-real-agent-token",
   "intervalMs": 5000,
+  "jobPollIntervalMs": 1000,
+  "mockEpisodeMs": 100,
+  "enableJobPolling": true,
   "capabilities": ["robotwin.collection", "robotwin.replay"]
 }
