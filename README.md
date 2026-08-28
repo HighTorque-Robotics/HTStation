@@ -35,13 +35,28 @@ PostgreSQL Store 会创建 `users`、`sessions`、`registration_requests`、`use
 
 ## Station Agent
 
-管理员登记工位后会得到一次性 Agent Token，在工位侧配置：
+工位侧先启动 Agent。首次登录平台时，浏览器会把一次性挑战交给本机 Agent；Agent 根据
+硬件指纹自动创建或匹配工位并取得凭证，不需要手工配置工位 ID 或 Token：
 
 ```bash
-HTSTATION_AGENT_SERVER_URL=http://服务器局域网IP:4173 HTSTATION_AGENT_STATION_ID=ST-01 HTSTATION_AGENT_TOKEN=一次性Token HTSTATION_AGENT_ENABLE_JOB_POLLING=true npm run agent
+HTSTATION_AGENT_SERVER_URL=http://服务器局域网IP:4173 \
+HTSTATION_AGENT_ENABLE_JOB_POLLING=true \
+npm run agent
 ```
 
-服务端设置 `HTSTATION_EXECUTION_MODE=agent` 后，采集任务会进入队列，由对应工位 Agent 主动领取并上报进度。当前内置 runner 用于验证完整控制链路；真实 RoboTwin adapter 需要在目标工位环境接入。
+服务端设置 `HTSTATION_EXECUTION_MODE=agent` 后，采集任务会进入队列，由对应工位 Agent 主动领取并上报进度。将 Agent 的 `HTSTATION_AGENT_RUNNER` 设为 `robotwin` 后，会在目标工位读取 RoboTwin 预设 YAML，启动真实 `script/collect_data.py`，校验输出并上传到平台；未设置时仍使用 mock runner。
+
+真实 RoboTwin 工位需要额外配置 Agent：
+
+```bash
+HTSTATION_AGENT_RUNNER=robotwin \
+HTSTATION_ROBOTWIN_ROOT=/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin \
+HTSTATION_ROBOTWIN_PYTHON=/home/sunteng/.conda/envs/RoboTwin/bin/python \
+HTSTATION_AGENT_DATA_ROOT=/home/sunteng/Desktop/HTStation/HTStationData/agent-staging \
+npm run agent
+```
+
+Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量和 GPU 编号覆盖运行参数，输出先写入工位本地暂存目录，采集完成后再扫描、校验并上传到中心服务。未配置 `HTSTATION_AGENT_RUNNER=robotwin` 时仍使用 mock runner。
 
 ## Docker Compose
 

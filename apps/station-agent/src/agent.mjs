@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { hostname, networkInterfaces } from "node:os";
 import { promisify } from "node:util";
+import { runRobotwinJob } from "./robotwin-runner.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -105,6 +106,11 @@ export const loadConfig = (env = process.env) => {
     enableJobPolling: env.HTSTATION_AGENT_ENABLE_JOB_POLLING !== "false",
     capabilities: String(env.HTSTATION_AGENT_CAPABILITIES || "robotwin.collection,robotwin.replay")
       .split(",").map((item) => item.trim()).filter(Boolean),
+    runner: String(env.HTSTATION_AGENT_RUNNER || "mock").trim().toLowerCase(),
+    robotwinRoot: env.HTSTATION_ROBOTWIN_ROOT || null,
+    robotwinPython: env.HTSTATION_ROBOTWIN_PYTHON || "python3",
+    agentDataRoot: env.HTSTATION_AGENT_DATA_ROOT || null,
+    robotwinProgressIntervalMs: numberFromEnv(env.HTSTATION_ROBOTWIN_PROGRESS_INTERVAL_MS, 5000),
   };
 };
 
@@ -169,7 +175,8 @@ const runMockJob = async ({ job, config, report }) => {
   }
 };
 
-export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectHardwareInfo, jobRunner = runMockJob } = {}) => {
+export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectHardwareInfo, jobRunner = null } = {}) => {
+  const selectedJobRunner = jobRunner || (config.runner === "robotwin" ? runRobotwinJob : runMockJob);
   let stopped = true;
   let heartbeatTimer = null;
   let pollTimer = null;
@@ -185,7 +192,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
     identityStatus: config.stationId && config.token ? "registered" : "awaiting_login",
   };
 
-  const runtimeConfig = () => ({ ...config, serverUrl: runtime.serverUrl, token: runtime.token });
+  const runtimeConfig = () => ({ ...config, fetchImpl, serverUrl: runtime.serverUrl, token: runtime.token });
 
   const heartbeat = async () => {
     if (!runtime.stationId || !runtime.token) throw new Error("Agent 尚未绑定工位，请先登录采集平台");
@@ -214,7 +221,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       if (!nextJob) return;
       const job = await agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/" + encodeURIComponent(nextJob.id) + "/accept", "POST", {}, runtime.token);
       activeJobId = job.id;
-      await jobRunner({ job, config, report: reportJobEvent });
+      await selectedJobRunner({ job, config: runtimeConfig(), report: reportJobEvent });
     } catch (error) {
       console.error("[Station Agent] " + (runtime.stationId || "未绑定工位") + " 任务执行失败：" + error.message);
     } finally {

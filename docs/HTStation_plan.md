@@ -6,6 +6,15 @@
 
 状态：基础平台第一版进行中
 
+## 当前实现状态（2026-08-29）
+
+第一阶段的真实 RoboTwin 采集闭环已经接通：Station Agent 可以领取采集任务，读取任务配置
+对应的 RoboTwin YAML 预设，覆盖 Episode 数量、GPU 和可选 `overrides`，启动真实
+`script/collect_data.py`，监控本地输出，校验 `data/`、`_traj_data/`、`instructions/` 和
+`seed.txt`，再通过 manifest 上传并登记数据集和 Episode。默认仍保留 mock runner，方便没有
+RoboTwin 环境的开发测试。当前尚未覆盖高级参数编辑界面、断点续传、真实 SAPIEN 回放和
+完整的跨进程停止/重试控制。
+
 ## 14. 本轮架构决策补充
 
 本轮确认总体方向不变，但补充以下约束：

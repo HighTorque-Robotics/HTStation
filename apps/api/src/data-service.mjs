@@ -92,6 +92,7 @@ export class DataService {
     const record = {
       id,
       datasetId: safeDatasetId(input.datasetId),
+      jobId: input.jobId ? String(input.jobId) : null,
       stationId: String(input.stationId || ""),
       name: String(input.name || input.manifest.sourceName || id),
       taskName: input.taskName || null,
@@ -155,7 +156,7 @@ export class DataService {
     const completedAt = isoNow();
     const dataset = {
       id: upload.datasetId,
-      jobId: null,
+      jobId: upload.jobId || null,
       stationId: upload.stationId || null,
       name: upload.name,
       provider: "local",
@@ -178,10 +179,14 @@ export class DataService {
       episodeNumbersForDataset.forEach((sequence) => draft.episodes.push({
         id: `${dataset.id}-EP-${String(sequence).padStart(6, "0")}`,
         datasetId: dataset.id,
-        jobId: null,
+        jobId: dataset.jobId,
         stationId: dataset.stationId,
         sequence,
-        artifacts: { root: `episodes/episode${sequence}` },
+        artifacts: {
+          root: `episode${sequence}`,
+          hdf5Path: `data/episode${sequence}.hdf5`,
+          trajectoryPath: `_traj_data/episode${sequence}.pkl`,
+        },
         quality: "pending",
         createdAt: completedAt,
       }));

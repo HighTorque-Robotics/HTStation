@@ -47,6 +47,7 @@ test("上传、校验、登记和读取完整数据集文件", async () => {
     const manifest = await scanDatasetDirectory(source);
     const upload = await storage.createUpload({
       datasetId: "DS-UPLOAD-TEST",
+      jobId: "COL-UPLOAD-TEST",
       stationId: "ST-01",
       name: "上传测试数据集",
       manifest,
@@ -58,7 +59,9 @@ test("上传、校验、登记和读取完整数据集文件", async () => {
     }
     const dataset = await storage.completeUpload(upload.id);
     assert.equal(dataset.status, "ready");
+    assert.equal(dataset.jobId, "COL-UPLOAD-TEST");
     assert.equal(dataset.episodeCount, 1);
+    assert.equal(store.snapshot().episodes[0].jobId, "COL-UPLOAD-TEST");
     assert.equal(storage.listDatasetFiles(dataset.id).length, 3);
     assert.equal(await readFile(storage.datasetFilePath(dataset.id, "data/episode0.hdf5"), "utf8"), "hdf5-data");
     const archive = await storage.createDatasetArchive(dataset.id);

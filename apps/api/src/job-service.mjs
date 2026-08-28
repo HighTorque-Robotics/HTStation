@@ -304,6 +304,7 @@ export class JobService {
           gpuId: input.spec.gpuId,
           episodeCount: input.spec.episodeCount,
           collectionMode,
+          overrides: structuredClone(input.spec.overrides || {}),
         },
         datasetId,
         createdAt,
@@ -454,6 +455,16 @@ export class JobService {
           this.#createMockEpisode(draft, job);
         }
         if (job.progress.completed >= job.progress.target) setJobStatus(job, "completed");
+      } else if (event.type === "progress.updated") {
+        invariant(job.kind === "robotwin.collection", 409, "INVALID_EVENT", "只有采集任务可以上报采集进度");
+        const completed = Number(event.completed);
+        const target = Number(event.target ?? job.progress.target);
+        invariant(Number.isInteger(completed) && completed >= 0 && completed <= job.progress.target, 400, "INVALID_PROGRESS", "采集进度无效");
+        invariant(target === job.progress.target, 409, "INVALID_PROGRESS", "采集目标数量与任务不一致");
+        invariant(["preparing", "running", "stopping"].includes(job.status), 409, "INVALID_EVENT", "任务当前不能上报采集进度");
+        job.progress.completed = Math.max(job.progress.completed, completed);
+        job.progress.percent = Math.round((job.progress.completed / job.progress.target) * 100);
+        job.updatedAt = isoNow();
       } else if (event.status) {
         setJobStatus(job, event.status);
         if (event.status === "completed") {
@@ -492,6 +503,7 @@ export class JobService {
     invariant(catalogTask.configs.includes(input.spec.taskConfig), 400, "UNKNOWN_TASK_CONFIG", `任务配置 ${input.spec.taskConfig} 不属于 ${input.spec.taskName}`);
     invariant(Number.isInteger(input.spec.episodeCount) && input.spec.episodeCount >= 1 && input.spec.episodeCount <= 1000, 400, "INVALID_EPISODE_COUNT", "目标轨迹数必须为 1 到 1000 的整数");
     invariant(Number.isInteger(input.spec.gpuId) && input.spec.gpuId >= 0 && input.spec.gpuId <= 15, 400, "INVALID_GPU_ID", "GPU 编号必须为 0 到 15 的整数");
+    invariant(input.spec.overrides === undefined || isPlainObject(input.spec.overrides), 400, "INVALID_ROBOTWIN_OVERRIDES", "RoboTwin 高级参数必须是 JSON 对象");
   }
 
   #assertStationAvailable(draft, stationId) {

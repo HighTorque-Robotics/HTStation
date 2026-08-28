@@ -38,6 +38,11 @@ test("Station Agent 从环境读取工位配置", () => {
     mockEpisodeMs: 100,
     enableJobPolling: true,
     capabilities: ["robotwin.collection", "robotwin.replay"],
+    runner: "mock",
+    robotwinRoot: null,
+    robotwinPython: "python3",
+    agentDataRoot: null,
+    robotwinProgressIntervalMs: 5000,
   });
 });
 

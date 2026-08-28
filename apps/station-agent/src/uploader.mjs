@@ -22,11 +22,26 @@ const jsonRequest = async (fetchImpl, url, token, method, body) => {
   return payload.data;
 };
 
-export const uploadDatasetDirectory = async ({ serverUrl, token, stationId, directory, name = basename(directory), fetchImpl = fetch }) => {
+export const uploadDatasetDirectory = async ({
+  serverUrl,
+  token,
+  stationId,
+  datasetId,
+  jobId,
+  taskName,
+  taskConfig,
+  directory,
+  name = basename(directory),
+  fetchImpl = fetch,
+}) => {
   const root = serverUrl.replace(/\/$/, "");
   const manifest = await scanDatasetDirectory(directory);
   const upload = await jsonRequest(fetchImpl, `${root}/api/v1/uploads`, token, "POST", {
     stationId,
+    datasetId,
+    jobId,
+    taskName,
+    taskConfig,
     name,
     manifest,
   });

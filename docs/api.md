@@ -2,8 +2,9 @@
 
 当前 API 由 HTStation 服务端提供。未配置 `DATABASE_URL` 时，开发环境使用
 `HTStationData/state.json`；配置 `DATABASE_URL` 后使用 PostgreSQL，并将用户、会话、注册申请、
-工位绑定和审计日志写入规范化表。当前默认适配器是模拟适配器，不会启动真实 RoboTwin
-进程；设置 `HTSTATION_EXECUTION_MODE=agent` 后由 Station Agent 主动领取任务。
+工位绑定和审计日志写入规范化表。`manual` 任务和回放仍使用服务端模拟适配器；设置
+`HTSTATION_EXECUTION_MODE=agent` 并在工位 Agent 配置 `HTSTATION_AGENT_RUNNER=robotwin` 后，
+采集任务由 Agent 主动领取并启动真实 RoboTwin。
 
 使用 Docker Compose 部署到新服务器时，空 PostgreSQL 会在首次初始化时从
 `/srv/htstation-data/state.json` 导入平台状态；已有数据库状态优先，不会被该文件覆盖。
@@ -91,8 +92,10 @@ Agent 返回新的凭证。浏览器不会看到 Agent Token，也不需要管�
 不再默认把远程设备上的 `127.0.0.1:4173` 当作服务端。
 
 完成入网后，Agent 使用 `X-HTStation-Agent-Token` 主动拉取目标任务，在本地执行 adapter，
-并通过事件接口回报状态；浏览器不直接连接或启动工位电脑上的进程。当前内置 Agent runner
-用于完整链路验证，真实 RoboTwin adapter 仍需按工位环境接入。
+并通过事件接口回报状态；浏览器不直接连接或启动工位电脑上的进程。Agent runner 支持
+mock 和真实 RoboTwin 两种模式。真实 Agent 需要设置 `HTSTATION_AGENT_RUNNER=robotwin`、
+`HTSTATION_ROBOTWIN_ROOT`、`HTSTATION_ROBOTWIN_PYTHON` 和本地暂存目录；采集结束后会扫描
+RoboTwin 输出并通过上传接口登记数据集。
 
 登录后的自动匹配流程：浏览器先使用登录会话请求一次性挑战，再将挑战转发到本机
 Station Agent 的 `POST /enroll-session` 接口。Agent 携带硬件指纹调用
@@ -113,7 +116,8 @@ POST http://127.0.0.1:4174/enroll-session
 
 ## 数据集文件上传与下载
 
-当前已实现基于 manifest 的文件上传骨架。上传时必须排除 `.cache/`，保留
+当前已实现基于 manifest 的文件上传。真实 RoboTwin 采集完成后，Agent 会扫描并上传完整目录；
+上传时必须排除 `.cache/`，保留
 `data/`、`instructions/`、`_traj_data/`、`video/`、`scene_info.json` 和 `seed.txt`。
 
 ```text
