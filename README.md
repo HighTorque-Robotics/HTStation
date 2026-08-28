@@ -13,6 +13,8 @@ npm run check
 
 默认访问 `http://127.0.0.1:4173`。干净环境不会预置工位、任务、数据集或轨迹；开发环境仅初始化用于登录测试的本地账户。页面所有动态列表均来自 API，服务端不可用时保持空态，不回退到演示数据。
 
+默认运行数据目录为仓库根目录下的 `HTStationData/`：状态文件、上传临时文件、数据集和归档都会写入这里。也可以通过 `HTSTATION_DATA_ROOT` 和 `HTSTATION_STATE_FILE` 指定其他位置；该目录属于运行时数据，不提交 Git。
+
 ## 账号和注册
 
 - `admin / htstation-admin`：开发管理员，可审核注册申请和登记工位。
@@ -50,3 +52,7 @@ docker compose up -d --build
 ```
 
 默认只暴露 HTStation API 端口，PostgreSQL 仅供 API 容器访问。原始 HDF5、轨迹和视频数据写入 `HTSTATION_DATA_ROOT`，不提交 Git。
+`HTSTATION_DATA_VOLUME` 和 Compose 中的 `htstation-postgres` 都必须使用持久化磁盘或卷，不能依赖容器临时层。首次启动一个空 PostgreSQL 时，Compose 会从
+`HTSTATION_DATA_ROOT/state.json` 导入本地 JsonStore 的平台状态；已有 PostgreSQL 状态不会被覆盖。
+
+迁移到云服务器时，需要同时迁移两部分：将 `HTStationData/` 复制到云服务器的数据盘，并迁移 PostgreSQL 数据卷或使用 `pg_dump`/恢复。只重新拉取代码不会包含运行数据。

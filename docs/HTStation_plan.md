@@ -525,13 +525,13 @@ Episode 需要记录：
 HTSTATION_DATA_ROOT=/data/htstation
 ```
 
-开发初期如果没有独立数据盘，可以暂时使用：
+开发初期如果没有独立数据盘，可以暂时使用仓库根目录下的：
 
 ```text
-/home/sunteng/Documents/HTStation/.data
+/home/sunteng/Desktop/HTStation/HTStationData
 ```
 
-但 `.data/state.json` 只用于保存平台元数据，不建议长期把大型原始数据放在项目目录中。
+其中 `state.json` 保存平台元数据，上传文件、数据集和归档也统一放在该数据根目录下。如果后续挂载独立数据盘，只需将 `HTSTATION_DATA_ROOT` 指向挂载点。
 
 ### 6.4 文件上传流程
 

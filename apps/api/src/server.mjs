@@ -13,21 +13,23 @@ import { SystemInfo } from "./system-info.mjs";
 
 const moduleRoot = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(moduleRoot, "../../..");
+const defaultDataRoot = join(repositoryRoot, "HTStationData");
 
 export const createHTStation = async ({
   root = join(repositoryRoot, "apps", "web"),
-  dataFile = process.env.HTSTATION_STATE_FILE || join(repositoryRoot, ".data", "state.json"),
-  dataRoot = process.env.HTSTATION_DATA_ROOT || join(repositoryRoot, ".data"),
+  dataFile = null,
+  dataRoot = process.env.HTSTATION_DATA_ROOT || defaultDataRoot,
   databaseUrl = process.env.DATABASE_URL || "",
   importStateFile = process.env.HTSTATION_IMPORT_STATE_FILE || null,
   executionMode = process.env.HTSTATION_EXECUTION_MODE || "server_mock",
   adapterOptions = {},
   recoverInterrupted = true,
 } = {}) => {
+  const resolvedDataFile = dataFile || process.env.HTSTATION_STATE_FILE || join(dataRoot, "state.json");
   await mkdir(dataRoot, { recursive: true });
   const store = databaseUrl
     ? await new PostgresStore(databaseUrl, createInitialState, { importStateFile }).init()
-    : await new JsonStore(dataFile, createInitialState).init();
+    : await new JsonStore(resolvedDataFile, createInitialState).init();
   const auth = new AuthService({ store });
   await auth.ensureDefaults();
   const adapter = new MockRoboTwinAdapter(adapterOptions);

@@ -1,9 +1,13 @@
 # HTStation API v1
 
 当前 API 由 HTStation 服务端提供。未配置 `DATABASE_URL` 时，开发环境使用
-`.data/state.json`；配置 `DATABASE_URL` 后使用 PostgreSQL，并将用户、会话、注册申请、
+`HTStationData/state.json`；配置 `DATABASE_URL` 后使用 PostgreSQL，并将用户、会话、注册申请、
 工位绑定和审计日志写入规范化表。当前默认适配器是模拟适配器，不会启动真实 RoboTwin
 进程；设置 `HTSTATION_EXECUTION_MODE=agent` 后由 Station Agent 主动领取任务。
+
+使用 Docker Compose 部署到新服务器时，空 PostgreSQL 会在首次初始化时从
+`/srv/htstation-data/state.json` 导入平台状态；已有数据库状态优先，不会被该文件覆盖。
+数据目录和 PostgreSQL 数据卷都必须放在持久化存储上，换服务器时需要分别迁移。
 
 除健康检查、登录和工位 Agent 心跳外，接口都要求浏览器持有服务端签发的
 `HttpOnly` 会话 Cookie。当前是局域网第一版身份实现，服务重启后会话失效。
