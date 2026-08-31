@@ -61,7 +61,7 @@ Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量和 
 
 ## Qt 启动器
 
-Qt 启动器源码位于 `apps/launcher/`，用于选择 HTStation 根目录、启动/停止本地 API 与 Station Agent，并打开 Web 页面。启动器只保存用户选择的目录，不依赖固定的仓库路径。
+Qt 启动器分为服务器版和工位版：`apps/launcher/` 的服务器版启动 API 与 Station Agent；`apps/station-launcher/` 的工位版只启动本机 Station Agent，并打开配置的中心服务网页。两个启动器都只保存用户选择的目录，不依赖固定的仓库路径。
 
 普通使用者不需要安装 Qt 编译环境。Linux amd64 用户可以从 GitHub Releases 下载对应的
 `htstation-launcher-版本号-Linux.deb`，然后执行：
@@ -82,9 +82,18 @@ cd apps/launcher/build
 cpack -G DEB
 ```
 
-生成的 `.deb` 位于 `apps/launcher/build/`，可作为 GitHub Release 附件上传。构建目录中的可执行文件可直接用于本机调试。
+工位版构建命令如下：
 
-不要提交 `apps/launcher/build/` 或 `apps/launcher/.qtcreator/`，这些目录属于本机编译产物和 IDE 配置。
+```bash
+cmake -S apps/station-launcher -B apps/station-launcher/build -DCMAKE_BUILD_TYPE=Release
+cmake --build apps/station-launcher/build
+cd apps/station-launcher/build
+cpack -G DEB
+```
+
+服务器版和工位版生成的 `.deb` 都位于对应的 `build/` 目录，可作为 GitHub Release 附件上传。工位版启动器中应将“中心服务地址”配置为服务器地址，而不是本机 API 地址。
+
+不要提交两个启动器的 `build/` 或 `.qtcreator/` 目录，这些目录属于本机编译产物和 IDE 配置。
 
 ## Docker Compose
 
