@@ -61,14 +61,18 @@ Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量和 
 
 ## Qt 启动器
 
-当前仓库未包含 Qt 启动器文件；如需使用桌面启动器，请将启动器放在本机并将其调用目标配置为仓库中的标准命令。推荐从仓库根目录执行：
+Qt 启动器源码位于 `apps/launcher/`，用于选择 HTStation 根目录、启动/停止本地 API 与 Station Agent，并打开 Web 页面。启动器只保存用户选择的目录，不依赖固定的仓库路径。
+
+需要安装 Qt 6.5+（Core、Widgets、Network）和 CMake。在仓库根目录构建：
 
 ```bash
-npm install
-npm run start:all
+cmake -S apps/launcher -B apps/launcher/build
+cmake --build apps/launcher/build
 ```
 
-Qt 启动器不应写死仓库路径、Node.js 路径或数据目录。启动前将工作目录设置为仓库根目录，或通过环境变量传入路径；跨主机部署时只需重新选择仓库目录并按需配置 `.env`。
+构建完成后运行生成的 `HTStationLauncher`（Windows 下通常为 `HTStationLauncher.exe`）。在界面中选择包含 `package.json`、`apps/api` 和 `apps/station-agent` 的 HTStation 根目录，配置 Agent 服务地址和 Runner，然后点击“启动服务”。首次运行前仍需在该根目录执行 `npm install`。
+
+不要提交 `apps/launcher/build/` 或 `apps/launcher/.qtcreator/`，这些目录属于本机编译产物和 IDE 配置。
 
 ## Docker Compose
 
