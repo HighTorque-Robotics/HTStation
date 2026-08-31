@@ -11,7 +11,7 @@
 数据目录和 PostgreSQL 数据卷都必须放在持久化存储上，换服务器时需要分别迁移。
 
 除健康检查、登录和工位 Agent 心跳外，接口都要求浏览器持有服务端签发的
-`HttpOnly` 会话 Cookie。当前是局域网第一版身份实现，服务重启后会话失效。
+`HttpOnly` 会话 Cookie。会话元数据（包括登录设备、来源 IP 和当前工位上下文）随平台状态持久化，服务重启后仍可恢复未过期会话。
 
 普通 `operator` 账号登录后由本机 Station Agent 绑定当前会话工位，只能在该工位创建、
 停止和上报任务事件；`admin` 登录后可以使用当前本机工位，也可以切换并调度其他已注册
@@ -28,6 +28,7 @@
 | `POST` | `/api/v1/auth/register` | 提交普通用户注册申请，默认进入 pending |
 | `GET` | `/api/v1/auth/registration-status` | 按申请 ID 查询注册审核状态 |
 | `GET` | `/api/v1/auth/me` | 获取当前登录用户 |
+| `GET` | `/api/v1/auth/sessions` | 管理员查询当前在线会话及其设备、来源 IP 和工位上下文 |
 | `POST` | `/api/v1/auth/logout` | 注销当前会话 |
 | `POST` | `/api/v1/auth/password` | 修改当前用户密码并撤销旧会话 |
 

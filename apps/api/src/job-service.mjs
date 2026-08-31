@@ -193,6 +193,20 @@ export class JobService {
     });
   }
 
+  async renameStation(stationId, name, renamedBy = "admin") {
+    invariant(nonEmptyString(name), 400, "STATION_NAME_REQUIRED", "必须填写工位名称");
+    const normalizedName = name.trim();
+    invariant(normalizedName.length <= 80, 400, "STATION_NAME_TOO_LONG", "工位名称不能超过 80 个字符");
+    return this.store.transaction((draft) => {
+      const station = draft.stations.find((item) => item.id === stationId && !item.deletedAt);
+      invariant(station, 404, "STATION_NOT_FOUND", `工位 ${stationId} 不存在`);
+      station.name = normalizedName;
+      station.renamedAt = isoNow();
+      station.renamedBy = renamedBy;
+      return publicStation(station);
+    });
+  }
+
   async deleteStation(stationId, deletedBy = "admin") {
     const deletedAt = isoNow();
     return this.store.transaction((draft) => {

@@ -23,6 +23,20 @@ test("没有历史任务的工位可以物理删除", async () => withStation(as
   assert.equal(service.listStations().some((station) => station.id === "ST-DELETE"), false);
 }));
 
+test("工位重命名会保留固定 ID 并持久化新名称", async () => withStation(async ({ service }) => {
+  await service.registerStation({ stationId: "ST-RENAME", name: "旧工位名称", capabilities: ["robotwin.collection"] });
+  const renamed = await service.renameStation("ST-RENAME", "新工位名称", "admin");
+  assert.equal(renamed.id, "ST-RENAME");
+  assert.equal(renamed.name, "新工位名称");
+  assert.equal(service.listStations().find((station) => station.id === "ST-RENAME")?.name, "新工位名称");
+}));
+
+test("工位名称不能为空或超过长度限制", async () => withStation(async ({ service }) => {
+  await service.registerStation({ stationId: "ST-RENAME-VALIDATE", name: "待修改工位", capabilities: [] });
+  await assert.rejects(() => service.renameStation("ST-RENAME-VALIDATE", "   "), (error) => error.code === "STATION_NAME_REQUIRED");
+  await assert.rejects(() => service.renameStation("ST-RENAME-VALIDATE", "x".repeat(81)), (error) => error.code === "STATION_NAME_TOO_LONG");
+}));
+
 test("执行中的工位不能删除，有历史数据的工位会安全停用", async () => withStation(async ({ service }) => {
   const registration = await service.registerStation({ stationId: "ST-HISTORY", name: "历史工位", capabilities: ["robotwin.collection"] });
   await service.heartbeat("ST-HISTORY", { load: 0 }, registration.agentToken);

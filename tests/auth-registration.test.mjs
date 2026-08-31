@@ -45,9 +45,23 @@ test("注册申请、管理员审核、登录和服务重启后的会话可以�
     const adminLogin = await requestJson(first.baseUrl, "/auth/login", {
       method: "POST",
       body: { username: "admin", password: "htstation-admin" },
+      headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 Safari/605.1.15" },
     });
     assert.equal(adminLogin.response.status, 200);
     const adminCookie = adminLogin.cookie;
+    assert.equal(adminLogin.payload.data.session.deviceType, "Mac");
+    assert.ok(adminLogin.payload.data.session.sessionId.startsWith("SES-"));
+
+    const adminMe = await requestJson(first.baseUrl, "/auth/me", { cookie: adminCookie });
+    assert.equal(adminMe.response.status, 200);
+    assert.equal(adminMe.payload.data.session.deviceType, "Mac");
+
+    const activeSessions = await requestJson(first.baseUrl, "/auth/sessions", { cookie: adminCookie });
+    assert.equal(activeSessions.response.status, 200);
+    assert.equal(activeSessions.payload.data.length, 1);
+    assert.equal(activeSessions.payload.data[0].username, "admin");
+    assert.equal(activeSessions.payload.data[0].deviceType, "Mac");
+    assert.equal(activeSessions.payload.data[0].stationId, null);
 
     const emptyStations = await requestJson(first.baseUrl, "/stations", { cookie: adminCookie });
     assert.equal(emptyStations.response.status, 200);

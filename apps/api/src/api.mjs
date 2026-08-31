@@ -131,8 +131,11 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
 
     if (request.method === "POST" && resource === "auth" && segments[3] === "login" && segments.length === 4) {
       const body = await readJson(request);
-      const session = await auth.login(body.username, body.password);
-      sendJson(response, 200, { data: { user: session.user, expiresAt: session.expiresAt } }, {
+      const session = await auth.login(body.username, body.password, {
+        ip: request.socket.remoteAddress || "unknown",
+        userAgent: request.headers["user-agent"] || "",
+      });
+      sendJson(response, 200, { data: { user: session.user, session: session.session, expiresAt: session.expiresAt } }, {
         "Set-Cookie": sessionCookie(session.token),
       });
       return true;
@@ -161,7 +164,8 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     }
 
     if (request.method === "GET" && resource === "auth" && segments[3] === "me" && segments.length === 4) {
-      sendJson(response, 200, { data: { user: auth.requireUser(sessionTokenFrom(request)) } });
+      const token = sessionTokenFrom(request);
+      sendJson(response, 200, { data: { user: auth.requireUser(token), session: auth.getSessionInfo(token) } });
       return true;
     }
 
@@ -187,6 +191,12 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     let user = auth.authenticate(sessionTokenFrom(request));
     const agentStation = storage?.authenticateAgentStation(agentTokenFrom(request));
     if (!user && !agentStation) user = auth.requireUser(sessionTokenFrom(request));
+
+    if (request.method === "GET" && resource === "auth" && segments[3] === "sessions" && segments.length === 4) {
+      auth.requireRole(user, ["admin"]);
+      sendJson(response, 200, { data: auth.listSessions() });
+      return true;
+    }
 
     if (request.method === "POST" && resource === "auth" && segments[3] === "station-context" && segments[4] === "bind" && segments.length === 5) {
       invariant(agentStation, 401, "INVALID_AGENT_TOKEN", "需要有效的 Station Agent 凭证");
@@ -251,6 +261,13 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       auth.requireRole(user, ["admin"]);
       const registration = await service.registerStation(await readJson(request), user.username);
       sendJson(response, 201, { data: registration });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "stations" && segments[4] === "rename" && segments.length === 5) {
+      auth.requireRole(user, ["admin"]);
+      const renamed = await service.renameStation(segments[3], (await readJson(request)).name, user.username);
+      sendJson(response, 200, { data: renamed });
       return true;
     }
 

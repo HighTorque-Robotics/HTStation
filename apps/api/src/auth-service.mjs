@@ -11,6 +11,21 @@ const digest = (prefix, value) => createHash("sha256").update(`${prefix}${value}
 const hashSessionToken = (token) => digest("htstation-session-v1:", String(token));
 const hashHardwareFingerprint = (fingerprint) => digest("htstation-hardware-v1:", String(fingerprint));
 
+const normalizeIp = (value) => {
+  const ip = String(value || "unknown").trim();
+  return (ip || "unknown").replace(/^::ffff:/i, "").slice(0, 128);
+};
+
+export const detectClientDevice = (userAgent) => {
+  const ua = String(userAgent || "");
+  if (/iPad|iPhone|iPod/i.test(ua)) return "iOS";
+  if (/Android/i.test(ua)) return "Android";
+  if (/Macintosh|Mac OS X/i.test(ua)) return "Mac";
+  if (/Windows/i.test(ua)) return "Windows";
+  if (/Linux/i.test(ua)) return "Linux";
+  return "Unknown";
+};
+
 export const hashPassword = (password) => {
   const salt = randomBytes(16);
   const derived = scryptSync(String(password), salt, 64, { N: 16_384, r: 8, p: 1 });
@@ -90,7 +105,7 @@ const defaultUsers = () => [
 
 export const createAgentToken = () => `sta_${randomBytes(24).toString("base64url")}`;
 
-const audit = (draft, action, actorId, targetId) => {
+const audit = (draft, action, actorId, targetId, details = null) => {
   draft.auditLogs ||= [];
   draft.auditLogs.push({
     id: `AUD-${randomUUID().slice(0, 8).toUpperCase()}`,
@@ -98,9 +113,24 @@ const audit = (draft, action, actorId, targetId) => {
     actorId,
     targetId,
     createdAt: new Date().toISOString(),
+    ...(details ? { data: details } : {}),
   });
   if (draft.auditLogs.length > 5000) draft.auditLogs.splice(0, draft.auditLogs.length - 5000);
 };
+
+const sessionPublicView = (user, session, now = Date.now()) => ({
+  sessionId: session.sessionId || null,
+  userId: user.id,
+  username: user.username,
+  displayName: user.displayName,
+  role: user.role,
+  stationId: session.stationId || null,
+  deviceType: session.deviceType || "Unknown",
+  loginIp: session.loginIp || "unknown",
+  createdAt: session.createdAt || null,
+  expiresAt: session.expiresAt ? new Date(session.expiresAt).toISOString() : null,
+  online: Number(session.expiresAt) > now,
+});
 
 export class AuthService {
   constructor({ store, sessionTtlMs = SESSION_TTL_MS } = {}) {
@@ -139,7 +169,7 @@ export class AuthService {
     });
   }
 
-  async login(username, password) {
+  async login(username, password, { ip = "unknown", userAgent = "" } = {}) {
     invariant(typeof username === "string" && username.trim(), 400, "USERNAME_REQUIRED", "必须填写账户");
     invariant(typeof password === "string" && password, 400, "PASSWORD_REQUIRED", "必须填写密码");
     const normalizedUsername = username.trim().toLowerCase();
@@ -162,31 +192,59 @@ export class AuthService {
     this.loginAttempts.delete(normalizedUsername);
 
     const token = randomBytes(32).toString("base64url");
+    const sessionId = `SES-${randomUUID().slice(0, 8).toUpperCase()}`;
+    const createdAt = new Date().toISOString();
     const expiresAt = new Date(Date.now() + this.sessionTtlMs).toISOString();
+    const loginIp = normalizeIp(ip);
+    const safeUserAgent = String(userAgent || "").slice(0, 512);
+    const deviceType = detectClientDevice(safeUserAgent);
+    const session = {
+      sessionId,
+      userId: user.id,
+      stationId: null,
+      loginIp,
+      userAgent: safeUserAgent || null,
+      deviceType,
+      createdAt,
+      expiresAt: new Date(expiresAt).getTime(),
+    };
     this.#clearMemorySessions(user.id);
-    this.sessions.set(token, { userId: user.id, stationId: null, expiresAt: new Date(expiresAt).getTime() });
+    this.sessions.set(token, session);
     await this.store.transaction((draft) => {
-      const now = new Date().toISOString();
       draft.sessions ||= [];
-      draft.sessions = draft.sessions.filter((session) => session.expiresAt > now && session.userId !== user.id);
-      draft.sessions.push({ tokenHash: hashSessionToken(token), userId: user.id, stationId: null, createdAt: now, expiresAt });
+      draft.sessions = draft.sessions.filter((item) => item.expiresAt > createdAt && item.userId !== user.id);
+      draft.sessions.push({ tokenHash: hashSessionToken(token), ...session, expiresAt });
       const current = draft.users.find((item) => item.id === user.id);
-      if (current) current.lastLoginAt = now;
-      audit(draft, "auth.login", user.id, user.id);
+      if (current) {
+        current.lastLoginAt = createdAt;
+        current.lastLoginIp = loginIp;
+        current.lastLoginDevice = deviceType;
+      }
+      audit(draft, "auth.login", user.id, user.id, { sessionId, deviceType, loginIp });
       return null;
     });
-    return { token, user: publicSessionUser(user), expiresAt };
+    return {
+      token,
+      user: publicSessionUser(user),
+      session: sessionPublicView(user, session),
+      expiresAt,
+    };
   }
 
-  authenticate(token) {
+  #resolveSession(token) {
     if (!token) return null;
     let session = this.sessions.get(token);
     if (!session) {
       const persisted = this.store.snapshot().sessions?.find((item) => item.tokenHash === hashSessionToken(token));
       if (!persisted) return null;
       session = {
+        sessionId: persisted.sessionId || null,
         userId: persisted.userId,
         stationId: persisted.stationId || null,
+        loginIp: persisted.loginIp || "unknown",
+        userAgent: persisted.userAgent || null,
+        deviceType: persisted.deviceType || detectClientDevice(persisted.userAgent),
+        createdAt: persisted.createdAt || null,
         expiresAt: new Date(persisted.expiresAt).getTime(),
       };
       this.sessions.set(token, session);
@@ -195,9 +253,41 @@ export class AuthService {
       this.sessions.delete(token);
       return null;
     }
+    return session;
+  }
+
+  authenticate(token) {
+    const session = this.#resolveSession(token);
+    if (!session) return null;
     const user = this.store.snapshot().users?.find((item) => item.id === session.userId);
     if (!user || user.status !== "active" || user.active === false) return null;
     return publicSessionUser(user, session.stationId);
+  }
+
+  getSessionInfo(token) {
+    const session = this.#resolveSession(token);
+    if (!session) return null;
+    const user = this.store.snapshot().users?.find((item) => item.id === session.userId);
+    if (!user || user.status !== "active" || user.active === false) return null;
+    return sessionPublicView(user, session);
+  }
+
+  listSessions() {
+    const snapshot = this.store.snapshot();
+    const users = new Map((snapshot.users || []).map((user) => [user.id, user]));
+    const now = Date.now();
+    return (snapshot.sessions || [])
+      .map((session) => {
+        const user = users.get(session.userId);
+        return user && user.status === "active" && user.active !== false ? sessionPublicView(user, {
+          ...session,
+          expiresAt: new Date(session.expiresAt).getTime(),
+          loginIp: session.loginIp || "unknown",
+          deviceType: session.deviceType || detectClientDevice(session.userAgent),
+        }, now) : null;
+      })
+      .filter((session) => session?.online)
+      .sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")));
   }
 
   async createStationBindingChallenge(sessionToken) {
@@ -425,6 +515,8 @@ export class AuthService {
         employeeId: user.employeeId || null,
         createdAt: user.createdAt || null,
         lastLoginAt: user.lastLoginAt || null,
+        lastLoginIp: user.lastLoginIp || null,
+        lastLoginDevice: user.lastLoginDevice || null,
       }))
       .sort((left, right) => left.username.localeCompare(right.username));
   }

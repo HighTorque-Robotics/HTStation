@@ -21,7 +21,7 @@ npm run check
 - `operator / htstation`：开发操作员，默认不绑定工位，需管理员审核/绑定后创建任务。
 - `viewer / htstation-viewer`：开发只读账户。
 
-正式环境应设置 PostgreSQL、关闭示例密码，并通过安全的管理员初始化流程创建首个管理员。普通用户可以在登录页提交注册申请，管理员在“平台设置”中审核。
+正式环境应设置 PostgreSQL、关闭示例密码，并通过安全的管理员初始化流程创建首个管理员。普通用户可以在登录页提交注册申请，管理员在“账户管理”中审核。
 
 ## 数据库
 
@@ -57,6 +57,23 @@ npm run agent
 ```
 
 Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量和 GPU 编号覆盖运行参数，输出先写入工位本地暂存目录，采集完成后再扫描、校验并上传到中心服务。未配置 `HTSTATION_AGENT_RUNNER=robotwin` 时仍使用 mock runner。
+
+每台工位电脑第一次使用时，先在仓库根目录创建本机配置文件：
+
+```bash
+cp .env.example .env
+# 编辑 .env，填写本机的 HTSTATION_ROBOTWIN_ROOT 和 HTSTATION_ROBOTWIN_PYTHON
+```
+
+配置完成后，可以直接使用根目录的一键脚本启动服务端和真实 Agent：
+
+```bash
+./start.sh
+# 或
+npm run start:robotwin
+```
+
+脚本会读取本机 `.env`，默认使用仓库下的 `HTStationData` 持久化目录；按 `Ctrl+C` 会同时停止服务端和 Agent。`.env` 已被 Git 忽略，不会把本机路径提交到仓库。
 
 ## Docker Compose
 

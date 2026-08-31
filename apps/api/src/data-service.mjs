@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { spawn } from "node:child_process";
 import { mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
-import { basename, dirname, extname, join, normalize, relative, resolve } from "node:path";
+import { basename, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { invariant } from "./errors.mjs";
 import { hashAgentToken } from "./auth-service.mjs";
@@ -23,6 +23,8 @@ const safeRelativePath = (value) => {
   invariant(!normalized.split("/").some((part) => excludedDirectories.has(part)), 400, "CACHE_FILE_EXCLUDED", ".cache 目录不属于正式数据");
   return normalized;
 };
+
+const isPathWithin = (path, root) => path === root || path.startsWith(`${root}${sep}`);
 
 const hashFile = async (filePath) => {
   const hash = createHash("sha256");
@@ -68,8 +70,16 @@ export class DataService {
   constructor({ store, dataRoot }) {
     this.store = store;
     this.dataRoot = resolve(dataRoot);
+    this.legacyDataRoot = join(dirname(this.dataRoot), ".data");
     this.uploadRoot = join(this.dataRoot, "uploads");
     this.datasetRoot = join(this.dataRoot, "datasets");
+  }
+
+  #resolveDatasetRoot(dataset) {
+    const rootPath = resolve(dataset.storage?.rootPath || join(this.datasetRoot, safeDatasetId(dataset.id)));
+    const allowed = [this.dataRoot, this.legacyDataRoot].some((root) => isPathWithin(rootPath, root));
+    invariant(allowed, 400, "INVALID_DATASET_PATH", "数据集目录不在允许的数据根目录内");
+    return rootPath;
   }
 
   authenticateAgentStation(token) {
@@ -211,8 +221,7 @@ export class DataService {
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
     const activeJob = this.store.snapshot().jobs?.find((job) => job.datasetId === id && ["queued", "preparing", "running", "stopping"].includes(job.status));
     invariant(!activeJob, 409, "DATASET_IN_USE", "数据集仍关联活动任务，不能删除");
-    const rootPath = resolve(dataset.storage?.rootPath || join(this.datasetRoot, safeDatasetId(id)));
-    invariant(rootPath.startsWith(`${this.dataRoot}/`), 400, "INVALID_DATASET_PATH", "数据集目录不在允许的数据根目录内");
+    const rootPath = this.#resolveDatasetRoot(dataset);
     await rm(rootPath, { recursive: true, force: true });
     await this.store.transaction((draft) => {
       draft.datasets = (draft.datasets || []).filter((item) => item.id !== id);
@@ -244,7 +253,7 @@ export class DataService {
   async createDatasetArchive(id) {
     const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
-    const root = resolve(join(this.datasetRoot, safeDatasetId(id)));
+    const root = this.#resolveDatasetRoot(dataset);
     const files = dataset.manifest?.files || [];
     invariant(files.length > 0, 409, "DATASET_FILES_EMPTY", "该数据集没有可下载文件");
     await mkdir(join(this.dataRoot, "archives"), { recursive: true });
@@ -268,9 +277,9 @@ export class DataService {
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
     const path = safeRelativePath(relativePath);
     invariant(dataset.manifest?.files.some((file) => file.path === path), 404, "FILE_NOT_FOUND", `文件 ${path} 不存在`);
-    const root = resolve(join(this.datasetRoot, id));
+    const root = this.#resolveDatasetRoot(dataset);
     const filePath = resolve(join(root, path));
-    invariant(filePath.startsWith(`${root}/`), 400, "INVALID_FILE_PATH", "文件路径无效");
+    invariant(isPathWithin(filePath, root), 400, "INVALID_FILE_PATH", "文件路径无效");
     return filePath;
   }
 

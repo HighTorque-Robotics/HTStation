@@ -13,7 +13,7 @@ const state = {
   catalog: { collection: { tasks: [] } },
   system: { storage: null, resources: null },
   selectedStationId: sessionStorage.getItem("htstation.station") || "",
-  currentView: ["stations", "datasets", "collection", "settings", "catalog", "accounts"].includes(initialView) ? initialView : "collection",
+  currentView: ["stations", "datasets", "collection", "catalog", "accounts"].includes(initialView) ? initialView : "collection",
   stationDetailId: sessionStorage.getItem("htstation.station") || "",
   datasets: [],
   assetFilter: "all",
@@ -22,6 +22,7 @@ const state = {
   assetFiles: [],
   assetUploading: false,
   currentUser: null,
+  currentSession: null,
   boundStationId: "",
   apiOnline: false,
   previewEpisodeId: "",
@@ -29,6 +30,7 @@ const state = {
   registrationResult: null,
   registrationRequests: [],
   users: [],
+  sessions: [],
   stationRegistrationResult: null,
   agentStatus: { status: "checking", stationId: null, checkedAt: null, lastSuccessfulHeartbeatAt: null },
 };
@@ -46,6 +48,7 @@ const accountInitials = (user) => {
 };
 
 const roleLabel = (role) => ({ admin: "管理员", operator: "操作员", viewer: "查看者" }[role] || role || "未知");
+const deviceLabel = (deviceType) => ({ Mac: "Mac", Windows: "Windows", Linux: "Linux", iOS: "iPhone / iPad", Android: "Android", Unknown: "未知设备" }[deviceType] || deviceType || "未知设备");
 
 const escapeHtml = (value) => String(value)
   .replaceAll("&", "&amp;")
@@ -109,6 +112,7 @@ const updateAgentStatusDom = () => {
 
 const applySession = (session) => {
   state.currentUser = session.user;
+  state.currentSession = session.session || null;
   const currentStationId = session.user.currentStationId || session.user.assignedStationId || "";
   state.boundStationId = currentStationId;
   if (currentStationId) {
@@ -253,6 +257,19 @@ const formatLastSeen = (value) => {
   });
 };
 
+const formatSessionTime = (value) => {
+  if (!value) return "时间未知";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "时间未知";
+  return date.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+};
+
 const stationType = (station) => station?.capabilities?.some((capability) => capability.startsWith("robotwin"))
   ? "RoboTwin 仿真"
   : station?.capabilities?.some((capability) => capability.includes("panthera"))
@@ -292,8 +309,8 @@ const renderStationManagementPage = () => {
               <span class="station-directory-main"><strong>${escapeHtml(station.name)}</strong><small>${escapeHtml(station.id)} · ${escapeHtml(station.host || "未上报")}</small></span>
               <span class="station-directory-type">${escapeHtml(stationType(station))}</span>
               <span class="station-directory-arrow">${icon("chevron")}</span>
-            </button><span class="station-directory-controls"><span class="status-pill ${status}"><i></i>${stationLabel(status) || "未知"}</span>${state.currentUser?.role === "admin" ? `<button type="button" class="station-directory-delete" data-delete-station="${escapeHtml(station.id)}" aria-label="删除工位 ${escapeHtml(station.name)}">${icon("x")}<span>删除</span></button>` : ""}</span></div>`;
-          }).join("") : `<div class="settings-empty"><span>${icon("monitor")}</span><strong>暂无已登记工位</strong><small>请在平台设置中登记真实工位。</small></div>`}
+            </button><span class="station-directory-controls"><span class="status-pill ${status}"><i></i>${stationLabel(status) || "未知"}</span>${state.currentUser?.role === "admin" ? `<button type="button" class="station-directory-rename" data-rename-station="${escapeHtml(station.id)}" aria-label="重命名工位 ${escapeHtml(station.name)}">${icon("settings")}<span>重命名</span></button><button type="button" class="station-directory-delete" data-delete-station="${escapeHtml(station.id)}" aria-label="删除工位 ${escapeHtml(station.name)}">${icon("x")}<span>删除</span></button>` : ""}</span></div>`;
+          }).join("") : `<div class="settings-empty"><span>${icon("monitor")}</span><strong>暂无已登记工位</strong><small>请启动 Agent 并登录平台登记工位。</small></div>`}
         </div>
       </section>
 
@@ -313,27 +330,6 @@ const renderStationManagementPage = () => {
           <div class="station-detail-note">${selectedStatus === "offline" ? `${icon("activity")}工位当前离线，后续 Agent 接入后将自动更新心跳。` : selectedJob ? `${icon("activity")}该工位正在执行任务，其他用户将看到相同状态。` : `${icon("wifi")}工位当前可用于创建 RoboTwin 仿真采集任务。`}</div>
         </div>` : `<div class="empty-task"><span>${icon("monitor")}</span><h2>暂无工位</h2><p>等待管理员登记工位。</p></div>`}
       </section>
-    </div>
-  `;
-};
-
-const renderSettingsPage = () => {
-  if (state.currentUser?.role !== "admin") {
-    return `<div class="panel empty-task"><span>${icon("settings")}</span><h2>无权访问平台设置</h2><p>只有管理员可以审核账户和登记工位。</p></div>`;
-  }
-  return `
-    <div class="page-heading"><div><span class="eyebrow">PLATFORM SETTINGS</span><h1>平台设置</h1><p>查看和管理真实执行工位。</p></div><button class="ghost-button" id="refresh-settings">${icon("activity")}刷新</button></div>
-    <div class="settings-grid">
-      <section class="panel settings-panel">
-        <div class="panel-heading"><div><span>自动登记工位</span><small>不需要手动生成或填写 Agent Token</small></div></div>
-        <div class="settings-empty station-auto-register"><span>${icon("radio")}</span><strong>启动 Agent 后登录平台</strong><small>平台会根据当前电脑硬件指纹自动创建或匹配工位，并将 Agent 凭证安全交给本机进程。</small><span class="status-pill ${state.agentStatus.status}"><i></i>${agentStatusCopy[state.agentStatus.status]?.label || "等待检测"}</span></div>
-      </section>
-
-      <section class="panel settings-panel">
-        <div class="panel-heading"><div><span>已登记工位</span><small>删除没有历史数据的工位；有历史数据的工位会被安全停用</small></div></div>
-        <div class="settings-list">${state.stations.length ? state.stations.map((station) => `<div class="user-row"><div><strong>${escapeHtml(station.name)}</strong><small>${escapeHtml(station.id)} · ${escapeHtml(station.host || "未上报")} · ${escapeHtml(station.ip || "未上报")}</small></div><span class="status-pill ${stationStatus(station)}"><i></i>${stationLabel(stationStatus(station))}</span><button class="danger-button" data-delete-station="${escapeHtml(station.id)}">删除工位</button></div>`).join("") : `<div class="settings-empty"><span>${icon("monitor")}</span><strong>暂无已登记工位</strong><small>登记真实工位后会显示在这里。</small></div>`}</div>
-      </section>
-
     </div>
   `;
 };
@@ -362,6 +358,14 @@ const renderAccountManagementPage = () => {
   return `
     <div class="page-heading"><div><span class="eyebrow">ACCOUNT MANAGEMENT</span><h1>账户管理</h1><p>处理注册申请，维护用户角色、工位绑定和账户状态。</p></div><button class="ghost-button" id="refresh-accounts">${icon("activity")}刷新</button></div>
     <div class="settings-grid">
+      <section class="panel settings-panel settings-sessions-panel">
+        <div class="panel-heading"><div><span>在线会话</span><small>${state.sessions.length} 个登录终端 · 用于确认谁从哪台电脑访问平台</small></div></div>
+        <div class="settings-list">${state.sessions.length ? state.sessions.map((session) => {
+          const station = state.stations.find((item) => item.id === session.stationId);
+          const location = station ? `${station.name} · ${station.id}` : "管理终端 · 未绑定工位";
+          return `<div class="user-row session-row"><div><strong>${escapeHtml(session.displayName || session.username)} · ${escapeHtml(deviceLabel(session.deviceType))}</strong><small>${escapeHtml(session.username)} · IP ${escapeHtml(session.loginIp || "未知")} · 登录于 ${escapeHtml(formatSessionTime(session.createdAt))}</small></div><span class="session-location">${escapeHtml(location)}</span><span class="status-pill active"><i></i>在线</span></div>`;
+        }).join("") : `<div class="settings-empty"><span>${icon("monitor")}</span><strong>暂无在线会话</strong><small>用户登录后会显示设备、IP 和当前工位。</small></div>`}</div>
+      </section>
       <section class="panel settings-panel settings-accounts-panel">
         <div class="panel-heading"><div><span>注册申请</span><small>${pendingRequests.length} 个待审核</small></div></div>
         <div class="settings-list">${pendingRequests.length ? pendingRequests.map((item) => `<div class="registration-row" data-request-id="${escapeHtml(item.id)}"><div><strong>${escapeHtml(item.displayName)}</strong><small>${escapeHtml(item.username)} · ${escapeHtml(item.createdAt)}</small></div><select data-review-role aria-label="审核角色"><option value="viewer">查看者</option><option value="operator">操作员</option><option value="admin">管理员</option></select><select data-review-station aria-label="绑定工位" disabled><option value="">仅操作员需要绑定工位</option>${state.stations.map((station) => `<option value="${escapeHtml(station.id)}">${escapeHtml(station.id)}</option>`).join("")}</select><button class="secondary-button" data-review="approve">通过</button><button class="danger-button" data-review="reject">拒绝</button></div>`).join("") : `<div class="settings-empty"><span>${icon("user")}</span><strong>暂无待审核申请</strong><small>新用户提交注册后会显示在这里。</small></div>`}</div>
@@ -494,9 +498,7 @@ const renderAssetManagementPage = () => {
           <div class="asset-detail-grid"><div><small>采集人</small><strong>${escapeHtml(selectedOwner)}</strong></div><div><small>采集工位</small><strong>${escapeHtml(selected.stationId || "--")}</strong></div><div><small>所属任务</small><strong>${escapeHtml(selected.jobId || "--")}</strong></div><div><small>采集场景</small><strong>${escapeHtml(selected.taskName || "--")}</strong></div><div><small>任务配置</small><strong>${escapeHtml(selected.taskConfig || "--")}</strong></div><div><small>轨迹数量</small><strong>${selected.episodeCount || selectedEpisodes.length}</strong></div><div><small>存储后端</small><strong>${escapeHtml(selected.storage?.backend || "local")}</strong></div><div><small>数据大小</small><strong>${formatBytes(selectedSize)}</strong></div></div>
           <div class="asset-files-heading"><span>数据文件</span><small>${selectedFiles.length ? `${selectedFiles.length} 个文件` : "暂无文件"}</small></div>
           ${selectedFiles.length ? `<div class="asset-download-card"><span class="asset-download-icon">${icon("archive")}</span><div class="asset-download-copy"><strong>完整数据集</strong><span>${selectedFiles.length} 个文件 · ${formatBytes(selectedSize)}</span><small>包含完整目录结构，已自动排除 .cache 缓存文件</small></div><a class="asset-download-button" href="${api.getDatasetArchiveUrl(selected.id)}" download aria-label="下载完整数据集 ZIP">${icon("download")}<span>下载 ZIP</span></a></div>` : `<div class="asset-file-empty">该数据集暂无可下载文件。</div>`}
-          <div class="asset-episodes-heading"><span>包含轨迹</span><small>${selectedEpisodes.length} 条</small></div>
-          <div class="asset-episodes">${selectedEpisodes.length ? selectedEpisodes.slice(0, 8).map((episode) => `<div class="asset-episode-row"><span>${icon("layers")}</span><div><strong>${escapeHtml(episode.id)}</strong><small>${episode.frames || 0} 帧 · ${formatDuration(episode.durationSeconds)} · ${formatBytes(episode.sizeBytes)}</small></div><span class="quality ${episode.quality === "passed" ? "passed" : "pending"}">${episode.quality === "passed" ? "通过" : "待检查"}</span></div>`).join("") : `<div class="asset-episode-empty">当前数据集还没有登记轨迹。</div>`}</div>
-          <div class="asset-detail-note">${icon("activity")}文件上传、目录扫描和校验链路已可用；真实 RoboTwin 任务完成后的 Agent 自动关联仍待接入。</div>
+          <div class="asset-detail-note">${icon("activity")}文件上传、目录扫描和校验链路已可用；数据详情将在后续版本接入。</div>
         </div>` : `<div class="asset-empty"><span>${icon("database")}</span><h2>暂无数据集</h2><p>完成一次采集后，数据集会显示在这里。</p></div>`}
       </section>
     </div>
@@ -539,7 +541,6 @@ const renderApp = () => {
         <div class="scope-label secondary">系统</div>
         <nav>
           <a class="${state.currentView === "stations" ? "active" : ""}" href="#stations">${icon("monitor")}<span>工位管理</span></a>
-          <a class="${state.currentView === "settings" ? "active" : ""}" href="#settings">${icon("settings")}<span>平台设置</span></a>
           ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "catalog" ? "active" : ""}" href="#catalog">${icon("layers")}<span>采集配置</span></a>` : ""}
           ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "accounts" ? "active" : ""}" href="#accounts">${icon("user")}<span>账户管理</span></a>` : ""}
         </nav>
@@ -551,7 +552,7 @@ const renderApp = () => {
 
       <main class="workspace">
         <header class="topbar">
-          <div class="breadcrumb"><span>${["stations", "settings", "catalog", "accounts"].includes(state.currentView) ? "系统" : state.currentView === "datasets" ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : state.currentView === "settings" ? "平台设置" : state.currentView === "catalog" ? "采集配置" : state.currentView === "accounts" ? "账户管理" : "仿真采集"}</strong></div>
+          <div class="breadcrumb"><span>${["stations", "catalog", "accounts"].includes(state.currentView) ? "系统" : state.currentView === "datasets" ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : state.currentView === "catalog" ? "采集配置" : state.currentView === "accounts" ? "账户管理" : "仿真采集"}</strong></div>
           <div class="top-actions">
             <span class="network-state">${icon("wifi")}${state.apiOnline ? "服务端在线" : "服务端未连接"}</span>
             <button class="station-switch ${canSelectStation ? "" : "locked"}" id="station-switch" ${canSelectStation ? "" : "disabled title=\"普通操作员使用绑定工位\""}>${icon("monitor")}<span>${stationLabelText}</span>${canSelectStation ? icon("chevron") : icon("archive")}</button>
@@ -699,6 +700,8 @@ const logoutCurrentUser = async () => {
   state.selectedStationId = "";
   state.registrationRequests = [];
   state.users = [];
+  state.sessions = [];
+  state.currentSession = null;
   sessionStorage.removeItem("htstation.auth");
   sessionStorage.removeItem("htstation.user");
   sessionStorage.removeItem("htstation.station");
@@ -780,7 +783,6 @@ const applyCurrentView = () => {
   if (!page) return;
   if (state.currentView === "stations") page.innerHTML = renderStationManagementPage();
   if (state.currentView === "datasets") page.innerHTML = renderAssetManagementPage();
-  if (state.currentView === "settings") page.innerHTML = renderSettingsPage();
   if (state.currentView === "catalog") page.innerHTML = renderCatalogSettingsPage();
   if (state.currentView === "accounts") page.innerHTML = renderAccountManagementPage();
 };
@@ -794,6 +796,10 @@ const renderAndBind = () => {
 };
 
 const isModalOpen = () => Boolean(document.querySelector(".modal-backdrop:not(.hidden)"));
+const isUserContextMenuOpen = () => {
+  const menu = document.querySelector("#user-context-menu");
+  return Boolean(menu && !menu.classList.contains("hidden"));
+};
 const hasFocusedForm = () => Boolean(document.querySelector("form:focus-within"));
 const hasActiveTextSelection = () => {
   const selection = window.getSelection?.();
@@ -830,16 +836,20 @@ const refreshData = async ({ silent = false } = {}) => {
     if (state.currentUser.role === "admin") {
       const previousRequests = state.registrationRequests;
       const previousUsers = state.users;
-      [state.registrationRequests, state.users] = await Promise.all([
+      const previousSessions = state.sessions;
+      [state.registrationRequests, state.users, state.sessions] = await Promise.all([
         api.getRegistrationRequests(),
         api.getUsers(),
+        api.getSessions(),
       ]);
       dataChanged = dataChanged
         || !sameJson(previousRequests, state.registrationRequests)
-        || !sameJson(previousUsers, state.users);
+        || !sameJson(previousUsers, state.users)
+        || !sameJson(previousSessions, state.sessions);
     } else {
       state.registrationRequests = [];
       state.users = [];
+      state.sessions = [];
     }
     state.apiOnline = true;
     if (state.selectedStationId && !state.stations.some((station) => station.id === state.selectedStationId)) {
@@ -848,11 +858,12 @@ const refreshData = async ({ silent = false } = {}) => {
     }
     // 轮询期间不要重绘正在编辑的表单，否则会丢失用户名、工位和任务草稿。
     // 没有数据变化时不重绘；用户选中文字、复制或编辑表单时绝不替换 DOM。
-    if (dataChanged && !isModalOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
+    if (dataChanged && !isModalOpen() && !isUserContextMenuOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
   } catch (error) {
     state.apiOnline = false;
     if (error instanceof ApiError && error.code === "AUTH_REQUIRED") {
       state.currentUser = null;
+      state.currentSession = null;
       state.boundStationId = "";
       state.selectedStationId = "";
       sessionStorage.removeItem("htstation.auth");
@@ -1004,12 +1015,6 @@ const bindInteractions = () => {
     showToast("工位状态已刷新");
   });
 
-  document.querySelector("#refresh-settings")?.addEventListener("click", async (event) => {
-    event.currentTarget.disabled = true;
-    await refreshData({ silent: true });
-    showToast("平台设置已刷新");
-  });
-
   document.querySelector("#refresh-accounts")?.addEventListener("click", async (event) => {
     event.currentTarget.disabled = true;
     await refreshData({ silent: true });
@@ -1079,6 +1084,27 @@ const bindInteractions = () => {
         showToast(result.mode === "disabled" ? `${stationId} 已停用并保留历史数据` : `${stationId} 已删除`);
       } catch (error) {
         showToast(`删除工位失败：${error.message}`);
+        event.currentTarget.disabled = false;
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-rename-station]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const stationId = event.currentTarget.dataset.renameStation;
+      const station = state.stations.find((item) => item.id === stationId);
+      if (!station) return;
+      const name = window.prompt(`请输入工位 ${stationId} 的新名称`, station.name)?.trim();
+      if (!name || name === station.name) return;
+      event.currentTarget.disabled = true;
+      try {
+        await api.renameStation(stationId, name);
+        await refreshData({ silent: true });
+        renderAndBind();
+        showToast(`工位 ${stationId} 已重命名`);
+      } catch (error) {
+        showToast(`重命名工位失败：${error.message}`);
         event.currentTarget.disabled = false;
       }
     });
@@ -1213,6 +1239,7 @@ const bindInteractions = () => {
 
   document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
     backdrop.addEventListener("click", (event) => {
+      if (backdrop.id === "task-modal") return;
       if (event.target === backdrop) closeModal(backdrop.id);
     });
   });
@@ -1314,7 +1341,7 @@ const bindInteractions = () => {
   document.querySelectorAll(".sidebar a").forEach((link) => {
     link.addEventListener("click", (event) => {
       const view = link.getAttribute("href")?.replace(/^#/, "");
-      if (["collection", "stations", "datasets", "settings", "catalog", "accounts"].includes(view)) {
+      if (["collection", "stations", "datasets", "catalog", "accounts"].includes(view)) {
         event.preventDefault();
         state.currentView = view;
         if (view === "stations" && !state.stationDetailId) {
@@ -1358,6 +1385,7 @@ const restoreSession = async () => {
     sessionStorage.removeItem("htstation.auth");
     sessionStorage.removeItem("htstation.user");
     sessionStorage.removeItem("htstation.station");
+    state.currentSession = null;
     state.boundStationId = "";
     state.selectedStationId = "";
     renderAndBind();

@@ -95,3 +95,30 @@ test("数据集和轨迹可以删除并保留删除审计", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("迁移前旧数据根目录中的数据集也可以删除", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-legacy-delete-"));
+  try {
+    const store = await new JsonStore(join(root, "state.json"), () => ({ version: 1, datasets: [], episodes: [], auditLogs: [], jobs: [] })).init();
+    const storage = new DataService({ store, dataRoot: join(root, "HTStationData") });
+    const legacyDatasetRoot = join(root, ".data", "datasets", "DS-LEGACY");
+    await mkdir(legacyDatasetRoot, { recursive: true });
+    await writeFile(join(legacyDatasetRoot, "scene_info.json"), "{}");
+    await store.transaction((draft) => {
+      draft.datasets.push({
+        id: "DS-LEGACY",
+        status: "ready",
+        storage: { backend: "local", rootPath: legacyDatasetRoot },
+        manifest: { files: [] },
+      });
+      return null;
+    });
+
+    const result = await storage.deleteDataset("DS-LEGACY", "admin");
+    assert.deepEqual(result, { datasetId: "DS-LEGACY", deleted: true });
+    assert.equal(store.snapshot().datasets.length, 0);
+    await assert.rejects(() => readFile(join(legacyDatasetRoot, "scene_info.json")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
