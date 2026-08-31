@@ -348,7 +348,14 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
 
     if (resource === "datasets" && request.method === "GET" && segments[3] && segments[4] === "files") {
       if (segments.length === 5) {
-        sendJson(response, 200, { data: storage.listDatasetFiles(segments[3]) });
+        const files = storage.listDatasetFiles(segments[3]);
+        const page = Number(url.searchParams.get("page"));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get("pageSize")) || 50));
+        if (Number.isInteger(page) && page > 0) {
+          sendJson(response, 200, { data: { items: files.slice((page - 1) * pageSize, page * pageSize), total: files.length, page, pageSize } });
+        } else {
+          sendJson(response, 200, { data: files });
+        }
         return true;
       }
       await sendFile(response, storage.datasetFilePath(segments[3], segments.slice(5).join("/")));
@@ -406,13 +413,13 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     }
 
     if (request.method === "GET" && resource === "datasets" && segments.length === 3) {
-      const filters = queryFilters(url, ["stationId", "status"]);
+      const filters = queryFilters(url, ["stationId", "status", "q", "jobId", "from", "to", "page", "pageSize", "sort", "order"]);
       sendJson(response, 200, { data: service.listDatasets(filters) });
       return true;
     }
 
     if (request.method === "GET" && resource === "episodes" && segments.length === 3) {
-      const filters = queryFilters(url, ["datasetId", "jobId", "stationId"]);
+      const filters = queryFilters(url, ["datasetId", "jobId", "stationId", "quality", "page", "pageSize"]);
       sendJson(response, 200, { data: service.listEpisodes(filters) });
       return true;
     }

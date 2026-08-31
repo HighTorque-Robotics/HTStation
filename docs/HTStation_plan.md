@@ -181,7 +181,7 @@ flowchart LR
 当前项目目录：
 
 ```text
-/home/sunteng/Documents/HTStation
+<repository-root>
 ```
 
 当前主要文件：
@@ -231,8 +231,8 @@ flowchart LR
 当前使用模拟适配器，不会启动真实 RoboTwin：
 
 ```text
-/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/collect_data.sh
-/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/script/replay_data.py
+<RoboTwin-root>/collect_data.sh
+<RoboTwin-root>/script/replay_data.py
 ```
 
 当前版本的明确限制：
@@ -374,7 +374,7 @@ SIGKILL（最后手段）
 已确认 RoboTwin 采集入口：
 
 ```text
-/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/collect_data.sh
+<RoboTwin-root>/collect_data.sh
 ```
 
 脚本的主要参数是：
@@ -443,7 +443,7 @@ Episode 需要记录：
 真实回放入口：
 
 ```text
-/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/script/replay_data.py
+<RoboTwin-root>/script/replay_data.py
 ```
 
 回放前必须校验：
@@ -537,7 +537,7 @@ HTSTATION_DATA_ROOT=/data/htstation
 开发初期如果没有独立数据盘，可以暂时使用仓库根目录下的：
 
 ```text
-/home/sunteng/Desktop/HTStation/HTStationData
+<data-root>
 ```
 
 其中 `state.json` 保存平台元数据，上传文件、数据集和归档也统一放在该数据根目录下。如果后续挂载独立数据盘，只需将 `HTSTATION_DATA_ROOT` 指向挂载点。

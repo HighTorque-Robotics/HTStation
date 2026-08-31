@@ -28,7 +28,8 @@ npm run check
 未配置 `DATABASE_URL` 时使用 JsonStore，适合本地测试；配置后使用 PostgreSQL：
 
 ```bash
-DATABASE_URL=postgresql://htstation:password@127.0.0.1:5432/htstation HTSTATION_DATA_ROOT=/srv/htstation-data npm run dev
+DATABASE_URL=postgresql://htstation:password@127.0.0.1:5432/htstation \
+HTSTATION_DATA_ROOT=/path/to/htstation-data npm run dev
 ```
 
 PostgreSQL Store 会创建 `users`、`sessions`、`registration_requests`、`user_station_bindings`、`audit_logs` 和平台状态表。账号密码使用 scrypt 摘要，会话保存摘要并可跨服务重启恢复。
@@ -50,13 +51,24 @@ npm run agent
 
 ```bash
 HTSTATION_AGENT_RUNNER=robotwin \
-HTSTATION_ROBOTWIN_ROOT=/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin \
-HTSTATION_ROBOTWIN_PYTHON=/home/sunteng/.conda/envs/RoboTwin/bin/python \
-HTSTATION_AGENT_DATA_ROOT=/home/sunteng/Desktop/HTStation/HTStationData/agent-staging \
+HTSTATION_ROBOTWIN_ROOT=/path/to/RoboTwin \
+HTSTATION_ROBOTWIN_PYTHON=/path/to/python \
+HTSTATION_AGENT_DATA_ROOT=/path/to/HTStationData/agent-staging \
 npm run agent
 ```
 
 Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量和 GPU 编号覆盖运行参数，输出先写入工位本地暂存目录，采集完成后再扫描、校验并上传到中心服务。未配置 `HTSTATION_AGENT_RUNNER=robotwin` 时仍使用 mock runner。
+
+## Qt 启动器
+
+当前仓库未包含 Qt 启动器文件；如需使用桌面启动器，请将启动器放在本机并将其调用目标配置为仓库中的标准命令。推荐从仓库根目录执行：
+
+```bash
+npm install
+npm run start:all
+```
+
+Qt 启动器不应写死仓库路径、Node.js 路径或数据目录。启动前将工作目录设置为仓库根目录，或通过环境变量传入路径；跨主机部署时只需重新选择仓库目录并按需配置 `.env`。
 
 ## Docker Compose
 

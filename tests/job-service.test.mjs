@@ -73,6 +73,24 @@ test("采集任务占用工位并生成轨迹", async () => withStation(async ({
   assert.equal(service.listStations().find((station) => station.id === "ST-01").status, "online");
 }));
 
+test("数据集和 Episode 查询支持服务端分页与组合筛选", async () => withStation(async ({ service, store }) => {
+  await store.transaction((draft) => {
+    draft.datasets.push(
+      { id: "DS-PAGE-01", name: "抓取一", stationId: "ST-01", jobId: "JOB-A", taskName: "抓取", status: "ready", episodeCount: 2, createdAt: "2026-01-01T00:00:00.000Z" },
+      { id: "DS-PAGE-02", name: "放置二", stationId: "ST-02", jobId: "JOB-B", taskName: "放置", status: "failed", episodeCount: 1, createdAt: "2026-01-02T00:00:00.000Z" },
+      { id: "DS-PAGE-03", name: "抓取三", stationId: "ST-01", jobId: "JOB-C", taskName: "抓取", status: "ready", episodeCount: 3, createdAt: "2026-01-03T00:00:00.000Z" },
+    );
+    draft.episodes.push(...[1, 2, 3].map((sequence) => ({ id: `EP-${sequence}`, datasetId: "DS-PAGE-03", stationId: "ST-01", sequence, createdAt: "2026-01-03T00:00:00.000Z" })));
+    return null;
+  });
+  const page = service.listDatasets({ q: "抓取", stationId: "ST-01", page: 1, pageSize: 1 });
+  assert.deepEqual({ total: page.total, page: page.page, pageSize: page.pageSize }, { total: 2, page: 1, pageSize: 1 });
+  assert.equal(page.items[0].id, "DS-PAGE-03");
+  const episodePage = service.listEpisodes({ datasetId: "DS-PAGE-03", page: 2, pageSize: 2 });
+  assert.equal(episodePage.items.length, 1);
+  assert.equal(episodePage.total, 3);
+}));
+
 test("停止采集任务会保留部分数据并结束任务", async () => withStation(async ({ service }) => {
   const job = await service.createCollection(collectionInput({ name: "可停止任务", spec: { ...collectionInput().spec, episodeCount: 10 } }));
   await waitFor(() => service.getJob(job.id).progress.completed >= 1);

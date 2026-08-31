@@ -262,7 +262,24 @@ export class JobService {
     let datasets = this.store.snapshot().datasets;
     if (filters.stationId) datasets = datasets.filter((dataset) => dataset.stationId === filters.stationId);
     if (filters.status) datasets = datasets.filter((dataset) => dataset.status === filters.status);
-    return datasets.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    if (filters.q) {
+      const query = String(filters.q).trim().toLowerCase();
+      datasets = datasets.filter((dataset) => `${dataset.id} ${dataset.name || ""} ${dataset.jobId || ""} ${dataset.taskName || ""} ${dataset.stationId || ""}`.toLowerCase().includes(query));
+    }
+    if (filters.jobId) datasets = datasets.filter((dataset) => dataset.jobId === filters.jobId);
+    if (filters.from) datasets = datasets.filter((dataset) => dataset.createdAt >= filters.from);
+    if (filters.to) datasets = datasets.filter((dataset) => dataset.createdAt <= filters.to);
+    const sort = filters.sort || "createdAt";
+    const direction = filters.order === "asc" ? 1 : -1;
+    datasets.sort((left, right) => {
+      const leftValue = sort === "episodeCount" ? Number(left.episodeCount || 0) : sort === "sizeBytes" ? Number(left.manifest?.totalBytes || 0) : String(left[sort] || "");
+      const rightValue = sort === "episodeCount" ? Number(right.episodeCount || 0) : sort === "sizeBytes" ? Number(right.manifest?.totalBytes || 0) : String(right[sort] || "");
+      return (leftValue < rightValue ? -1 : leftValue > rightValue ? 1 : 0) * direction;
+    });
+    if (!filters.page && !filters.pageSize) return datasets;
+    const pageSize = Math.min(100, Math.max(1, Number(filters.pageSize) || 20));
+    const page = Math.max(1, Number(filters.page) || 1);
+    return { items: datasets.slice((page - 1) * pageSize, page * pageSize), total: datasets.length, page, pageSize };
   }
 
   listEpisodes(filters = {}) {
@@ -270,7 +287,12 @@ export class JobService {
     if (filters.datasetId) episodes = episodes.filter((episode) => episode.datasetId === filters.datasetId);
     if (filters.jobId) episodes = episodes.filter((episode) => episode.jobId === filters.jobId);
     if (filters.stationId) episodes = episodes.filter((episode) => episode.stationId === filters.stationId);
-    return episodes.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    if (filters.quality) episodes = episodes.filter((episode) => episode.quality === filters.quality);
+    episodes.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    if (!filters.page && !filters.pageSize) return episodes;
+    const pageSize = Math.min(100, Math.max(1, Number(filters.pageSize) || 20));
+    const page = Math.max(1, Number(filters.page) || 1);
+    return { items: episodes.slice((page - 1) * pageSize, page * pageSize), total: episodes.length, page, pageSize };
   }
 
   async createCollection(input, requestedBy = "operator") {

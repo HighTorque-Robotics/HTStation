@@ -1156,6 +1156,43 @@ td:first-child small {
   margin-bottom: 16px;
 }
 
+.overview-page-heading .ghost-button svg { color: var(--green); }
+.overview-metrics { margin-bottom: 16px; }
+.overview-metric-card { cursor: pointer; transition: transform 160ms ease, border-color 160ms ease, background 160ms ease; }
+.overview-metric-card:hover { transform: translateY(-2px); border-color: rgba(118, 230, 166, 0.28); background: rgba(21, 39, 31, 0.96); }
+.overview-grid { display: grid; gap: 16px; }
+.overview-grid-top, .overview-grid-bottom { grid-template-columns: minmax(0, 1.15fr) minmax(320px, .85fr); margin-bottom: 16px; }
+.overview-panel { min-width: 0; overflow: hidden; }
+.overview-panel .panel-heading { min-height: 66px; }
+.overview-health-list, .overview-attention-list, .overview-status-list, .overview-dataset-list { display: grid; }
+.overview-health-row, .overview-attention, .overview-status-row, .overview-dataset-row { width: 100%; border: 0; border-bottom: 1px solid rgba(157, 190, 174, 0.08); color: inherit; background: transparent; text-align: left; }
+.overview-health-row:last-child, .overview-attention:last-child, .overview-status-row:last-child, .overview-dataset-row:last-child { border-bottom: 0; }
+.overview-health-row { display: grid; grid-template-columns: auto minmax(120px, 1fr) auto minmax(100px, .8fr); align-items: center; gap: 12px; min-height: 70px; padding: 10px 18px; cursor: pointer; }
+.overview-health-row:hover, .overview-dataset-row:hover, .overview-attention:hover, .overview-status-row:hover { background: rgba(118, 230, 166, 0.045); }
+.overview-health-row strong, .overview-dataset-row strong, .overview-attention strong { display: block; font-size: 12px; }
+.overview-health-row small, .overview-dataset-row small, .overview-attention small { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; }
+.overview-health-job { overflow: hidden; color: var(--muted-light); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.overview-attention { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 11px; min-height: 68px; padding: 10px 18px; cursor: pointer; }
+.attention-icon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; color: var(--orange); background: rgba(239, 172, 99, .1); }
+.overview-attention.red .attention-icon { color: var(--red); background: rgba(240, 119, 119, .1); }
+.overview-attention > svg { width: 15px; color: var(--muted); }
+.overview-status-row { display: grid; grid-template-columns: auto 72px auto 1fr; align-items: center; gap: 10px; min-height: 48px; padding: 7px 18px; cursor: pointer; font-size: 12px; }
+.overview-status-row strong { color: #e7f3ec; font-size: 13px; }
+.overview-status-row i { display: block; height: 6px; overflow: hidden; border-radius: 999px; background: rgba(157, 190, 174, .1); }
+.overview-status-row i b { display: block; height: 100%; border-radius: inherit; background: var(--green); }
+.overview-status-row i b.cyan { background: var(--cyan); }.overview-status-row i b.violet { background: var(--violet); }.overview-status-row i b.orange { background: var(--orange); }.overview-status-row i b.red { background: var(--red); }.overview-status-row i b.muted { background: var(--muted); }
+.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }.status-dot.cyan { background: var(--cyan); }.status-dot.violet { background: var(--violet); }.status-dot.orange { background: var(--orange); }.status-dot.red { background: var(--red); }.status-dot.muted { background: var(--muted); }
+.overview-dataset-row { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 11px; min-height: 64px; padding: 9px 18px; cursor: pointer; }
+.overview-dataset-row .asset-row-icon { width: 27px; height: 27px; }
+.overview-empty { display: grid; place-items: center; gap: 7px; min-height: 150px; padding: 24px; color: var(--muted); text-align: center; }
+.overview-empty svg { width: 24px; height: 24px; color: var(--muted-light); }
+.overview-empty strong { color: var(--muted-light); font-size: 12px; }.overview-empty small { font-size: 10px; }.overview-empty.success svg { color: var(--green); }
+.overview-quick-panel { margin-bottom: 16px; }.overview-quick-actions { display: flex; flex-wrap: wrap; gap: 10px; padding: 16px 18px 18px; }
+.overview-quick-actions button { min-height: 38px; }
+
+@media (max-width: 900px) { .overview-grid-top, .overview-grid-bottom { grid-template-columns: 1fr; } }
+@media (max-width: 560px) { .overview-health-row { grid-template-columns: auto 1fr auto; }.overview-health-job { display: none; }.overview-status-row { grid-template-columns: auto 60px auto 1fr; }.overview-quick-actions { display: grid; grid-template-columns: 1fr 1fr; }.overview-quick-actions button { justify-content: center; } }
+
 .station-management-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(340px, 0.85fr);
@@ -1178,17 +1215,24 @@ td:first-child small {
 
 .station-directory {
   display: grid;
+  background: #0c1713;
 }
 
 .station-directory-entry {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: stretch;
+  background: #0c1713;
   border-bottom: 1px solid rgba(157, 190, 174, 0.08);
 }
 
 .station-directory-entry:last-child {
   border-bottom: 0;
+}
+
+.station-directory-entry.selected,
+.station-directory-entry.selected .station-directory-controls {
+  background: rgba(118, 230, 166, 0.045);
 }
 
 .station-directory-row {
@@ -1201,7 +1245,7 @@ td:first-child small {
   border: 0;
   border-bottom: 0;
   color: inherit;
-  background: transparent;
+  background: #0c1713;
   text-align: left;
   transition: 160ms ease;
 }
@@ -1302,9 +1346,31 @@ td:first-child small {
   margin-right: 12px;
 }
 
+.station-directory-controls {
+  margin-right: 0;
+  padding-right: 12px;
+}
+
 .station-directory-controls .status-pill,
 .asset-row-controls .asset-status {
   justify-content: center;
+}
+
+/* 工位列表中的状态标签与操作按钮应融入左侧深色行背景，颜色只承担状态提示。 */
+.station-directory-controls .status-pill {
+  min-width: 68px;
+  border: 1px solid rgba(157, 190, 174, 0.12);
+  background: #0c1713;
+}
+
+.station-directory-controls .status-pill.busy {
+  border-color: rgba(239, 172, 99, 0.2);
+  background: #0c1713;
+}
+
+.station-directory-controls .status-pill.offline {
+  border-color: rgba(157, 190, 174, 0.1);
+  background: #0c1713;
 }
 
 .station-directory-delete {
@@ -1317,7 +1383,7 @@ td:first-child small {
   border: 1px solid rgba(240, 119, 119, 0.16);
   border-radius: 7px;
   color: #c88383;
-  background: rgba(240, 119, 119, 0.045);
+  background: #0c1713;
   font-size: 10px;
   white-space: nowrap;
 }
@@ -1325,7 +1391,7 @@ td:first-child small {
 .station-directory-delete:hover {
   border-color: rgba(240, 119, 119, 0.34);
   color: #f0a0a0;
-  background: rgba(240, 119, 119, 0.1);
+  background: rgba(240, 119, 119, 0.08);
 }
 
 .station-directory-delete svg {
@@ -2309,6 +2375,43 @@ td:first-child small {
 .task-modal select {
   height: 40px;
   padding: 0 12px;
+}
+
+/* 仿真任务表单的下拉控件：去除浏览器原生白色箭头，改用工作台的深色面板语言。 */
+.task-modal select {
+  appearance: none;
+  padding-right: 38px;
+  border-color: rgba(157, 190, 174, 0.2);
+  color: #d9e8df;
+  background-color: rgba(4, 12, 9, 0.62);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2382958c' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-position: right 12px center;
+  background-repeat: no-repeat;
+  background-size: 16px;
+  color-scheme: dark;
+  cursor: pointer;
+}
+
+.task-modal select:hover {
+  border-color: rgba(118, 230, 166, 0.34);
+  background-color: rgba(10, 27, 19, 0.8);
+}
+
+.task-modal select:focus {
+  border-color: rgba(118, 230, 166, 0.52);
+  box-shadow: 0 0 0 3px rgba(118, 230, 166, 0.08), inset 0 0 0 1px rgba(118, 230, 166, 0.08);
+}
+
+.task-modal select:disabled {
+  color: #71847a;
+  background-color: rgba(255, 255, 255, 0.025);
+  cursor: not-allowed;
+  opacity: 0.72;
+}
+
+.task-modal select option {
+  color: #d9e8df;
+  background: #12201a;
 }
 
 .task-modal textarea {

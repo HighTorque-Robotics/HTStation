@@ -13,13 +13,17 @@ const state = {
   catalog: { collection: { tasks: [] } },
   system: { storage: null, resources: null },
   selectedStationId: sessionStorage.getItem("htstation.station") || "",
-  currentView: ["stations", "datasets", "collection", "settings", "catalog", "accounts"].includes(initialView) ? initialView : "collection",
+  currentView: ["overview", "stations", "datasets", "collection", "settings", "catalog", "accounts"].includes(initialView) ? initialView : "overview",
   stationDetailId: sessionStorage.getItem("htstation.station") || "",
   datasets: [],
   assetFilter: "all",
   assetSearch: "",
+  assetPage: 1,
+  assetPageSize: 20,
+  assetPageData: { items: [], total: 0, page: 1, pageSize: 20 },
   assetDetailId: sessionStorage.getItem("htstation.asset") || "",
   assetFiles: [],
+  assetEpisodes: null,
   assetUploading: false,
   currentUser: null,
   boundStationId: "",
@@ -287,7 +291,8 @@ const renderStationManagementPage = () => {
         <div class="station-directory">
           ${state.stations.length ? state.stations.map((station) => {
             const status = stationStatus(station);
-            return `<div class="station-directory-entry"><button class="station-directory-row ${state.stationDetailId === station.id ? "selected" : ""}" data-station-detail="${escapeHtml(station.id)}" aria-label="查看工位 ${escapeHtml(station.name)}">
+            const isSelected = state.stationDetailId === station.id;
+            return `<div class="station-directory-entry ${isSelected ? "selected" : ""}"><button class="station-directory-row ${isSelected ? "selected" : ""}" data-station-detail="${escapeHtml(station.id)}" aria-label="查看工位 ${escapeHtml(station.name)}">
               <span class="station-directory-icon ${status}">${icon("monitor")}</span>
               <span class="station-directory-main"><strong>${escapeHtml(station.name)}</strong><small>${escapeHtml(station.id)} · ${escapeHtml(station.host || "未上报")}</small></span>
               <span class="station-directory-type">${escapeHtml(stationType(station))}</span>
@@ -347,7 +352,7 @@ const renderCatalogSettingsPage = () => {
   return `
     <div class="page-heading"><div><span class="eyebrow">COLLECTION CATALOG</span><h1>采集配置</h1><p>维护任务创建页的采集方式、仿真场景和任务配置。</p></div><button class="primary-button" id="save-catalog">${icon("archive")}保存配置</button></div>
     <form id="catalog-form" class="catalog-editor">
-      <section class="panel settings-panel"><div class="panel-heading"><div><span>采集方式</span><small>Agent 采集需要 Station Agent；人工采集由服务端直接处理</small></div></div><div class="catalog-methods">${methods.map((method) => `<label><span>${escapeHtml(method.id)}</span><input data-method-id="${escapeHtml(method.id)}" value="${escapeHtml(method.label)}" required /></label>`).join("")}</div></section>
+      <section class="panel settings-panel"><div class="panel-heading"><div><span>采集方式</span><small>Agent 采集需要 Station Agent;人工采集由服务端直接处理</small></div></div><div class="catalog-methods">${methods.map((method) => `<label><span>${escapeHtml(method.id)}</span><input data-method-id="${escapeHtml(method.id)}" value="${escapeHtml(method.label)}" required /></label>`).join("")}</div></section>
       <section class="panel settings-panel"><div class="panel-heading"><div><span>仿真场景与任务配置</span><small>每个场景至少保留一个任务配置</small></div><button type="button" class="ghost-button" id="add-catalog-task">${icon("plus")}新增场景</button></div><div id="catalog-tasks" class="catalog-tasks">${tasks.map((task, index) => `<div class="catalog-task-row" data-task-index="${index}"><label><span>场景标识</span><input data-task-name value="${escapeHtml(task.taskName)}" required /></label><label><span>场景名称</span><input data-task-label value="${escapeHtml(task.label)}" required /></label><label><span>任务配置（逗号分隔）</span><input data-task-configs value="${escapeHtml(task.configs.join(","))}" required /></label><button type="button" class="danger-button" data-remove-catalog-task>删除</button></div>`).join("")}</div></section>
     </form>
   `;
@@ -428,19 +433,22 @@ const uploadDatasetFiles = async (fileList) => {
 
 const renderAssetManagementPage = () => {
   const datasets = state.datasets || [];
+  const listedDatasets = state.assetPageData?.items?.length || state.assetPageData?.total === 0 ? (state.assetPageData.items || []) : datasets;
   const episodes = state.episodes || [];
   const readyCount = datasets.filter((dataset) => dataset.status === "ready").length;
   const collectingCount = datasets.filter((dataset) => dataset.status === "collecting").length;
   const partialCount = datasets.filter((dataset) => ["partial", "failed", "cancelled"].includes(dataset.status)).length;
   const totalBytes = episodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
   const keyword = state.assetSearch.trim().toLowerCase();
-  const filteredDatasets = datasets.filter((dataset) => {
+  const filteredDatasets = listedDatasets.filter((dataset) => {
     const matchesStatus = state.assetFilter === "all" || dataset.status === state.assetFilter;
     const haystack = `${dataset.id} ${dataset.name} ${dataset.stationId} ${dataset.taskName} ${dataset.taskConfig}`.toLowerCase();
     return matchesStatus && (!keyword || haystack.includes(keyword));
   });
   const selected = datasets.find((dataset) => dataset.id === state.assetDetailId) || filteredDatasets[0] || datasets[0];
-  const selectedEpisodes = selected ? episodes.filter((episode) => episode.datasetId === selected.id) : [];
+  const selectedEpisodes = selected
+    ? (state.assetEpisodes?.datasetId === selected.id ? state.assetEpisodes.items : episodes.filter((episode) => episode.datasetId === selected.id))
+    : [];
   const selectedFiles = selected ? (state.assetFiles.length && state.assetDetailId === selected.id ? state.assetFiles : selected.manifest?.files || []) : [];
   const selectedSize = selectedFiles.length
     ? selectedFiles.reduce((sum, file) => sum + (Number(file.sizeBytes) || 0), 0)
@@ -485,6 +493,7 @@ const renderAssetManagementPage = () => {
             </button><span class="asset-row-controls"><span class="asset-status ${assetStatusClass(dataset.status)}">${assetStatusLabel(dataset.status)}</span>${["admin", "operator"].includes(state.currentUser?.role) ? `<button type="button" class="asset-row-delete" data-delete-dataset="${escapeHtml(dataset.id)}" aria-label="删除数据集 ${escapeHtml(dataset.name)}">${icon("x")}<span>删除</span></button>` : ""}</span></div>`;
           }).join("") : `<div class="asset-empty"><span>${icon("database")}</span><h2>${datasets.length ? "没有匹配的数据集" : "暂无数据集"}</h2><p>${datasets.length ? "调整搜索关键词或筛选条件后重试。" : "完成采集或上传真实数据后，数据集会显示在这里。"}</p></div>`}
         </div>
+        ${state.assetPageData.total > state.assetPageData.pageSize ? `<div class="asset-pagination"><button class="ghost-button" data-asset-page="prev" ${state.assetPageData.page <= 1 ? "disabled" : ""}>上一页</button><span>第 ${state.assetPageData.page} / ${Math.ceil(state.assetPageData.total / state.assetPageData.pageSize)} 页，共 ${state.assetPageData.total} 条</span><button class="ghost-button" data-asset-page="next" ${state.assetPageData.page >= Math.ceil(state.assetPageData.total / state.assetPageData.pageSize) ? "disabled" : ""}>下一页</button></div>` : ""}
       </section>
 
       <section class="panel asset-detail-panel">
@@ -515,15 +524,55 @@ const renderTrajectories = () => state.episodes.length ? state.episodes.map((tra
   </tr>
 `).join("") : `<tr><td colspan="8"><div class="table-empty"><span>${icon("layers")}</span><strong>暂无采集轨迹</strong><small>完成采集任务并通过校验后，轨迹会显示在这里。</small></div></td></tr>`;
 
+const overviewJobStatus = {
+  queued: ["排队中", "cyan"], preparing: ["准备中", "violet"], running: ["运行中", "green"],
+  stopping: ["停止中", "orange"], completed: ["已完成", "green"], cancelled: ["已取消", "muted"], failed: ["失败", "red"],
+};
+
+const renderOverviewPage = () => {
+  const stations = state.stations || [];
+  const jobs = state.jobs || [];
+  const datasets = state.datasets || [];
+  const episodes = state.episodes || [];
+  const storage = state.system.storage;
+  const online = stations.filter((station) => stationStatus(station) !== "offline").length;
+  const active = jobs.filter((job) => activeJobStatuses.has(job.status)).length;
+  const failedJobs = jobs.filter((job) => ["failed", "interrupted", "agent_lost"].includes(job.status));
+  const problemDatasets = datasets.filter((dataset) => ["partial", "failed", "cancelled"].includes(dataset.status));
+  const offlineStations = stations.filter((station) => stationStatus(station) === "offline");
+  const storagePercent = Number.isFinite(Number(storage?.usedPercent)) ? Number(storage.usedPercent) : null;
+  const storageTone = storage?.blocked || storage?.critical ? "critical" : storage?.warning ? "warning" : "";
+  const statusCounts = Object.keys(overviewJobStatus).map((status) => ({ status, count: jobs.filter((job) => job.status === status).length, ...Object.fromEntries(["label", "tone"].map((key, index) => [key, overviewJobStatus[status][index]])) })).filter((item) => item.count > 0);
+  const recentDatasets = [...datasets].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0)).slice(0, 5);
+  const attention = [
+    ...offlineStations.map((station) => ({ tone: "red", title: `${station.name || station.id} 已离线`, detail: `最近心跳：${formatLastSeen(station.lastSeenAt)}`, route: "stations" })),
+    ...failedJobs.map((job) => ({ tone: "red", title: `任务 ${job.id} ${job.status === "failed" ? "执行失败" : "状态异常"}`, detail: job.error?.message || "请进入采集中心查看详情", route: "collection" })),
+    ...problemDatasets.map((dataset) => ({ tone: "orange", title: `${dataset.name || dataset.id} 需要检查`, detail: `数据集状态：${assetStatusLabel(dataset.status)}`, route: "datasets" })),
+    ...(storagePercent !== null && storagePercent >= 80 ? [{ tone: storageTone || "orange", title: "存储空间需要关注", detail: `文件系统已使用 ${storagePercent.toFixed(1)}%`, route: "settings" }] : []),
+  ].slice(0, 5);
+  const healthRows = stations.slice(0, 6).map((station) => {
+    const status = stationStatus(station);
+    const activeJob = jobs.find((job) => job.stationId === station.id && activeJobStatuses.has(job.status));
+    return `<button class="overview-health-row" data-overview-route="stations"><span class="station-mini ${status}">${icon("monitor")}</span><span><strong>${escapeHtml(station.name || station.id)}</strong><small>${escapeHtml(station.id)} · ${escapeHtml(station.host || "未上报")}</small></span><span class="health-state ${status}">${stationLabel(status) || "未知"}</span><span class="overview-health-job">${activeJob ? escapeHtml(activeJob.name || activeJob.id) : "空闲"}</span></button>`;
+  }).join("");
+  const datasetRows = recentDatasets.map((dataset) => `<button class="overview-dataset-row" data-overview-route="datasets"><span class="asset-row-icon ${assetStatusClass(dataset.status)}">${icon("database")}</span><span><strong>${escapeHtml(dataset.name || dataset.id)}</strong><small>${escapeHtml(dataset.taskName || "RoboTwin")} · ${dataset.episodeCount || 0} 条轨迹</small></span><span class="asset-status ${assetStatusClass(dataset.status)}">${assetStatusLabel(dataset.status)}</span></button>`).join("");
+  return `<div class="page-heading overview-page-heading"><div><span class="eyebrow">PLATFORM OVERVIEW</span><h1>平台总览</h1><p>快速了解工位、采集任务与数据资产的整体状态。</p></div><button class="ghost-button" id="refresh-overview">${icon("activity")}刷新数据</button></div>
+    <section class="metrics overview-metrics" aria-label="平台核心指标">
+      <article class="overview-metric-card" data-overview-route="stations"><span class="metric-icon green">${icon("monitor")}</span><div><small>在线工位</small><strong>${stations.length ? `${online} <em>/ ${stations.length}</em>` : "--"}</strong></div><span class="trend">${stations.length ? "实时同步" : "暂无工位"}</span></article>
+      <article class="overview-metric-card" data-overview-route="collection"><span class="metric-icon cyan">${icon("activity")}</span><div><small>进行中任务</small><strong>${state.apiOnline ? active : "--"}</strong></div><span class="trend cyan">排队 / 执行</span></article>
+      <article class="overview-metric-card" data-overview-route="datasets"><span class="metric-icon violet">${icon("layers")}</span><div><small>已登记轨迹</small><strong>${state.apiOnline ? episodes.length : "--"}</strong></div><span class="trend">Episode</span></article>
+      <article class="overview-metric-card storage-metric ${storageTone}" data-overview-route="settings"><div class="storage-heading"><span class="metric-icon orange">${icon("database")}</span><small>HTStation 存储用量</small></div><div class="storage-compact"><strong>${storagePercent === null ? "--" : `${storagePercent.toFixed(2)}%`}</strong><span>${storage ? `${formatCapacity(storage.usedBytes)}/${formatCapacity(storage.totalBytes)}` : "数据暂不可用"}</span></div></article>
+    </section>
+    <div class="overview-grid overview-grid-top"><section class="panel overview-panel"><div class="panel-heading"><div><span>工位运行状态</span><small>${online}/${stations.length || 0} 个在线或执行中</small></div><button class="ghost-button" data-overview-route="stations">查看全部${icon("chevron")}</button></div><div class="overview-health-list">${healthRows || `<div class="overview-empty">${icon("monitor")}<strong>暂无已登记工位</strong><small>请先在平台设置中登记工位。</small></div>`}</div></section><section class="panel overview-panel"><div class="panel-heading"><div><span>需要关注</span><small>${attention.length ? `${attention.length} 项待处理` : "当前无异常"}</small></div></div><div class="overview-attention-list">${attention.length ? attention.map((item) => `<button class="overview-attention ${item.tone}" data-overview-route="${item.route}"><span class="attention-icon">${icon("activity")}</span><span><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.detail)}</small></span>${icon("chevron")}</button>`).join("") : `<div class="overview-empty success">${icon("wifi")}<strong>平台运行正常</strong><small>暂无离线工位、失败任务或存储风险。</small></div>`}</div></section></div>
+    <div class="overview-grid overview-grid-bottom"><section class="panel overview-panel"><div class="panel-heading"><div><span>任务状态分布</span><small>${jobs.length} 个任务</small></div><button class="ghost-button" data-overview-route="collection">进入采集中心${icon("chevron")}</button></div><div class="overview-status-list">${statusCounts.length ? statusCounts.map((item) => `<button class="overview-status-row" data-overview-route="collection"><span class="status-dot ${item.tone}"></span><span>${item.label}</span><strong>${item.count}</strong><i><b class="${item.tone}" style="width:${Math.max(8, Math.round((item.count / jobs.length) * 100))}%"></b></i></button>`).join("") : `<div class="overview-empty">${icon("activity")}<strong>暂无任务记录</strong><small>创建采集任务后会显示状态分布。</small></div>`}</div></section><section class="panel overview-panel"><div class="panel-heading"><div><span>最近数据资产</span><small>${datasets.length} 个数据集 · ${episodes.length} 条 Episode</small></div><button class="ghost-button" data-overview-route="datasets">查看全部${icon("chevron")}</button></div><div class="overview-dataset-list">${datasetRows || `<div class="overview-empty">${icon("database")}<strong>暂无数据集</strong><small>完成采集或上传数据后会显示在这里。</small></div>`}</div></section></div>
+    <section class="panel overview-quick-panel"><div class="panel-heading"><div><span>快捷入口</span><small>从总览直接进入下一步操作</small></div></div><div class="overview-quick-actions"><button class="primary-button" data-open-task>${icon("plus")}新建采集任务</button><button class="secondary-button" data-overview-route="datasets">${icon("database")}查看数据资产</button><button class="secondary-button" data-overview-route="stations">${icon("monitor")}管理工位</button><button class="secondary-button" data-overview-route="settings">${icon("settings")}平台设置</button></div></section>`;
+};
+
 const renderApp = () => {
   const selectedStation = state.stations.find((station) => station.id === state.selectedStationId);
   const onlineStations = state.stations.filter((station) => stationStatus(station) !== "offline").length;
-  const activeJobs = state.jobs.filter((job) => activeJobStatuses.has(job.status)).length;
   const canSelectStation = state.currentUser?.role === "admin";
   const stationLabelText = selectedStation ? `${selectedStation.name} · ${selectedStation.id}` : "未绑定工位";
-  const storage = state.system.storage;
-  const storageUsedPercent = Number.isFinite(Number(storage?.usedPercent)) ? Math.max(0, Math.min(100, Number(storage.usedPercent))) : 0;
-  const storageTone = storage?.critical ? "critical" : storage?.warning ? "warning" : "";
   const canOperate = ["admin", "operator"].includes(state.currentUser?.role);
   app.innerHTML = `
     <div class="app-shell">
@@ -551,7 +600,7 @@ const renderApp = () => {
 
       <main class="workspace">
         <header class="topbar">
-          <div class="breadcrumb"><span>${["stations", "settings", "catalog", "accounts"].includes(state.currentView) ? "系统" : state.currentView === "datasets" ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : state.currentView === "settings" ? "平台设置" : state.currentView === "catalog" ? "采集配置" : state.currentView === "accounts" ? "账户管理" : "仿真采集"}</strong></div>
+          <div class="breadcrumb"><span>${state.currentView === "overview" ? "数据平台" : ["stations", "settings", "catalog", "accounts"].includes(state.currentView) ? "系统" : state.currentView === "datasets" ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "overview" ? "总览" : state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : state.currentView === "settings" ? "平台设置" : state.currentView === "catalog" ? "采集配置" : state.currentView === "accounts" ? "账户管理" : "仿真采集"}</strong></div>
           <div class="top-actions">
             <span class="network-state">${icon("wifi")}${state.apiOnline ? "服务端在线" : "服务端未连接"}</span>
             <button class="station-switch ${canSelectStation ? "" : "locked"}" id="station-switch" ${canSelectStation ? "" : "disabled title=\"普通操作员使用绑定工位\""}>${icon("monitor")}<span>${stationLabelText}</span>${canSelectStation ? icon("chevron") : icon("archive")}</button>
@@ -564,16 +613,6 @@ const renderApp = () => {
             <div><span class="eyebrow">ROBOTWIN SIMULATION</span><h1>仿真采集中心</h1><p>统一管理本机仿真任务，实时同步所有工位的采集状态。</p></div>
             <button class="primary-button" id="create-task" ${canOperate ? "" : "disabled title=\"只读账户不能创建任务\""}>${icon("plus")}新建采集任务</button>
           </div>
-
-          <section class="metrics" aria-label="今日采集概览">
-            <article><span class="metric-icon green">${icon("monitor")}</span><div><small>在线工位</small><strong>${onlineStations} <em>/ ${state.stations.length}</em></strong></div><span class="trend">运行正常</span></article>
-            <article><span class="metric-icon cyan">${icon("activity")}</span><div><small>执行中任务</small><strong>${activeJobs}</strong></div><span class="trend cyan">实时同步</span></article>
-            <article><span class="metric-icon violet">${icon("layers")}</span><div><small>已登记轨迹</small><strong>${state.episodes.length}</strong></div><span class="trend">服务端记录</span></article>
-            <article class="storage-metric ${storageTone}" aria-label="服务器数据空间">
-              <div class="storage-heading"><span class="metric-icon orange">${icon("database")}</span><small>HTStation 存储用量</small></div>
-              <div class="storage-compact"><strong>${storage ? `${storageUsedPercent.toFixed(2)}%` : "--"}</strong><span>${storage ? `${formatCapacity(storage.usedBytes)}/${formatCapacity(storage.totalBytes)}` : "等待读取"}</span></div>
-            </article>
-          </section>
 
           <div class="content-grid">
           <section class="panel task-panel" id="active-task-panel">${renderActiveTasks(state.jobs.filter((job) => activeJobStatuses.has(job.status)))}</section>
@@ -778,6 +817,7 @@ const bindUserContextMenu = () => {
 const applyCurrentView = () => {
   const page = document.querySelector("#page-content");
   if (!page) return;
+  if (state.currentView === "overview") page.innerHTML = renderOverviewPage();
   if (state.currentView === "stations") page.innerHTML = renderStationManagementPage();
   if (state.currentView === "datasets") page.innerHTML = renderAssetManagementPage();
   if (state.currentView === "settings") page.innerHTML = renderSettingsPage();
@@ -825,6 +865,19 @@ const refreshData = async ({ silent = false } = {}) => {
     state.jobs = jobs;
     state.datasets = datasets;
     state.episodes = episodes;
+    if (state.currentView === "datasets") {
+      const previousAssetPageData = state.assetPageData;
+      const pageData = await api.getDatasets({
+        q: state.assetSearch.trim(),
+        status: state.assetFilter === "all" ? "" : state.assetFilter,
+        page: state.assetPage,
+        pageSize: state.assetPageSize,
+      });
+      state.assetPageData = Array.isArray(pageData)
+        ? { items: pageData, total: pageData.length, page: 1, pageSize: pageData.length || state.assetPageSize }
+        : pageData;
+      dataChanged = dataChanged || !sameJson(previousAssetPageData, state.assetPageData);
+    }
     state.catalog = catalog;
     state.system = { storage, resources };
     if (state.currentUser.role === "admin") {
@@ -1010,6 +1063,33 @@ const bindInteractions = () => {
     showToast("平台设置已刷新");
   });
 
+  document.querySelector("#refresh-overview")?.addEventListener("click", async (event) => {
+    event.currentTarget.disabled = true;
+    await refreshData({ silent: true });
+    event.currentTarget.disabled = false;
+    showToast("总览数据已刷新");
+  });
+
+  document.querySelectorAll("[data-overview-route]").forEach((element) => {
+    element.addEventListener("click", () => {
+      const view = element.dataset.overviewRoute;
+      if (!["overview", "collection", "stations", "datasets", "settings"].includes(view)) return;
+      state.currentView = view;
+      window.history.replaceState(null, "", `#${view}`);
+      renderAndBind();
+    });
+    if (element.matches(".overview-metric-card")) {
+      element.setAttribute("role", "button");
+      element.setAttribute("tabindex", "0");
+      element.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          element.click();
+        }
+      });
+    }
+  });
+
   document.querySelector("#refresh-accounts")?.addEventListener("click", async (event) => {
     event.currentTarget.disabled = true;
     await refreshData({ silent: true });
@@ -1158,11 +1238,16 @@ const bindInteractions = () => {
     button.addEventListener("click", () => {
       state.assetDetailId = button.dataset.assetDetail || "";
       state.assetFiles = [];
+      state.assetEpisodes = null;
       sessionStorage.setItem("htstation.asset", state.assetDetailId);
       renderAndBind();
-      void api.getDatasetFiles(state.assetDetailId).then((files) => {
+      void Promise.all([
+        api.getDatasetFiles(state.assetDetailId, { page: 1, pageSize: 50 }),
+        api.getEpisodes({ datasetId: state.assetDetailId, page: 1, pageSize: 20 }),
+      ]).then(([files, episodePage]) => {
         if (state.assetDetailId !== button.dataset.assetDetail) return;
-        state.assetFiles = files;
+        state.assetFiles = Array.isArray(files) ? files : (files?.items || []);
+        state.assetEpisodes = { datasetId: state.assetDetailId, items: Array.isArray(episodePage) ? episodePage : (episodePage?.items || []), total: episodePage?.total ?? 0 };
         renderAndBind();
       }).catch(() => {});
     });
@@ -1171,16 +1256,31 @@ const bindInteractions = () => {
   document.querySelectorAll("[data-asset-filter]").forEach((button) => {
     button.addEventListener("click", () => {
       state.assetFilter = button.dataset.assetFilter || "all";
+      state.assetPage = 1;
       renderAndBind();
+      void refreshData({ silent: true });
     });
   });
 
   document.querySelector("#asset-search")?.addEventListener("input", (event) => {
     state.assetSearch = event.currentTarget.value;
+    state.assetPage = 1;
     renderAndBind();
     const input = document.querySelector("#asset-search");
     input?.focus();
     input?.setSelectionRange(state.assetSearch.length, state.assetSearch.length);
+    void refreshData({ silent: true });
+  });
+
+  document.querySelectorAll("[data-asset-page]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const totalPages = Math.ceil(state.assetPageData.total / state.assetPageData.pageSize);
+      state.assetPage = button.dataset.assetPage === "next"
+        ? Math.min(totalPages, state.assetPage + 1)
+        : Math.max(1, state.assetPage - 1);
+      renderAndBind();
+      void refreshData({ silent: true });
+    });
   });
 
   document.querySelector("#refresh-assets")?.addEventListener("click", async (event) => {
@@ -1314,7 +1414,7 @@ const bindInteractions = () => {
   document.querySelectorAll(".sidebar a").forEach((link) => {
     link.addEventListener("click", (event) => {
       const view = link.getAttribute("href")?.replace(/^#/, "");
-      if (["collection", "stations", "datasets", "settings", "catalog", "accounts"].includes(view)) {
+      if (["overview", "collection", "stations", "datasets", "settings", "catalog", "accounts"].includes(view)) {
         event.preventDefault();
         state.currentView = view;
         if (view === "stations" && !state.stationDetailId) {
