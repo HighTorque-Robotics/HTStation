@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(HTStationLauncher LANGUAGES CXX)
+project(HTStationLauncher VERSION 0.1.0 LANGUAGES CXX)
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Widgets Network)
 
@@ -24,6 +24,15 @@ target_link_libraries(HTStationLauncher
         Qt::Network
 )
 
+if (UNIX AND NOT APPLE)
+    # The Debian package installs the executable in /usr/bin and bundled Qt
+    # libraries in /usr/lib. Keep the installed binary independent of the
+    # builder's Qt installation path.
+    set_target_properties(HTStationLauncher PROPERTIES
+        INSTALL_RPATH "$ORIGIN/../lib"
+    )
+endif()
+
 if (WIN32)
     target_link_libraries(HTStationLauncher PRIVATE ole32 shell32)
 endif()
@@ -40,3 +49,16 @@ qt_generate_deploy_app_script(
     NO_UNSUPPORTED_PLATFORM_ERROR
 )
 install(SCRIPT ${deploy_script})
+
+# Build a self-contained Debian package. The Qt deployment script above copies
+# the Qt runtime libraries and platform plugins into the install tree, so
+# target machines do not need a Qt compiler or Qt Creator installation.
+set(CPACK_GENERATOR "DEB")
+set(CPACK_PACKAGE_NAME "htstation-launcher")
+set(CPACK_PACKAGE_VENDOR "HighTorque Robotics")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "HTStation desktop launcher")
+set(CPACK_PACKAGE_CONTACT "HighTorque Robotics")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "amd64")
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6 (>= 2.31), libstdc++6")
+include(CPack)
