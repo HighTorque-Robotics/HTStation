@@ -63,14 +63,26 @@ Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量和 
 
 Qt 启动器源码位于 `apps/launcher/`，用于选择 HTStation 根目录、启动/停止本地 API 与 Station Agent，并打开 Web 页面。启动器只保存用户选择的目录，不依赖固定的仓库路径。
 
-需要安装 Qt 6.5+（Core、Widgets、Network）和 CMake。在仓库根目录构建：
+普通使用者不需要安装 Qt 编译环境。Linux amd64 用户可以从 GitHub Releases 下载对应的
+`htstation-launcher-版本号-Linux.deb`，然后执行：
 
 ```bash
-cmake -S apps/launcher -B apps/launcher/build
-cmake --build apps/launcher/build
+sudo apt install ./htstation-launcher-0.1.0-Linux.deb
 ```
 
-构建完成后运行生成的 `HTStationLauncher`（Windows 下通常为 `HTStationLauncher.exe`）。在界面中选择包含 `package.json`、`apps/api` 和 `apps/station-agent` 的 HTStation 根目录，配置 Agent 服务地址和 Runner，然后点击“启动服务”。首次运行前仍需在该根目录执行 `npm install`。
+该安装包已包含 Qt 运行库和平台插件；安装后仍需准备 Node.js、npm，并在 HTStation 根目录执行
+`npm install`。启动器中选择包含 `package.json`、`apps/api` 和 `apps/station-agent` 的 HTStation 根目录，配置 Agent 服务地址和 Runner，然后点击“启动服务”。
+
+维护者需要 Qt 6.5+（Core、Widgets、Network）和 CMake 才能从源码构建。在仓库根目录执行：
+
+```bash
+cmake -S apps/launcher -B apps/launcher/build -DCMAKE_BUILD_TYPE=Release
+cmake --build apps/launcher/build
+cd apps/launcher/build
+cpack -G DEB
+```
+
+生成的 `.deb` 位于 `apps/launcher/build/`，可作为 GitHub Release 附件上传。构建目录中的可执行文件可直接用于本机调试。
 
 不要提交 `apps/launcher/build/` 或 `apps/launcher/.qtcreator/`，这些目录属于本机编译产物和 IDE 配置。
 
