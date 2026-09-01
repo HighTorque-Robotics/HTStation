@@ -62,7 +62,7 @@ const publicUser = (user) => ({
   displayName: user.displayName,
   role: user.role,
   status: user.status || (user.active === false ? "disabled" : "active"),
-  assignedStationId: user.assignedStationId || null,
+  assignedStationId: null,
 });
 
 const publicSessionUser = (user, currentStationId = null) => ({
@@ -146,19 +146,24 @@ export class AuthService {
     const snapshot = this.store.snapshot();
     const hasUsers = Array.isArray(snapshot.users) && snapshot.users.length > 0;
     const hasLegacyStations = snapshot.stations?.some((station) => !station.agentTokenHash);
+    const hasAssignedStationBindings = snapshot.users?.some((user) => user.assignedStationId)
+      || snapshot.registrationRequests?.some((request) => request.assignedStationId);
     const missingCollections = !Array.isArray(snapshot.sessions)
       || !Array.isArray(snapshot.registrationRequests)
       || !Array.isArray(snapshot.auditLogs);
-    if (hasUsers && !hasLegacyStations && !missingCollections) return snapshot.users.length;
+    if (hasUsers && !hasLegacyStations && !hasAssignedStationBindings && !missingCollections) return snapshot.users.length;
     return this.store.transaction((draft) => {
       if (!Array.isArray(draft.users) || draft.users.length === 0) draft.users = defaultUsers();
       draft.sessions ||= [];
       draft.registrationRequests ||= [];
       draft.auditLogs ||= [];
       draft.users.forEach((user) => {
-        user.assignedStationId ??= null;
+        user.assignedStationId = null;
         user.status ||= user.active === false ? "disabled" : "active";
         user.active = user.status === "active";
+      });
+      draft.registrationRequests.forEach((request) => {
+        request.assignedStationId = null;
       });
       draft.stations?.forEach((station) => {
         if (station.agentTokenHash) return;
@@ -521,7 +526,7 @@ export class AuthService {
       .sort((left, right) => left.username.localeCompare(right.username));
   }
 
-  async reviewRegistration(requestId, { decision, role = "viewer", assignedStationId = null, rejectionReason = null } = {}, reviewedBy) {
+  async reviewRegistration(requestId, { decision, role = "viewer", rejectionReason = null } = {}, reviewedBy) {
     invariant(["approve", "reject"].includes(decision), 400, "INVALID_REVIEW_DECISION", "审核决定必须为 approve 或 reject");
     invariant(["viewer", "operator", "admin"].includes(role), 400, "INVALID_ROLE", "注册审核角色必须为 viewer、operator 或 admin");
     const reviewedAt = new Date().toISOString();
@@ -532,16 +537,14 @@ export class AuthService {
       const user = draft.users?.find((item) => item.id === request.userId);
       invariant(user, 404, "USER_NOT_FOUND", "注册申请关联的用户不存在");
       if (decision === "approve") {
-        const effectiveStationId = role === "operator" ? assignedStationId : null;
-        if (effectiveStationId) invariant(draft.stations?.some((station) => station.id === effectiveStationId), 404, "STATION_NOT_FOUND", `工位 ${effectiveStationId} 不存在`);
         request.status = "approved";
         request.role = role;
-        request.assignedStationId = effectiveStationId || null;
+        request.assignedStationId = null;
         request.rejectionReason = null;
         user.status = "active";
         user.active = true;
         user.role = role;
-        user.assignedStationId = effectiveStationId || null;
+        user.assignedStationId = null;
       } else {
         request.status = "rejected";
         request.rejectionReason = String(rejectionReason || "注册申请未通过").slice(0, 500);
@@ -586,7 +589,7 @@ export class AuthService {
     return updated;
   }
 
-  async updateUserRole(userId, { role, assignedStationId = null } = {}, actorId, actorUsername) {
+  async updateUserRole(userId, { role } = {}, actorId, actorUsername) {
     invariant(["admin", "operator", "viewer"].includes(role), 400, "INVALID_ROLE", "用户角色必须为 admin、operator 或 viewer");
     invariant(userId !== actorId, 409, "SELF_ROLE_CHANGE_FORBIDDEN", "不能修改当前登录账户的身份");
     const updated = await this.store.transaction((draft) => {
@@ -594,12 +597,8 @@ export class AuthService {
       invariant(user, 404, "USER_NOT_FOUND", "用户不存在");
       const activeAdmins = draft.users.filter((item) => item.role === "admin" && item.status === "active" && item.active !== false);
       invariant(user.role !== "admin" || role === "admin" || activeAdmins.length > 1, 409, "LAST_ADMIN_REQUIRED", "不能降级最后一个有效管理员");
-      const effectiveStationId = role === "operator" ? assignedStationId : null;
-      if (effectiveStationId) {
-        invariant(draft.stations?.some((station) => station.id === effectiveStationId && !station.deletedAt), 404, "STATION_NOT_FOUND", `工位 ${effectiveStationId} 不存在`);
-      }
       user.role = role;
-      user.assignedStationId = effectiveStationId || null;
+      user.assignedStationId = null;
       audit(draft, "user.role_updated", actorUsername, userId);
       return publicUser(user);
     });

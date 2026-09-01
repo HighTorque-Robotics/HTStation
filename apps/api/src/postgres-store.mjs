@@ -180,14 +180,6 @@ export class PostgresStore {
       );
     }
 
-    for (const user of state.users || []) {
-      if (!user.assignedStationId) continue;
-      await client.query(
-        "INSERT INTO user_station_bindings (user_id, station_id, active) VALUES ($1, $2, true)",
-        [user.id, user.assignedStationId],
-      );
-    }
-
     for (const log of state.auditLogs || []) {
       await client.query(
         "INSERT INTO audit_logs (id, action, actor_id, target_id, created_at, data) VALUES ($1,$2,$3,$4,$5,$6::jsonb)",

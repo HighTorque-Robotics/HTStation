@@ -18,6 +18,11 @@ const isoNow = () => new Date().toISOString();
 const createId = (prefix) => `${prefix}-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 6).toUpperCase()}`;
 const isPlainObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 const nonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
+const requesterName = (draft, requestedBy, requestedByName) => (
+  nonEmptyString(requestedByName)
+    ? requestedByName.trim()
+    : draft.users?.find((user) => user.username === requestedBy)?.displayName || null
+);
 
 const publicStation = (station) => {
   const { agentTokenHash, hardwareFingerprintHash, ...safeStation } = station;
@@ -217,9 +222,6 @@ export class JobService {
       const hasHistory = draft.jobs.some((job) => job.stationId === stationId)
         || draft.datasets.some((dataset) => dataset.stationId === stationId)
         || draft.episodes.some((episode) => episode.stationId === stationId);
-      draft.users.forEach((user) => {
-        if (user.assignedStationId === stationId) user.assignedStationId = null;
-      });
       draft.sessions?.forEach((session) => {
         if (session.stationId === stationId) session.stationId = null;
       });
@@ -276,7 +278,24 @@ export class JobService {
     let datasets = this.store.snapshot().datasets;
     if (filters.stationId) datasets = datasets.filter((dataset) => dataset.stationId === filters.stationId);
     if (filters.status) datasets = datasets.filter((dataset) => dataset.status === filters.status);
-    return datasets.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    if (filters.q) {
+      const query = String(filters.q).trim().toLowerCase();
+      datasets = datasets.filter((dataset) => `${dataset.id} ${dataset.name || ""} ${dataset.jobId || ""} ${dataset.taskName || ""} ${dataset.stationId || ""}`.toLowerCase().includes(query));
+    }
+    if (filters.jobId) datasets = datasets.filter((dataset) => dataset.jobId === filters.jobId);
+    if (filters.from) datasets = datasets.filter((dataset) => dataset.createdAt >= filters.from);
+    if (filters.to) datasets = datasets.filter((dataset) => dataset.createdAt <= filters.to);
+    const sort = filters.sort || "createdAt";
+    const direction = filters.order === "asc" ? 1 : -1;
+    datasets.sort((left, right) => {
+      const leftValue = sort === "episodeCount" ? Number(left.episodeCount || 0) : sort === "sizeBytes" ? Number(left.manifest?.totalBytes || 0) : String(left[sort] || "");
+      const rightValue = sort === "episodeCount" ? Number(right.episodeCount || 0) : sort === "sizeBytes" ? Number(right.manifest?.totalBytes || 0) : String(right[sort] || "");
+      return (leftValue < rightValue ? -1 : leftValue > rightValue ? 1 : 0) * direction;
+    });
+    if (!filters.page && !filters.pageSize) return datasets;
+    const pageSize = Math.min(100, Math.max(1, Number(filters.pageSize) || 20));
+    const page = Math.max(1, Number(filters.page) || 1);
+    return { items: datasets.slice((page - 1) * pageSize, page * pageSize), total: datasets.length, page, pageSize };
   }
 
   listEpisodes(filters = {}) {
@@ -284,10 +303,15 @@ export class JobService {
     if (filters.datasetId) episodes = episodes.filter((episode) => episode.datasetId === filters.datasetId);
     if (filters.jobId) episodes = episodes.filter((episode) => episode.jobId === filters.jobId);
     if (filters.stationId) episodes = episodes.filter((episode) => episode.stationId === filters.stationId);
-    return episodes.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    if (filters.quality) episodes = episodes.filter((episode) => episode.quality === filters.quality);
+    episodes.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    if (!filters.page && !filters.pageSize) return episodes;
+    const pageSize = Math.min(100, Math.max(1, Number(filters.pageSize) || 20));
+    const page = Math.max(1, Number(filters.page) || 1);
+    return { items: episodes.slice((page - 1) * pageSize, page * pageSize), total: episodes.length, page, pageSize };
   }
 
-  async createCollection(input, requestedBy = "operator") {
+  async createCollection(input, requestedBy = "operator", requestedByName = null) {
     this.#validateCollection(input);
     const collectionMode = input.spec.collectionMode || (this.executionMode === "agent" ? "agent" : "manual");
     const createdAt = isoNow();
@@ -310,6 +334,7 @@ export class JobService {
         stationId: input.stationId,
         name: input.name.trim(),
         requestedBy,
+        requestedByName: requesterName(draft, requestedBy, requestedByName),
         status: "queued",
         progress: { completed: 0, target: input.spec.episodeCount, percent: 0 },
         spec: {
@@ -334,6 +359,8 @@ export class JobService {
         stationId: input.stationId,
         name: input.name.trim(),
         provider: "robotwin",
+        requestedBy,
+        requestedByName: requesterName(draft, requestedBy, requestedByName),
         status: "collecting",
         taskName: input.spec.taskName,
         taskConfig: input.spec.taskConfig,
@@ -358,7 +385,7 @@ export class JobService {
     return job;
   }
 
-  async createReplay(input, requestedBy = "operator") {
+  async createReplay(input, requestedBy = "operator", requestedByName = null) {
     invariant(isPlainObject(input), 400, "INVALID_BODY", "回放请求必须是 JSON 对象");
     invariant(nonEmptyString(input.episodeId), 400, "EPISODE_REQUIRED", "必须选择一条轨迹");
     invariant(nonEmptyString(input.stationId), 400, "STATION_REQUIRED", "必须选择执行回放的工位");
@@ -382,6 +409,7 @@ export class JobService {
         stationId: input.stationId,
         name: `回放 ${episode.id}`,
         requestedBy,
+        requestedByName: requesterName(draft, requestedBy, requestedByName),
         status: "queued",
         progress: { completed: 0, target: 1, percent: 0 },
         spec: {

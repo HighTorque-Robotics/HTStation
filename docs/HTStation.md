@@ -1,0 +1,361 @@
+# HTStation 项目统一文档
+
+版本：v1.0  
+更新时间：2026-09-01  
+当前主体分支：`stage1`
+
+本文是 HTStation 当前唯一的项目综合文档，合并原技术规划、API 说明、数据管理 PRD、总览 PRD、前端设计规范以及两个外部参考 PDF 的有效结论。文中所有“已实现”内容以当前代码和测试为准；“部分实现/未开始”不会被描述成现成功能。
+
+## 1. 项目定位与事实边界
+
+HTStation 是面向机械臂数据采集团队的内网工作台，负责账户、工位、RoboTwin 仿真采集任务、Station Agent、数据集上传校验、Episode/轨迹元数据和回放任务管理。
+
+当前优先级是先把 RoboTwin 采集和数据资产管理闭环跑通。浏览器只调用中心 API，不读取 GPU、不启动远端进程，也不直接访问工位文件；真正的采集进程由目标工位上的 Station Agent 启动。
+
+本文采用以下标记：
+
+- **已实现**：当前代码已有对应接口/页面/测试，且本地验证通过。
+- **部分实现**：已有基础链路，但仍缺少生产使用所需的完整能力。
+- **未开始**：仅保留设计或接口方向，当前不能作为可用功能宣传。
+- **外部参考**：来自参考材料的启发，不代表 HTStation 已有实体、接口或权限。
+
+两个已归档的外部参考 PDF（“数据管理”“首页概览”）主要描述项目、标签、标注任务、回收站、质量统计、趋势图和媒体在线播放等数据标注平台能力。HTStation 当前没有 Project、Tag、AnnotationTask、RecycleBin 或通用媒体播放器，因此这些内容只作为后续需求线索，不纳入当前完成度。
+
+## 2. 当前进度快照
+
+### 2.1 已完成的第一阶段基础闭环
+
+| 模块 | 当前状态 | 说明 |
+| --- | --- | --- |
+| 账户与认证 | 已实现 | 注册申请、管理员审核、登录、退出、密码修改、HttpOnly 会话 Cookie、基础角色 |
+| 会话工位模型 | 已实现 | 工位属于登录会话，不属于操作员账号；Agent 通过一次性挑战和硬件指纹完成绑定 |
+| 工位管理 | 已实现 | Agent 自动登记/匹配、心跳、资源上报、重命名、删除或安全停用 |
+| Station Agent | 已实现 | 任务领取、进程管理、事件/日志上报、mock 与真实 RoboTwin Runner |
+| 采集任务 | 已实现 | 创建、排队、工位占用、进度、停止、完成/失败状态 |
+| 真实 RoboTwin 采集 | 已实现基础闭环 | 读取预设、生成任务级配置、启动 `collect_data.py`、扫描输出、manifest、SHA-256、上传登记 |
+| 数据资产 | 已实现 | 数据集/Episode 查询、组合筛选、服务端分页、详情、文件清单、单文件下载、ZIP 归档、删除与审计 |
+| 采集人追踪 | 已实现 | 数据集保留发起任务的用户和显示名称，Agent 只表示执行工位，不覆盖采集人 |
+| 总览 | 已实现基础页 | 工位、任务、Episode、存储和异常概览；底部重复的“快捷入口”已删除 |
+| 采集配置 | 已实现基础页 | 管理员维护采集方式、仿真场景和任务配置 |
+| 账户管理 | 已实现 | 注册审核、用户状态/角色、在线会话与设备/IP/会话工位 |
+| Qt 启动器 | 已构建 | 服务器版和工位版源码及 Linux `.deb` 构建产物均在 `apps/` 下 |
+
+### 2.2 当前验证结果
+
+在当前工作区执行：
+
+```text
+npm test       36/36 通过
+npm run check  通过
+git diff --check 通过
+```
+
+上述结果是当前未提交工作区的验证基线，不等同于已经创建 Git 提交。运行时数据位于被 Git 忽略的 `HTStationData/`，不应提交到仓库。
+
+### 2.3 尚未完成或只有基础能力
+
+- 高级相机、随机化、数据模态和 YAML 参数编辑界面。
+- 断点续传、完整失败重试、跨进程恢复和断线事件缓存的生产级策略。
+- 真实 SAPIEN `replay_data.py` 启动、Viewer 管理、依赖文件检查和异常处理；当前回放是服务端模拟生命周期，页面提供回放入口但不代表真实 Viewer 已启动。
+- 磁盘告警、超过阈值禁止创建任务和自动保留/清理策略的完整落地。
+- 数据集跨页批量下载/删除、异步导出、文件和 Episode 详情懒加载优化。
+- Project/Tag/AnnotationTask/回收站、质量审核、标注统计、媒体在线播放。
+- 企业 SSO、组织级数据权限、生产级密码策略、限流和安全加固。
+- MinIO/S3/NAS、备份、生命周期和云端归档。
+
+## 3. 角色、认证与会话工位
+
+### 3.1 角色边界
+
+| 角色 | 能力 |
+| --- | --- |
+| `admin` | 全局账户、工位、采集配置、任务和数据管理；可从管理终端选择任意在线工位调度 |
+| `operator` | 查看并在当前会话工位创建/停止/上报任务；不能手动切换到其他工位 |
+| `viewer` | 只读查看工位、任务、数据集和资源 |
+| Station Agent | 代表一台工位执行任务、上报心跳和上传文件，只使用 Agent Token，不登录网页 |
+
+### 3.2 操作员的最终工位规则
+
+操作员账号不保存固定工位，`assignedStationId` 不再参与权限判断。工位绑定属于登录会话：
+
+1. 用户登录后，浏览器向服务端申请一次性绑定挑战。
+2. 本机 Station Agent 使用硬件指纹和自身凭证完成入网。
+3. 服务端把匹配到的 `stationId` 写入当前会话的 `currentStationId`。
+4. 操作员只能在该会话工位创建、停止、回放和上报任务，服务端会再次校验任务工位。
+5. 操作员不能使用右上角切换器选择其他工位；更换工位必须到另一台工位电脑重新登录。
+6. 当前采用同一账号单会话模式，重新登录会使旧会话失效。
+
+管理员可以在 Mac/Linux 管理终端登录，不需要本机 Agent；管理员可选择任意已注册且在线的目标工位进行调度。没有 Agent 的 Mac 可以作为管理终端，但不能作为操作员采集工位。
+
+会话记录用户 ID、会话 ID、设备类型、来源 IP、登录时间、过期时间和当前工位。任务/数据集记录发起用户和执行工位，用于追踪“谁在什么设备/工位执行了什么操作”。
+
+### 3.3 Station Agent 入网与离线
+
+- Agent 首次启动不要求预置 `stationId` 或 Token。
+- 服务端按稳定硬件指纹匹配已有工位或创建新工位。
+- Agent 每约 5 秒发送心跳；超过约 15 秒无有效心跳，工位显示为离线。
+- IP、主机名、GPU 和负载是诊断信息，不作为工位主键。
+- Agent 本机只监听回环地址：`GET http://127.0.0.1:4174/status` 和 `POST /enroll-session`。
+- 浏览器无法访问 Agent 不阻塞登录，但未绑定的操作员不能创建需要 Agent 执行的任务。
+
+## 4. 系统架构与目录
+
+```text
+HTStation/
+├── apps/
+│   ├── api/                 # HTTP API、认证、任务、数据和存储适配器
+│   ├── web/                 # 浏览器页面、API 客户端和样式
+│   ├── station-agent/       # 工位心跳、任务领取、Runner、扫描和上传
+│   ├── launcher/            # 服务器版 Qt 启动器
+│   └── station-launcher/    # 工位版 Qt 启动器
+├── packages/                # 跨应用契约（如有）
+├── tests/                   # node:test 单元/API/Agent 测试
+├── docs/HTStation.md        # 本唯一综合文档
+├── README.md                # 快速启动和部署入口
+└── start.sh                 # 服务端 + Agent 一键启动
+```
+
+主要模块：
+
+- `apps/api/src/server.mjs`：服务启动入口。
+- `apps/api/src/api.mjs`：路由、认证入口和统一错误返回。
+- `apps/api/src/auth-service.mjs`：账户、角色、会话、挑战和会话工位。
+- `apps/api/src/job-service.mjs`：任务状态机、工位占用、数据集/Episode 元数据和回放模拟。
+- `apps/api/src/data-service.mjs`：文件扫描、上传、校验、归档和删除。
+- `apps/station-agent/src/agent.mjs`：Agent 入网、心跳、领取任务、事件和本机状态。
+- `apps/station-agent/src/robotwin-runner.mjs`：mock/真实 RoboTwin 执行器。
+- `apps/station-agent/src/uploader.mjs`：manifest 文件上传和登记。
+- `apps/web/src/app.js`：总览、采集中心、工位、数据资产、采集配置和账户管理页面。
+
+## 5. 核心业务流程
+
+### 5.1 采集任务
+
+采集任务使用结构化参数，不允许从前端传任意 Shell：
+
+```json
+{
+  "kind": "robotwin.collection",
+  "name": "抓取药瓶测试",
+  "stationId": "ST-01",
+  "spec": {
+    "collectionMode": "agent",
+    "taskName": "move_pillbottle_pad",
+    "taskConfig": "move_pillbottle_pad_panthera_single",
+    "gpuId": 0,
+    "episodeCount": 50
+  }
+}
+```
+
+流程：
+
+```text
+创建任务 → 校验任务/配置/GPU/工位 → 锁定工位
+→ Agent 主动领取 → 生成任务级配置 → 启动 RoboTwin
+→ 上报状态/进度 → 扫描 data、_traj_data、instructions、seed.txt
+→ 生成 manifest 和 SHA-256 → 上传并登记 Dataset/Episode
+→ ready / partial / failed
+```
+
+`agent` 模式由目标工位 Agent 执行；`manual` 模式由中心服务模拟处理，不要求 Agent 在线，但仍记录目标工位和操作人。同一工位在 `queued`、`preparing`、`running`、`stopping` 状态只能有一个活动任务。停止任务应优雅终止，不能删除已产生数据。
+
+真实 Runner 依赖工位本地配置的 RoboTwin 根目录、Python 解释器和暂存目录；默认保留 mock Runner，便于没有真实环境时测试。
+
+### 5.2 数据集、Episode 与采集人
+
+数据集状态主要包括 `collecting`、`ready`、`partial`、`failed`、`cancelled`。`ready` 只表示登记和 manifest 校验完成，不表示已标注或一定可用于训练。
+
+数据集最重要的来源字段：
+
+- `requestedBy` / `requestedByName`：发起任务的用户及显示名称，即页面“采集人”。
+- `stationId`：实际执行采集的工位。
+- `jobId`：关联采集任务。
+- `taskName` / `taskConfig`：RoboTwin 场景和配置。
+- manifest 文件数、总大小、Episode 数量和校验状态。
+
+Agent 上传若带 `jobId`，服务端从任务恢复采集人，不使用 `agent:ST-xx` 覆盖用户；无关联任务的浏览器上传才使用当前登录用户。这样能区分“谁发起采集”和“哪台工位执行”。
+
+上传流程：
+
+1. 数据先写入工位本地暂存目录，不在采集过程中实时写中心服务器。
+2. 采集完成后扫描允许的文件，排除 `.cache/`，生成 manifest。
+3. 文件上传到中心 `uploads/` 临时目录，逐文件校验大小和 SHA-256。
+4. 全部通过后原子移动到 `datasets/`，数据集和 Episode 才进入可用状态。
+5. ZIP 归档保留原目录结构，并排除 `.cache/`。
+
+### 5.3 工位删除、数据删除与历史保留
+
+- 活动任务占用的工位不能删除，服务端返回 `STATION_OCCUPIED`。
+- 没有历史任务/数据的工位可以物理删除。
+- 有历史任务、数据集或 Episode 的工位不会抹掉历史：执行安全停用并从当前可用工位列表隐藏。
+- 数据集删除会删除文件及其 Episode 元数据并记录审计；活动任务关联的数据集不能删除。
+- 当前删除是物理删除，不是可恢复回收站；误删保护和回收站属于后续治理能力。
+
+### 5.4 回放
+
+当前可以从 Episode 创建并停止 SAPIEN 回放任务，页面可显示模拟生命周期。真实 `replay_data.py`、Viewer 进程和依赖文件检查尚未接通，因此不能把当前功能描述成真实仿真回放。
+
+## 6. API 速查
+
+所有受保护接口使用服务端 `HttpOnly` Cookie；Agent 接口使用 `X-HTStation-Agent-Token`。错误统一为：
+
+```json
+{
+  "error": {
+    "code": "STATION_OCCUPIED",
+    "message": "工位 ST-01 正在执行任务 ...",
+    "details": { "activeJobId": "COL-..." }
+  }
+}
+```
+
+### 6.1 认证与用户
+
+```text
+POST /api/v1/auth/register
+POST /api/v1/auth/login
+GET  /api/v1/auth/me
+POST /api/v1/auth/logout
+POST /api/v1/auth/password
+GET  /api/v1/auth/registration-status
+POST /api/v1/auth/station-context/challenge
+POST /api/v1/auth/station-context/bind
+GET  /api/v1/auth/sessions                 # admin
+GET/POST /api/v1/auth/registration-requests[/:id]/review  # admin
+GET/POST/DELETE /api/v1/auth/users[/:id]...               # admin
+```
+
+### 6.2 工位、Agent 与系统资源
+
+```text
+GET    /api/v1/stations
+POST   /api/v1/stations/register             # admin
+POST   /api/v1/stations/:stationId/rename    # admin
+DELETE /api/v1/stations/:stationId           # admin
+POST   /api/v1/stations/:stationId/heartbeat # Agent
+POST   /api/v1/agent/enroll
+GET    /api/v1/agent/jobs/next
+POST   /api/v1/agent/jobs/:jobId/accept
+POST   /api/v1/agent/jobs/:jobId/events
+GET    /api/v1/system/storage
+GET    /api/v1/system/resources
+GET/PUT /api/v1/catalog/robotwin             # PUT 仅 admin
+```
+
+### 6.3 任务、数据和回放
+
+```text
+GET/POST /api/v1/jobs
+GET      /api/v1/jobs/:jobId
+POST     /api/v1/jobs/:jobId/stop
+POST     /api/v1/jobs/:jobId/events
+POST     /api/v1/uploads
+PUT      /api/v1/uploads/:uploadId/files/:relativePath
+POST     /api/v1/uploads/:uploadId/complete
+GET      /api/v1/datasets
+GET      /api/v1/datasets/:datasetId/files
+GET      /api/v1/datasets/:datasetId/files/:relativePath
+GET      /api/v1/datasets/:datasetId/archive
+DELETE   /api/v1/datasets/:datasetId
+GET      /api/v1/episodes
+DELETE   /api/v1/episodes/:episodeId
+POST     /api/v1/replays
+POST     /api/v1/replays/:jobId/stop
+```
+
+数据集查询支持 `stationId`、`status`、`q`、`jobId`、时间范围、排序和分页；Episode 查询支持 `datasetId`、`jobId`、`stationId`、`quality` 和分页。传入 `page`、`pageSize` 时返回 `{ items, total, page, pageSize }`，不传时保留兼容的数组响应。
+
+## 7. 存储、部署与运行
+
+### 7.1 数据目录
+
+默认运行目录为仓库根目录下的 `HTStationData/`，可用 `HTSTATION_DATA_ROOT` 覆盖：
+
+```text
+HTSTATION_DATA_ROOT/
+├── state.json       # JsonStore 平台元数据（开发模式）
+├── uploads/         # 上传临时文件
+├── datasets/        # 完成校验的数据集
+├── agent-staging/   # 工位侧暂存/Agent 任务目录
+└── logs/            # 运行日志（如启用）
+```
+
+未设置 `DATABASE_URL` 时使用 JsonStore；设置后使用 PostgreSQL。数据库保存用户、会话、注册申请、工位、任务、数据集、Episode、Artifact 和审计元数据，不保存大型 HDF5 二进制内容。迁移或换服务器时必须同时迁移数据库/状态和数据目录。
+
+### 7.2 一键启动
+
+先准备 `.env`（可从 `.env.example` 复制），真实 RoboTwin 至少需要：
+
+```text
+HTSTATION_ROBOTWIN_ROOT=/path/to/RoboTwin
+HTSTATION_ROBOTWIN_PYTHON=/path/to/python
+HTSTATION_AGENT_RUNNER=robotwin
+HTSTATION_EXECUTION_MODE=agent
+```
+
+启动服务端和本机 Agent：
+
+```bash
+./start.sh
+```
+
+开发模式也可分开启动：
+
+```bash
+npm install
+npm run dev
+npm run agent
+```
+
+默认 Web 地址：`http://127.0.0.1:4173`；Agent 状态地址：`http://127.0.0.1:4174/status`。局域网部署时，Agent 的 `HTSTATION_AGENT_SERVER_URL` 应填写服务器局域网地址，不要把远端工位误写成 `127.0.0.1`。
+
+### 7.3 Qt 启动器
+
+- `apps/launcher/`：服务器版，启动 API 和 Station Agent。
+- `apps/station-launcher/`：工位版，只启动本机 Agent 并打开中心服务网页。
+- `apps/*/build/` 中已有 Linux `.deb` 构建产物；构建环境需要 Qt 6.5+、Core/Widgets/Network 和 CMake。
+- 启动器只保存用户选择的目录和地址，不依赖固定仓库路径。`build/` 和 `.qtcreator/` 属于本机构建产物，不应提交。
+
+## 8. Web 页面和交互边界
+
+当前导航：
+
+- 数据采集平台：总览、采集中心、数据资产、轨迹回放入口。
+- 系统：工位管理、采集配置（管理员）、账户管理（管理员）。
+
+当前已按 stage1 规则移除左侧“平台设置”菜单；总览底部重复的“快捷入口”也已删除，后续操作直接从左侧导航进入。轨迹回放目前是基础预览/模拟任务入口，真实 Viewer 仍未完成。
+
+总览负责跨模块健康概览：在线工位、进行中任务、Episode、存储、异常和最近数据。采集中心负责创建/跟踪任务；数据资产负责筛选、详情、文件和归档；工位管理负责状态、资源、重命名和删除；账户管理负责注册审核、角色和会话。
+
+前端视觉基线以 `apps/web/src/styles.css` 和 `design-tokens.css` 的当前深色绿工作台为准：状态必须同时显示文字/图标和颜色；轮询不能覆盖正在编辑的表单、弹窗或选中文本；空、错、加载和无权限状态必须区分；ID、路径和 SHA-256 使用等宽字体。
+
+## 9. 安全、审计与数据一致性
+
+- 浏览器不接受任意 Shell、解释器、脚本路径或绝对文件路径；Runner 只使用已登记 adapter 和结构化参数。
+- Agent Token 只绑定稳定 `stationId`，服务端仅保存哈希，不在工位列表返回凭证。
+- 操作员的创建、停止、上报、回放均由服务端使用 `currentStationId` 再校验，不能依赖前端隐藏字段。
+- 账户停用立即撤销现有会话；修改角色会撤销旧会话；管理员不能删除自己或最后一个有效管理员。
+- 高风险操作（角色、停用、工位重命名/删除、数据集/Episode 删除）写入审计日志。
+- 服务端重启或 Agent 失联时，未确认完成的任务不能被假设为成功；已产生文件按 `partial`/失败路径处理。
+- 上传必须通过 manifest、文件大小和 SHA-256 校验后才能进入可用数据目录。
+
+## 10. 后续工作顺序
+
+建议按风险和收益推进：
+
+1. 真实 SAPIEN 回放依赖检查、Viewer 生命周期和停止异常处理。
+2. 上传断点续传、失败重试、Agent 断线事件缓存和任务恢复。
+3. 磁盘阈值、创建任务前空间检查、缓存/临时文件清理和可审计维护入口。
+4. 数据资产跨页批量操作、异步导出、文件/Episode 懒加载和质量摘要。
+5. PostgreSQL 生产迁移、备份、MinIO/S3/NAS 与生命周期策略。
+6. Project/Tag/标注任务/回收站等治理能力，只有在领域模型和权限规则明确后再实现。
+7. 企业身份系统、组织级数据权限和生产安全加固。
+
+## 11. 文档维护规则
+
+- `docs/HTStation.md` 是 `docs/` 下唯一综合文档，新增功能、接口或架构决策先更新这里。
+- `README.md` 只承担快速启动、账号和部署入口，不重复完整产品规划。
+- 根目录 `HTStation_plan.md` 按本次整理要求保留，但它是历史工作副本；与代码或本文件冲突时，以当前代码和本文件为准。
+- 不把 `HTStationData/`、真实账号、Agent Token、服务器路径和采集产物提交到 Git。
+- 每次涉及 API、认证、任务状态或数据契约的改动，都至少运行 `npm test`、`npm run check` 和 `git diff --check`。

@@ -26,6 +26,16 @@ const safeRelativePath = (value) => {
 
 const isPathWithin = (path, root) => path === root || path.startsWith(`${root}${sep}`);
 
+const resolveDatasetRequester = (snapshot, upload) => {
+  const job = snapshot.jobs?.find((item) => item.id === upload.jobId);
+  const requestedBy = job?.requestedBy || upload.requestedBy || null;
+  const requestedByName = job?.requestedByName
+    || snapshot.users?.find((user) => user.username === requestedBy)?.displayName
+    || upload.requestedByName
+    || null;
+  return { requestedBy, requestedByName };
+};
+
 const hashFile = async (filePath) => {
   const hash = createHash("sha256");
   let sizeBytes = 0;
@@ -88,7 +98,7 @@ export class DataService {
     return station ? { id: station.id } : null;
   }
 
-  async createUpload(input, requestedBy) {
+  async createUpload(input, requestedBy, requestedByName = null) {
     invariant(input && typeof input === "object" && !Array.isArray(input), 400, "INVALID_BODY", "上传请求必须是 JSON 对象");
     invariant(Array.isArray(input.manifest?.files) && input.manifest.files.length > 0, 400, "MANIFEST_REQUIRED", "必须提供待上传文件清单");
     const files = input.manifest.files.map((file) => ({
@@ -108,6 +118,7 @@ export class DataService {
       taskName: input.taskName || null,
       taskConfig: input.taskConfig || null,
       requestedBy,
+      requestedByName,
       status: "uploading",
       manifest: { ...input.manifest, files },
       createdAt: isoNow(),
@@ -164,13 +175,15 @@ export class DataService {
     await rename(staging, finalPath);
     const episodeNumbersForDataset = episodeNumbers(upload.manifest.files);
     const completedAt = isoNow();
+    const requester = resolveDatasetRequester(this.store.snapshot(), upload);
     const dataset = {
       id: upload.datasetId,
       jobId: upload.jobId || null,
       stationId: upload.stationId || null,
       name: upload.name,
       provider: "local",
-      requestedBy: upload.requestedBy,
+      requestedBy: requester.requestedBy,
+      requestedByName: requester.requestedByName,
       status: "ready",
       taskName: upload.taskName,
       taskConfig: upload.taskConfig,

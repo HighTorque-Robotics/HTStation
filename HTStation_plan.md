@@ -181,23 +181,22 @@ flowchart LR
 当前项目目录：
 
 ```text
-/home/sunteng/Documents/HTStation
+<repository-root>
 ```
 
 当前主要文件：
 
-- `server.mjs`：服务启动入口。
-- `server/app.mjs`：静态文件和 API 服务组合。
-- `server/api.mjs`：HTTP 路由和统一错误返回。
-- `server/auth-service.mjs`：个人账户、角色和服务端会话。
-- `server/job-service.mjs`：任务状态、工位占用和数据集逻辑。
-- `server/store.mjs`：本地 JSON 持久化。
-- `server/seed.mjs`：初始工位、RoboTwin 任务目录和默认状态。
-- `server/adapters/robotwin.mjs`：当前 RoboTwin/SAPIEN 模拟适配器。
-- `src/api.js`：前端 API 请求封装。
-- `src/app.js`：页面渲染、任务创建和状态刷新。
-- `tests/job-service.test.mjs`：任务和回放契约测试。
-- `tests/auth-station.test.mjs`：登录、角色、工位注册和心跳凭证测试。
+- `apps/api/src/server.mjs`：服务启动入口。
+- `apps/api/src/app.mjs`：静态文件和 API 服务组合。
+- `apps/api/src/api.mjs`：HTTP 路由和统一错误返回。
+- `apps/api/src/auth-service.mjs`：个人账户、角色和服务端会话。
+- `apps/api/src/job-service.mjs`：任务状态、工位占用和数据集逻辑。
+- `apps/api/src/store.mjs`：本地 JSON 持久化。
+- `apps/api/src/seed.mjs`：初始账户、任务目录和默认状态。
+- `apps/station-agent/src/robotwin-runner.mjs`：真实 RoboTwin 采集执行器，同时保留 mock runner。
+- `apps/web/src/api.js`：前端 API 请求封装。
+- `apps/web/src/app.js`：页面渲染、任务创建和状态刷新。
+- `tests/*.test.mjs`：任务、认证、Agent、数据和系统资源测试。
 - `docs/api.md`：当前接口说明。
 
 当前已经完成：
@@ -208,14 +207,17 @@ flowchart LR
 - `admin`、`operator`、`viewer` 三种基础角色。
 - 工位注册时签发独立 Agent Token，心跳按 Token 校验。
 - 工位列表和工位占用状态。
-- RoboTwin 采集任务的模拟生命周期。
-- 模拟轨迹生成和数据集元数据登记。
+- RoboTwin 采集任务的模拟和真实 Agent 执行生命周期。
+- 真实输出扫描、manifest、SHA-256 校验、上传和数据集/ Episode 元数据登记。
 - SAPIEN 回放任务的模拟生命周期。
 - 服务器数据根目录的真实磁盘空间读取。
 - 服务器 CPU、内存和 NVIDIA GPU 资源读取接口。
 - 前端每 2 秒从服务端轮询状态。
+- 平台总览页面：工位、任务、数据集、存储和异常概览，并提供快捷入口。
 - 工位管理页面：工位概览、列表、详情、当前任务和基础资源信息。
+- 工位管理页面：包含 Agent 自动登记状态提示、工位删除/停用管理。
 - 数据资产 Prototype 页面：数据集概览、状态筛选、关键词搜索、数据集详情和 Episode 列表。
+- 数据集和 Episode 查询支持服务端组合筛选与分页，数据集文件列表支持分页。
 - 数据资产列表显式展示采集人和采集工位。
 - 同一个工位只能运行一个活动任务。
 - 服务端重启后将未完成任务标记为中断失败。
@@ -223,40 +225,32 @@ flowchart LR
 
 当前尚未完成：
 
-- 真实启动 RoboTwin 进程。
-- Station Agent。
-- 真实 HDF5 和 `_traj_data` 扫描。
-- Agent 驱动的真实数据扫描、自动上传和任务结果关联。
-- 断点续传、异步上传和失败重试。
+- 高级采集参数编辑、断点续传、磁盘告警和完整失败重试。
+- 真实 SAPIEN 回放和 Viewer 管理。
 - 数据资产页面的高级文件管理、校验状态展示和批量操作。
 
-当前使用模拟适配器，不会启动真实 RoboTwin：
+真实 RoboTwin 执行器入口：
 
 ```text
-/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/collect_data.sh
-/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/script/replay_data.py
+<RoboTwin-root>/collect_data.sh
+<RoboTwin-root>/script/replay_data.py
 ```
 
 当前版本的明确限制：
 
-- 用户数据保存在本地 JSON 状态中，会话保存在服务端内存中；服务重启后需要重新登录。
+- 默认使用本地 JSON 状态，会话摘要持久化到状态文件；服务重启后可恢复未过期会话。
 - 账户是内网开发账号，尚未接入企业身份系统。
-- 工位管理页面已经完成，但工位 Agent 进程尚未实现；当前心跳接口用于后续 Agent 接入和接口验证。
-- 工位状态目前根据服务端登记状态、心跳更新和任务占用计算，自动心跳超时策略留到 Station Agent 阶段。
-- RoboTwin 和 SAPIEN 目前只走模拟适配器，页面不会启动真实仿真进程。
+- Station Agent 已支持自动登记、心跳、任务领取、真实 RoboTwin 执行、输出扫描和上传；断线缓存、断点续传和完整重试仍待补齐。
+- RoboTwin 默认可使用 mock runner；SAPIEN 当前仍为模拟回放，尚未启动真实 Viewer。
 
-当前开发配置固定为三个用户和三个仿真工位：
+当前开发配置默认初始化三个用户；工位由 Agent 首次登记或管理员注册后生成：
 
 | 类型 | 标识 | 说明 |
 | --- | --- | --- |
 | 用户 | `operator` | 采集操作员，可创建和停止任务 |
 | 用户 | `admin` | 平台管理员，可注册工位和执行操作 |
 | 用户 | `viewer` | 只读用户 |
-| 工位 | `ST-01` | 仿真工位 01，RTX 4090 |
-| 工位 | `ST-02` | 仿真工位 02，RTX 4090 |
-| 工位 | `ST-03` | 仿真工位 03，RTX 3090 |
-
-`ST-04` 摇操工位暂不加入当前开发状态，等 Panthera 摇操采集阶段再启用。
+| 工位 | 动态登记 | Agent 首次登录后按硬件指纹分配固定 ID |
 
 ## 5. 功能规划
 
@@ -310,14 +304,13 @@ error         工位代理异常
 
 工位代理每 5 秒发送一次心跳。服务端超过 15 秒未收到心跳时，将工位标记为离线或失联。
 
-这是 Station Agent 阶段的目标行为。当前基础版已经完成工位列表、工位详情、任务占用
-展示、工位注册接口和带 Token 的心跳接口；尚未运行真实 Agent，也尚未启用 15 秒超时
-自动离线判定。
+当前已实现 Station Agent 进程、工位自动登记、硬件指纹匹配、5 秒心跳、15 秒超时离线
+判定、任务领取、进程执行、事件上报和数据上传，支持 Agent 通过局域网地址连接中心服务。
 
 ### 5.3 仿真采集任务
 
-当前状态：任务创建、参数校验、工位占用、进度、停止和终态流转已经通过模拟适配器验证；
-真实进程启动、日志读取和文件扫描尚未接入。
+当前状态：任务创建、参数校验、工位占用、进度、停止和终态流转已通过模拟和真实 Agent
+执行器验证；真实 RoboTwin 进程启动、输出扫描、manifest 校验和上传登记已接入。
 
 创建任务的核心参数：
 
@@ -376,7 +369,7 @@ SIGKILL（最后手段）
 已确认 RoboTwin 采集入口：
 
 ```text
-/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/collect_data.sh
+<RoboTwin-root>/collect_data.sh
 ```
 
 脚本的主要参数是：
@@ -447,7 +440,7 @@ Episode 需要记录：
 真实回放入口：
 
 ```text
-/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/script/replay_data.py
+<RoboTwin-root>/script/replay_data.py
 ```
 
 回放前必须校验：
@@ -541,7 +534,7 @@ HTSTATION_DATA_ROOT=/data/htstation
 开发初期如果没有独立数据盘，可以暂时使用仓库根目录下的：
 
 ```text
-/home/sunteng/Desktop/HTStation/HTStationData
+<data-root>
 ```
 
 其中 `state.json` 保存平台元数据，上传文件、数据集和归档也统一放在该数据根目录下。如果后续挂载独立数据盘，只需将 `HTSTATION_DATA_ROOT` 指向挂载点。
@@ -670,6 +663,7 @@ GET /api/v1/system/resources
 | 已实现 | `GET` | `/api/v1/stations` | 查询工位列表、状态、能力和当前任务 |
 | 规划 | `GET` | `/api/v1/stations/:stationId` | 查询单个工位详情 |
 | 已实现 | `POST` | `/api/v1/stations/register` | 管理员注册工位并签发 Agent Token |
+| 已实现 | `POST` | `/api/v1/stations/:stationId/rename` | 管理员修改工位显示名称，固定 ID 不变 |
 | 已实现 | `POST` | `/api/v1/stations/:stationId/heartbeat` | 工位 Agent 上报状态和资源 |
 
 ### 8.3 身份
@@ -705,6 +699,10 @@ GET  /api/v1/datasets/:datasetId/episodes
 GET  /api/v1/episodes/:episodeId
 POST /api/v1/datasets/:datasetId/import
 ```
+
+数据集查询支持状态、工位、关键词、任务、时间范围、排序和分页；Episode 查询支持
+数据集、任务、工位、质量和分页。未传分页参数时保持数组响应，传入 `page` 与 `pageSize`
+时返回 `{ items, total, page, pageSize }`。
 
 ### 8.6 文件
 
@@ -808,14 +806,12 @@ POST /api/v1/replays/:jobId/stop
 
 ### 当前执行顺序
 
-为了先稳定平台地基，当前不提前接入真实 RoboTwin 或 Station Agent，按以下顺序推进：
+基础平台、Station Agent、真实 RoboTwin 采集和数据上传闭环已完成，后续按以下顺序推进：
 
-1. 数据资产基础页面：数据集、Episode、文件状态和元数据详情。
-2. 采集中心基础流程：任务配置、进度、停止、异常和跨用户同步。
-3. 轨迹回放基础页面：轨迹选择、模拟回放任务和状态展示。
-4. Station Agent：工位注册、心跳、资源上报和任务生命周期。
-5. 真实 RoboTwin/SAPIEN 适配器：只替换执行层，不改变上层数据协议。
-6. Panthera 摇操采集、真实文件上传和云端存储。
+1. 高级采集参数编辑：相机、随机化、数据模态和 YAML 预设管理。
+2. 真实 SAPIEN 回放和 Viewer 管理。
+3. 断点续传、失败重试、磁盘告警和多工位稳定性。
+4. Panthera 摇操采集、云端存储和企业身份系统。
 
 ### M0：接口和方案冻结（基础版已完成）
 
@@ -841,24 +837,22 @@ POST /api/v1/replays/:jobId/stop
 - [ ] 增加磁盘告警和禁止创建任务规则。
 - [ ] 增加工位级资源上报和历史趋势。
 
-### M2：Station Agent（接口已预留，尚未开始实现进程）
+### M2：Station Agent（已完成基础能力）
 
-- [x] 工位注册 API。
-- [x] 带 Agent Token 的心跳 API。
-- [ ] 独立 Agent 进程。
-- [ ] 资源上报客户端。
-- [ ] 任务领取。
-- [ ] 进程生命周期管理。
-- [ ] 日志和事件上报。
+- [x] 工位自动登记和硬件指纹匹配。
+- [x] 独立 Agent 进程、Agent Token 和心跳。
+- [x] 资源上报、任务领取和进程生命周期管理。
+- [x] 日志/事件上报和数据上传。
+- [ ] 断线事件缓存、断点续传和完整重试。
 
-### M3：接通真实 RoboTwin 采集
+### M3：接通真实 RoboTwin 采集（已完成基础闭环）
 
-- 校验真实环境和 Python 解释器。
-- 生成任务级临时配置。
-- 设置 `episode_num` 和 `save_path`。
-- 启动 `collect_data.sh` 或等效 Python 入口。
-- 扫描 HDF5 和 `_traj_data`。
-- 处理正常完成、用户停止和异常退出。
+- [x] 校验真实环境和 Python 解释器。
+- [x] 生成任务级临时配置并设置 `episode_num`、`save_path`。
+- [x] 启动 `script/collect_data.py` 或等效 Python 入口。
+- [x] 扫描 HDF5、`_traj_data`、`instructions` 和 `seed.txt`。
+- [x] 处理正常完成、用户停止和异常退出。
+- [ ] 高级参数编辑和完整重试控制。
 
 ### M4：数据上传和管理
 
@@ -872,8 +866,8 @@ POST /api/v1/replays/:jobId/stop
 - [x] 数据集页面展示采集人、采集工位、任务、场景、轨迹数量、大小和存储后端。
 - [ ] 异步上传。
 - [ ] 断点续传和失败重试。
-- [ ] Station Agent 自动扫描和上传真实采集结果。
-- [ ] 真实采集结果关联到任务、Episode 和数据集。
+- [x] Station Agent 自动扫描和上传真实采集结果。
+- [x] 真实采集结果关联到任务、Episode 和数据集。
 - [ ] 数据集详情页的高级文件操作和校验状态管理。
 
 ### M5：SAPIEN 回放
@@ -983,8 +977,7 @@ POST /api/v1/replays/:jobId/stop
 - SAPIEN 回放前可以检查依赖文件。
 - 不允许通过页面执行任意 Shell 命令。
 
-其中真实 RoboTwin 启动、Episode 文件扫描、文件校验、跨机器 Agent 通信和 SAPIEN
-真实回放尚未完成，不能将当前模拟适配器验证结果视为真实采集验收结果。
+其中真实 SAPIEN 回放、Viewer 管理、高级参数编辑、断点续传和生产级身份安全尚未完成。
 
 ## 14. 主要风险和决策
 

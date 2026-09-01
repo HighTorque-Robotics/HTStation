@@ -18,3 +18,9 @@ node_modules/
 Thumbs.db
 .vscode/
 .idea/
+
+# Qt launcher build output and IDE metadata
+apps/launcher/build/
+apps/launcher/.qtcreator/
+apps/station-launcher/build/
+apps/station-launcher/.qtcreator/

@@ -95,7 +95,7 @@ const routeNotFound = () => {
 
 export const requireJobStationAccess = (user, job) => {
   if (user.role !== "operator") return;
-  const stationId = user.currentStationId || user.assignedStationId;
+  const stationId = user.currentStationId;
   invariant(stationId, 403, "STATION_NOT_BOUND", "当前操作员尚未匹配工位");
   invariant(
     job.stationId === stationId,
@@ -322,7 +322,11 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
         } else {
           invariant(body.stationId === agentStation.id, 403, "STATION_BINDING_MISMATCH", "Agent 只能为自身工位创建上传会话");
         }
-        const upload = await storage.createUpload(body, user?.username || `agent:${agentStation.id}`);
+        const upload = await storage.createUpload(
+          body,
+          user?.username || `agent:${agentStation.id}`,
+          user?.displayName || null,
+        );
         sendJson(response, 201, { data: upload });
         return true;
       }
@@ -365,7 +369,14 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
 
     if (resource === "datasets" && request.method === "GET" && segments[3] && segments[4] === "files") {
       if (segments.length === 5) {
-        sendJson(response, 200, { data: storage.listDatasetFiles(segments[3]) });
+        const files = storage.listDatasetFiles(segments[3]);
+        const page = Number(url.searchParams.get("page"));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get("pageSize")) || 50));
+        if (Number.isInteger(page) && page > 0) {
+          sendJson(response, 200, { data: { items: files.slice((page - 1) * pageSize, page * pageSize), total: files.length, page, pageSize } });
+        } else {
+          sendJson(response, 200, { data: files });
+        }
         return true;
       }
       await sendFile(response, storage.datasetFilePath(segments[3], segments.slice(5).join("/")));
@@ -389,11 +400,11 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
         const body = await readJson(request);
         invariant(body.kind === "robotwin.collection", 400, "UNSUPPORTED_JOB_KIND", "当前只支持 robotwin.collection 任务");
         if (user.role === "operator") {
-          const stationId = user.currentStationId || user.assignedStationId;
+          const stationId = user.currentStationId;
           invariant(stationId, 403, "STATION_NOT_BOUND", "当前操作员尚未匹配工位");
           invariant(body.stationId === stationId, 403, "STATION_BINDING_MISMATCH", `普通操作员只能在当前工位 ${stationId} 上创建任务`);
         }
-        const job = await service.createCollection(body, user.username);
+        const job = await service.createCollection(body, user.username, user.displayName);
         sendJson(response, 202, { data: job });
         return true;
       }
@@ -423,13 +434,13 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     }
 
     if (request.method === "GET" && resource === "datasets" && segments.length === 3) {
-      const filters = queryFilters(url, ["stationId", "status"]);
+      const filters = queryFilters(url, ["stationId", "status", "q", "jobId", "from", "to", "page", "pageSize", "sort", "order"]);
       sendJson(response, 200, { data: service.listDatasets(filters) });
       return true;
     }
 
     if (request.method === "GET" && resource === "episodes" && segments.length === 3) {
-      const filters = queryFilters(url, ["datasetId", "jobId", "stationId"]);
+      const filters = queryFilters(url, ["datasetId", "jobId", "stationId", "quality", "page", "pageSize"]);
       sendJson(response, 200, { data: service.listEpisodes(filters) });
       return true;
     }
@@ -438,11 +449,11 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       auth.requireRole(user, ["admin", "operator"]);
       const body = await readJson(request);
       if (user.role === "operator") {
-        const stationId = user.currentStationId || user.assignedStationId;
+        const stationId = user.currentStationId;
         invariant(stationId, 403, "STATION_NOT_BOUND", "当前操作员尚未匹配工位");
         invariant(body.stationId === stationId, 403, "STATION_BINDING_MISMATCH", `普通操作员只能在当前工位 ${stationId} 上回放`);
       }
-      const replay = await service.createReplay(body, user.username);
+      const replay = await service.createReplay(body, user.username, user.displayName);
       sendJson(response, 202, { data: replay });
       return true;
     }

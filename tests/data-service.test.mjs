@@ -42,7 +42,12 @@ test("上传、校验、登记和读取完整数据集文件", async () => {
     await writeFile(join(source, "video", "episode0.mp4"), "video-data");
     await writeFile(join(source, "scene_info.json"), "{\"scene\":\"test\"}");
 
-    const store = await new JsonStore(join(root, "state.json"), () => ({ version: 1, datasets: [], episodes: [] })).init();
+    const store = await new JsonStore(join(root, "state.json"), () => ({
+      version: 1,
+      datasets: [],
+      episodes: [],
+      jobs: [{ id: "COL-UPLOAD-TEST", requestedBy: "admin", requestedByName: "平台管理员" }],
+    })).init();
     const storage = new DataService({ store, dataRoot });
     const manifest = await scanDatasetDirectory(source);
     const upload = await storage.createUpload({
@@ -51,7 +56,7 @@ test("上传、校验、登记和读取完整数据集文件", async () => {
       stationId: "ST-01",
       name: "上传测试数据集",
       manifest,
-    }, "admin");
+    }, "agent:ST-01");
 
     for (const file of manifest.files) {
       const content = await readFile(join(source, file.path));
@@ -60,6 +65,8 @@ test("上传、校验、登记和读取完整数据集文件", async () => {
     const dataset = await storage.completeUpload(upload.id);
     assert.equal(dataset.status, "ready");
     assert.equal(dataset.jobId, "COL-UPLOAD-TEST");
+    assert.equal(dataset.requestedBy, "admin");
+    assert.equal(dataset.requestedByName, "平台管理员");
     assert.equal(dataset.episodeCount, 1);
     assert.equal(store.snapshot().episodes[0].jobId, "COL-UPLOAD-TEST");
     assert.equal(storage.listDatasetFiles(dataset.id).length, 3);

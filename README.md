@@ -17,8 +17,8 @@ npm run check
 
 ## 账号和注册
 
-- `admin / htstation-admin`：开发管理员，可审核注册申请和登记工位。
-- `operator / htstation`：开发操作员，默认不绑定工位，需管理员审核/绑定后创建任务。
+- `admin / htstation-admin`：开发管理员，可审核注册申请和管理工位。
+- `operator / htstation`：开发操作员，账号不绑定固定工位；需在有 Station Agent 的工位电脑登录并完成会话匹配后创建任务。
 - `viewer / htstation-viewer`：开发只读账户。
 
 正式环境应设置 PostgreSQL、关闭示例密码，并通过安全的管理员初始化流程创建首个管理员。普通用户可以在登录页提交注册申请，管理员在“账户管理”中审核。
@@ -28,10 +28,11 @@ npm run check
 未配置 `DATABASE_URL` 时使用 JsonStore，适合本地测试；配置后使用 PostgreSQL：
 
 ```bash
-DATABASE_URL=postgresql://htstation:password@127.0.0.1:5432/htstation HTSTATION_DATA_ROOT=/srv/htstation-data npm run dev
+DATABASE_URL=postgresql://htstation:password@127.0.0.1:5432/htstation \
+HTSTATION_DATA_ROOT=/path/to/htstation-data npm run dev
 ```
 
-PostgreSQL Store 会创建 `users`、`sessions`、`registration_requests`、`user_station_bindings`、`audit_logs` 和平台状态表。账号密码使用 scrypt 摘要，会话保存摘要并可跨服务重启恢复。
+PostgreSQL Store 会创建 `users`、`sessions`、`registration_requests`、`audit_logs` 和平台状态表。账号密码使用 scrypt 摘要，会话保存摘要并可跨服务重启恢复；工位绑定只保存在登录会话中。
 
 ## Station Agent
 
@@ -50,9 +51,9 @@ npm run agent
 
 ```bash
 HTSTATION_AGENT_RUNNER=robotwin \
-HTSTATION_ROBOTWIN_ROOT=/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin \
-HTSTATION_ROBOTWIN_PYTHON=/home/sunteng/.conda/envs/RoboTwin/bin/python \
-HTSTATION_AGENT_DATA_ROOT=/home/sunteng/Desktop/HTStation/HTStationData/agent-staging \
+HTSTATION_ROBOTWIN_ROOT=/path/to/RoboTwin \
+HTSTATION_ROBOTWIN_PYTHON=/path/to/python \
+HTSTATION_AGENT_DATA_ROOT=/path/to/HTStationData/agent-staging \
 npm run agent
 ```
 
@@ -74,6 +75,42 @@ npm run start:robotwin
 ```
 
 脚本会读取本机 `.env`，默认使用仓库下的 `HTStationData` 持久化目录；按 `Ctrl+C` 会同时停止服务端和 Agent。`.env` 已被 Git 忽略，不会把本机路径提交到仓库。
+
+## Qt 启动器
+
+Qt 启动器分为服务器版和工位版：`apps/launcher/` 的服务器版启动 API 与 Station Agent；`apps/station-launcher/` 的工位版只启动本机 Station Agent，并打开配置的中心服务网页。两个启动器都只保存用户选择的目录，不依赖固定的仓库路径。
+
+普通使用者不需要安装 Qt 编译环境。Linux amd64 用户可以从 GitHub Releases 下载对应的
+`htstation-launcher-版本号-Linux.deb`，然后执行：
+
+```bash
+sudo apt install ./htstation-launcher-0.1.0-Linux.deb
+```
+
+该安装包已包含 Qt 运行库和平台插件；安装后仍需准备 Node.js、npm，并在 HTStation 根目录执行
+`npm install`。启动器中选择包含 `package.json`、`apps/api` 和 `apps/station-agent` 的 HTStation 根目录，配置 Agent 服务地址和 Runner，然后点击“启动服务”。
+
+维护者需要 Qt 6.5+（Core、Widgets、Network）和 CMake 才能从源码构建。在仓库根目录执行：
+
+```bash
+cmake -S apps/launcher -B apps/launcher/build -DCMAKE_BUILD_TYPE=Release
+cmake --build apps/launcher/build
+cd apps/launcher/build
+cpack -G DEB
+```
+
+工位版构建命令如下：
+
+```bash
+cmake -S apps/station-launcher -B apps/station-launcher/build -DCMAKE_BUILD_TYPE=Release
+cmake --build apps/station-launcher/build
+cd apps/station-launcher/build
+cpack -G DEB
+```
+
+服务器版和工位版生成的 `.deb` 都位于对应的 `build/` 目录，可作为 GitHub Release 附件上传。工位版启动器中应将“中心服务地址”配置为服务器地址，而不是本机 API 地址。
+
+不要提交两个启动器的 `build/` 或 `.qtcreator/` 目录，这些目录属于本机编译产物和 IDE 配置。
 
 ## Docker Compose
 

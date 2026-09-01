@@ -82,11 +82,20 @@ export const api = {
   getCatalog: () => request("/catalog/robotwin"),
   updateCatalog: (body) => request("/catalog/robotwin", json("PUT", body)),
   getJobs: () => request("/jobs"),
-  getDatasets: () => request("/datasets"),
-  getEpisodes: () => request("/episodes"),
+  getDatasets: (params = {}) => {
+    const query = new URLSearchParams(params).toString();
+    return request(`/datasets${query ? `?${query}` : ""}`);
+  },
+  getEpisodes: (params = {}) => {
+    const query = new URLSearchParams(params).toString();
+    return request(`/episodes${query ? `?${query}` : ""}`);
+  },
   deleteDataset: (datasetId) => request(`/datasets/${encodeURIComponent(datasetId)}`, { method: "DELETE" }),
   deleteEpisode: (episodeId) => request(`/episodes/${encodeURIComponent(episodeId)}`, { method: "DELETE" }),
-  getDatasetFiles: (datasetId) => request(`/datasets/${encodeURIComponent(datasetId)}/files`),
+  getDatasetFiles: (datasetId, params = {}) => {
+    const query = new URLSearchParams(params).toString();
+    return request(`/datasets/${encodeURIComponent(datasetId)}/files${query ? `?${query}` : ""}`);
+  },
   getDatasetArchiveUrl: (datasetId) => `/api/v1/datasets/${encodeURIComponent(datasetId)}/archive`,
   getUpload: (uploadId) => request(`/uploads/${encodeURIComponent(uploadId)}`),
   createUpload: (body) => request("/uploads", json("POST", body)),

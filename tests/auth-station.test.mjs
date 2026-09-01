@@ -87,6 +87,37 @@ test("管理员审核注册申请时可以创建新的管理员账户", async ()
   assert.equal(auth.listUsers().filter((user) => user.role === "admin").length, 2);
 }));
 
+test("操作员账号不保存固定工位，工位只属于登录会话", async () => withStation(async ({ auth }) => {
+  const admin = (await auth.login("admin", "htstation-admin")).user;
+  const registration = await auth.register({
+    username: "sessionoperator",
+    displayName: "会话操作员",
+    password: "password1",
+    confirmPassword: "password1",
+  });
+  const approved = await auth.reviewRegistration(registration.requestId, {
+    decision: "approve",
+    role: "operator",
+    assignedStationId: "ST-01",
+  }, admin.username);
+  assert.equal(approved.user.assignedStationId, null);
+
+  const updated = await auth.updateUserRole(approved.user.id, {
+    role: "operator",
+    assignedStationId: "ST-02",
+  }, admin.id, admin.username);
+  assert.equal(updated.assignedStationId, null);
+  assert.equal(auth.listUsers().find((user) => user.username === "sessionoperator").assignedStationId, null);
+
+  const session = await auth.login("sessionoperator", "password1");
+  const user = auth.requireUser(session.token);
+  assert.equal(user.currentStationId, null);
+  assert.throws(
+    () => requireJobStationAccess({ ...user, assignedStationId: "ST-01" }, { stationId: "ST-01" }),
+    (error) => error.code === "STATION_NOT_BOUND" && error.status === 403,
+  );
+}));
+
 test("管理员可以修改和删除其他用户，但不能删除自己或最后一个管理员", async () => withStation(async ({ auth }) => {
   const admin = (await auth.login("admin", "htstation-admin")).user;
   const registration = await auth.register({
@@ -111,14 +142,14 @@ test("管理员可以修改和删除其他用户，但不能删除自己或最�
   );
 }));
 
-test("普通操作员只能停止和上报绑定工位上的任务", async () => withStation(async ({ auth }) => {
-  const operator = { ...(await auth.login("operator", "htstation")).user, assignedStationId: "ST-01" };
+test("普通操作员只能停止和上报当前会话工位上的任务", async () => withStation(async ({ auth }) => {
+  const operator = { ...(await auth.login("operator", "htstation")).user, currentStationId: "ST-01" };
   assert.doesNotThrow(() => requireJobStationAccess(operator, { stationId: "ST-01" }));
   assert.throws(
     () => requireJobStationAccess(operator, { stationId: "ST-02" }),
     (error) => error.code === "STATION_BINDING_MISMATCH" && error.status === 403,
   );
-  assert.doesNotThrow(() => requireJobStationAccess({ ...operator, role: "admin", assignedStationId: null }, { stationId: "ST-02" }));
+  assert.doesNotThrow(() => requireJobStationAccess({ ...operator, role: "admin" }, { stationId: "ST-02" }));
 }));
 
 test("工位以固定 ID 和独立 Agent Token 注册并发送心跳", async () => withStation(async ({ service }) => {
