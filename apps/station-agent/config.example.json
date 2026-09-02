@@ -6,5 +6,8 @@
   "jobPollIntervalMs": 1000,
   "mockEpisodeMs": 100,
   "enableJobPolling": true,
-  "capabilities": ["robotwin.collection", "robotwin.replay"]
+  "capabilities": ["robotwin.collection", "robotwin.replay"],
+  "uploadChunkSizeBytes": 8388608,
+  "uploadMaxRetries": 5,
+  "uploadRetryBaseMs": 1000
 }

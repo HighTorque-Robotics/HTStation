@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { DataService, scanDatasetDirectory } from "../apps/api/src/data-service.mjs";
 import { JsonStore } from "../apps/api/src/store.mjs";
@@ -80,6 +81,34 @@ test("上传、校验、登记和读取完整数据集文件", async () => {
   }
 });
 
+test("未指定 datasetId 时重复 clientKey 会复用上传会话，并拒绝清单冲突", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-upload-idempotency-"));
+  try {
+    const store = await new JsonStore(join(root, "state.json"), () => ({ version: 1, uploads: [], datasets: [], episodes: [] })).init();
+    const storage = new DataService({ store, dataRoot: join(root, "server-data") });
+    const manifest = { sourceName: "idempotent", files: [{ path: "payload.bin", sizeBytes: 3, sha256: "" }] };
+    const first = await storage.createUpload({ stationId: "ST-01", clientKey: "browser-retry", manifest }, "operator");
+    const retry = await storage.createUpload({ stationId: "ST-01", clientKey: "browser-retry", manifest }, "operator");
+    assert.equal(retry.id, first.id);
+    assert.equal(retry.datasetId, first.datasetId);
+    assert.equal(store.snapshot().uploads.length, 1);
+    await storage.writeUploadFile(first.id, "payload.bin", Readable.from("abc"));
+    const retryAfterChecksumUpdate = await storage.createUpload({ stationId: "ST-01", clientKey: "browser-retry", manifest }, "operator");
+    assert.equal(retryAfterChecksumUpdate.id, first.id);
+    await assert.rejects(
+      () => storage.createUpload({
+        stationId: "ST-01",
+        clientKey: "browser-retry",
+        manifest: { ...manifest, files: [{ path: "payload.bin", sizeBytes: 4, sha256: "" }] },
+      }, "operator"),
+      (error) => error.code === "UPLOAD_IDEMPOTENCY_CONFLICT",
+    );
+    assert.equal(store.snapshot().uploads.length, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("数据集和轨迹可以删除并保留删除审计", async () => {
   const root = await mkdtemp(join(tmpdir(), "htstation-delete-data-"));
   try {
@@ -98,6 +127,57 @@ test("数据集和轨迹可以删除并保留删除审计", async () => {
     await storage.deleteDataset("DS-DELETE", "admin");
     assert.equal(store.snapshot().datasets.length, 0);
     assert.equal(store.snapshot().auditLogs.length, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("分片上传支持断点查询和重复分片幂等", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-chunk-upload-"));
+  try {
+    const store = await new JsonStore(join(root, "state.json"), () => ({ version: 1, datasets: [], episodes: [], jobs: [] })).init();
+    const storage = new DataService({ store, dataRoot: join(root, "server-data") });
+    const content = Buffer.from("abcdefghij");
+    const manifest = {
+      sourceName: "chunked",
+      totalBytes: content.length,
+      episodeNumbers: [],
+      files: [{ path: "payload.bin", sizeBytes: content.length, sha256: createHash("sha256").update(content).digest("hex") }],
+    };
+    const upload = await storage.createUpload({ datasetId: "DS-CHUNK", stationId: "ST-01", name: "分片测试", manifest }, "agent:ST-01");
+    const first = content.subarray(0, 4);
+    const firstResult = await storage.writeUploadChunk(upload.id, "payload.bin", Readable.from(first), {
+      start: 0,
+      end: 3,
+      total: content.length,
+      chunkSha256: createHash("sha256").update(first).digest("hex"),
+    });
+    assert.deepEqual(firstResult, { path: "payload.bin", uploadedBytes: 4, sizeBytes: content.length, sha256: manifest.files[0].sha256, complete: false });
+
+    const duplicate = await storage.writeUploadChunk(upload.id, "payload.bin", Readable.from(first), {
+      start: 0,
+      end: 3,
+      total: content.length,
+      chunkSha256: createHash("sha256").update(first).digest("hex"),
+    });
+    assert.equal(duplicate.uploadedBytes, 4);
+    assert.equal(duplicate.complete, false);
+
+    const progress = await storage.getUploadProgress(upload.id);
+    assert.equal(progress.progress.uploadedBytes, 4);
+    assert.equal(progress.progress.percent, 40);
+
+    const rest = content.subarray(4);
+    const finalResult = await storage.writeUploadChunk(upload.id, "payload.bin", Readable.from(rest), {
+      start: 4,
+      end: 9,
+      total: content.length,
+      chunkSha256: createHash("sha256").update(rest).digest("hex"),
+    });
+    assert.equal(finalResult.complete, true);
+    const dataset = await storage.completeUpload(upload.id);
+    assert.equal(dataset.status, "ready");
+    assert.equal((await storage.getUploadProgress(upload.id)).progress.percent, 100);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -125,6 +205,27 @@ test("迁移前旧数据根目录中的数据集也可以删除", async () => {
     assert.deepEqual(result, { datasetId: "DS-LEGACY", deleted: true });
     assert.equal(store.snapshot().datasets.length, 0);
     await assert.rejects(() => readFile(join(legacyDatasetRoot, "scene_info.json")));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("取消未完成上传会清理临时目录和会话记录", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-cancel-upload-"));
+  try {
+    const store = await new JsonStore(join(root, "state.json"), () => ({ version: 1, uploads: [], datasets: [], episodes: [] })).init();
+    const storage = new DataService({ store, dataRoot: join(root, "server-data") });
+    const upload = await storage.createUpload({
+      datasetId: "DS-CANCEL",
+      stationId: "ST-01",
+      name: "取消测试",
+      manifest: { sourceName: "cancel", files: [{ path: "payload.bin", sizeBytes: 3, sha256: "" }] },
+    }, "operator");
+    await storage.writeUploadChunk(upload.id, "payload.bin", Readable.from("abc"), { start: 0, end: 2, total: 3 });
+    const result = await storage.deleteUpload(upload.id, "operator");
+    assert.deepEqual(result, { uploadId: upload.id, cancelled: true });
+    assert.equal(store.snapshot().uploads.length, 0);
+    await assert.rejects(() => storage.getUploadProgress(upload.id), (error) => error.code === "UPLOAD_NOT_FOUND");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

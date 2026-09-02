@@ -97,14 +97,26 @@ export const api = {
     return request(`/datasets/${encodeURIComponent(datasetId)}/files${query ? `?${query}` : ""}`);
   },
   getDatasetArchiveUrl: (datasetId) => `/api/v1/datasets/${encodeURIComponent(datasetId)}/archive`,
-  getUpload: (uploadId) => request(`/uploads/${encodeURIComponent(uploadId)}`),
-  createUpload: (body) => request("/uploads", json("POST", body)),
-  uploadFile: (uploadId, relativePath, body) => request(`/uploads/${encodeURIComponent(uploadId)}/files/${encodeURIComponent(relativePath)}`, {
+  getUpload: (uploadId, { signal } = {}) => request(`/uploads/${encodeURIComponent(uploadId)}`, { signal }),
+  createUpload: (body, { signal } = {}) => request("/uploads", { ...json("POST", body), signal }),
+  deleteUpload: (uploadId, { signal } = {}) => request(`/uploads/${encodeURIComponent(uploadId)}`, { method: "DELETE", signal }),
+  uploadFile: (uploadId, relativePath, body, { signal } = {}) => request(`/uploads/${encodeURIComponent(uploadId)}/files/${encodeURIComponent(relativePath)}`, {
     method: "PUT",
     body,
+    signal,
     headers: { "Content-Type": "application/octet-stream" },
   }),
-  completeUpload: (uploadId) => request(`/uploads/${encodeURIComponent(uploadId)}/complete`, { method: "POST" }),
+  uploadChunk: (uploadId, relativePath, body, { start, end, total, chunkSha256 = null, signal } = {}) => request(`/uploads/${encodeURIComponent(uploadId)}/files/${encodeURIComponent(relativePath)}`, {
+    method: "PUT",
+    body,
+    signal,
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "Content-Range": `bytes ${start}-${end}/${total}`,
+      ...(chunkSha256 ? { "X-HTStation-Chunk-Sha256": chunkSha256 } : {}),
+    },
+  }),
+  completeUpload: (uploadId, { signal } = {}) => request(`/uploads/${encodeURIComponent(uploadId)}/complete`, { method: "POST", signal }),
   createCollection: (body) => request("/jobs", json("POST", { kind: "robotwin.collection", ...body })),
   stopJob: (jobId) => request(`/jobs/${encodeURIComponent(jobId)}/stop`, { method: "POST" }),
   createReplay: (body) => request("/replays", json("POST", body)),

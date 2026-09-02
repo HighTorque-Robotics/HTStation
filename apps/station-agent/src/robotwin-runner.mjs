@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { scanDatasetDirectory } from "../../api/src/data-service.mjs";
-import { uploadDatasetDirectory } from "./uploader.mjs";
+import { removeUploadState, uploadDatasetDirectory } from "./uploader.mjs";
 
 const wrapperPath = fileURLToPath(new URL("./robotwin_collect.py", import.meta.url));
 const safePathSegment = (value, label) => {
@@ -142,7 +142,7 @@ export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDi
     }
 
     const manifest = await validateOutput(datasetRoot, target, scan);
-    await reportProgress({ type: "progress.updated", completed: target, target, message: "RoboTwin 采集完成，开始上传文件" });
+    await reportProgress({ status: "uploading", type: "upload.started", completed: target, target, message: "RoboTwin 采集完成，开始上传文件" });
     if (stopRequested) throw Object.assign(new Error("任务已停止，保留本地未上传的采集结果"), { code: "JOB_CANCELLED" });
     await upload({
       serverUrl: config.serverUrl,
@@ -155,11 +155,17 @@ export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDi
       taskConfig,
       directory: datasetRoot,
       fetchImpl: config.fetchImpl || fetch,
+      statePath: join(jobRoot, "upload-state.json"),
+      chunkSizeBytes: config.uploadChunkSizeBytes,
+      maxRetries: config.uploadMaxRetries,
+      retryBaseMs: config.uploadRetryBaseMs,
+      onProgress: (event) => reportProgress(event),
     });
     await report(job.id, {
       status: "completed",
       message: `真实 RoboTwin 采集和上传已完成（${manifest.files.length} 个文件）`,
     });
+    await removeUploadState(join(jobRoot, "upload-state.json"));
   } catch (error) {
     await reportFailure(report, job, error);
     throw error;

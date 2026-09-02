@@ -2,12 +2,14 @@ import { randomUUID } from "node:crypto";
 import { invariant } from "./errors.mjs";
 import { createAgentToken, hashAgentToken } from "./auth-service.mjs";
 
-export const activeJobStatuses = new Set(["queued", "preparing", "running", "stopping"]);
+export const activeJobStatuses = new Set(["queued", "preparing", "running", "uploading", "stopping"]);
+const stoppableJobStatuses = new Set(["queued", "preparing", "running", "stopping"]);
 
 const allowedTransitions = {
   queued: new Set(["preparing", "running", "stopping", "cancelled", "failed"]),
   preparing: new Set(["running", "stopping", "cancelled", "failed"]),
-  running: new Set(["stopping", "completed", "cancelled", "failed"]),
+  running: new Set(["uploading", "stopping", "completed", "cancelled", "failed"]),
+  uploading: new Set(["stopping", "completed", "cancelled", "failed"]),
   stopping: new Set(["completed", "cancelled", "failed"]),
   completed: new Set(),
   cancelled: new Set(),
@@ -30,14 +32,24 @@ const publicStation = (station) => {
 };
 
 const appendEvent = (draft, job, event) => {
+  const createdAt = isoNow();
+  const type = event.type || "status.changed";
+  const message = nonEmptyString(event.message)
+    ? event.message
+    : type === "episode.completed" && job.lastEvent?.type === type && job.lastEvent.message
+      ? job.lastEvent.message
+      : type === "episode.completed" && job.progress?.completed
+        ? `已生成第 ${job.progress.completed} 条轨迹`
+        : null;
+  job.lastEvent = { type, message, createdAt };
   draft.events.push({
     id: createId("EVT"),
     jobId: job.id,
     stationId: job.stationId,
     status: job.status,
-    type: event.type || "status.changed",
-    message: event.message || null,
-    createdAt: isoNow(),
+    type,
+    message,
+    createdAt,
   });
   if (draft.events.length > 1000) draft.events.splice(0, draft.events.length - 1000);
 };
@@ -76,7 +88,7 @@ export class JobService {
         job.status = "failed";
         job.updatedAt = isoNow();
         job.endedAt = job.updatedAt;
-        job.error = { code: "SERVER_RESTARTED", message: "平台服务重启，模拟任务已中断" };
+        job.error = { code: "SERVER_RESTARTED", message: "平台服务重启，任务已中断" };
         const dataset = draft.datasets.find((item) => item.jobId === job.id);
         if (dataset) {
           dataset.status = job.progress.completed > 0 ? "partial" : "failed";
@@ -465,7 +477,7 @@ export class JobService {
     const job = await this.store.transaction((draft) => {
       const current = draft.jobs.find((item) => item.id === jobId);
       invariant(current, 404, "JOB_NOT_FOUND", `任务 ${jobId} 不存在`);
-      invariant(activeJobStatuses.has(current.status), 409, "JOB_NOT_ACTIVE", "任务当前不处于可停止状态");
+      invariant(stoppableJobStatuses.has(current.status), 409, "JOB_NOT_ACTIVE", "任务当前不处于可停止状态");
       setJobStatus(current, "stopping");
       appendEvent(draft, current, { type: "job.stop_requested", message: "用户请求停止任务" });
       return current;
@@ -476,6 +488,35 @@ export class JobService {
       return this.reportJobEvent(jobId, { status: "cancelled", message: "任务运行时不存在，已清理服务端状态" });
     }
     return this.getJob(jobId);
+  }
+
+  async resumeAgentUpload(jobId, stationId) {
+    return this.store.transaction((draft) => {
+      const job = draft.jobs.find((item) => item.id === jobId);
+      invariant(job, 404, "JOB_NOT_FOUND", `任务 ${jobId} 不存在`);
+      invariant(job.stationId === stationId, 403, "STATION_BINDING_MISMATCH", "Agent 只能恢复自身工位的上传");
+      if (job.status === "completed") return job;
+      invariant(job.progress?.completed >= job.progress?.target, 409, "UPLOAD_NOT_READY", "采集任务尚未生成完整的本地数据，不能恢复上传");
+      if (job.status === "uploading" || job.status === "running") return job;
+      invariant(job.status === "failed", 409, "JOB_NOT_RETRYABLE", "任务当前不能恢复上传");
+      invariant(
+        String(job.error?.code || "").startsWith("UPLOAD_") || job.error?.code === "SERVER_RESTARTED",
+        409,
+        "JOB_NOT_RETRYABLE",
+        "该失败任务不是可恢复的上传任务",
+      );
+      job.status = "uploading";
+      job.error = null;
+      job.endedAt = null;
+      job.updatedAt = isoNow();
+      appendEvent(draft, job, { type: "upload.resumed", message: "Agent 已恢复数据集上传" });
+      const dataset = draft.datasets.find((item) => item.jobId === job.id);
+      if (dataset) {
+        dataset.status = "uploading";
+        dataset.updatedAt = job.updatedAt;
+      }
+      return job;
+    });
   }
 
   async reportJobEvent(jobId, event) {
@@ -507,6 +548,34 @@ export class JobService {
         job.progress.completed = Math.max(job.progress.completed, completed);
         job.progress.percent = Math.round((job.progress.completed / job.progress.target) * 100);
         job.updatedAt = isoNow();
+      } else if (event.type === "upload.progress") {
+        const uploadedBytes = Number(event.uploadedBytes);
+        const totalBytes = Number(event.totalBytes);
+        const completedFiles = Number(event.completedFiles);
+        const totalFiles = Number(event.totalFiles);
+        invariant(Number.isSafeInteger(uploadedBytes) && uploadedBytes >= 0, 400, "INVALID_UPLOAD_PROGRESS", "上传进度无效");
+        invariant(Number.isSafeInteger(totalBytes) && totalBytes >= 0, 400, "INVALID_UPLOAD_PROGRESS", "上传总大小无效");
+        invariant(Number.isSafeInteger(completedFiles) && completedFiles >= 0, 400, "INVALID_UPLOAD_PROGRESS", "已完成文件数无效");
+        invariant(Number.isSafeInteger(totalFiles) && totalFiles >= 0 && completedFiles <= totalFiles, 400, "INVALID_UPLOAD_PROGRESS", "上传文件总数无效");
+        job.uploadProgress = {
+          uploadedBytes,
+          totalBytes,
+          completedFiles,
+          totalFiles,
+          currentPath: nonEmptyString(event.path) ? event.path : null,
+          percent: totalBytes ? Math.floor((uploadedBytes / totalBytes) * 100) : 100,
+          updatedAt: isoNow(),
+        };
+        job.updatedAt = isoNow();
+      } else if (event.type === "upload.retrying") {
+        job.uploadProgress = {
+          ...(job.uploadProgress || {}),
+          currentPath: nonEmptyString(event.path) ? event.path : job.uploadProgress?.currentPath || null,
+          retryAttempt: Number(event.attempt) || 0,
+          retryMessage: event.message || null,
+          retryAt: isoNow(),
+        };
+        job.updatedAt = isoNow();
       } else if (event.status) {
         setJobStatus(job, event.status);
         if (event.status === "completed") {
@@ -523,6 +592,7 @@ export class JobService {
         dataset.episodeCount = job.progress.completed;
         dataset.updatedAt = isoNow();
         if (job.status === "completed") dataset.status = "ready";
+        if (job.status === "uploading") dataset.status = "uploading";
         if (job.status === "cancelled") dataset.status = job.progress.completed > 0 ? "partial" : "cancelled";
         if (job.status === "failed") dataset.status = job.progress.completed > 0 ? "partial" : "failed";
       }

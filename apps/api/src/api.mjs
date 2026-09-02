@@ -221,6 +221,21 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
         sendJson(response, 200, { data: job });
         return true;
       }
+      if (request.method === "POST" && segments[5] === "uploads" && segments[6] === "resume" && segments.length === 7) {
+        const body = await readJson(request);
+        const upload = body.uploadId
+          ? storage.getUpload(body.uploadId)
+          : storage.findUploadByClientKey(body.clientKey, agentStation.id, body.datasetId);
+        if (upload) {
+          invariant(upload.jobId === segments[4], 403, "UPLOAD_JOB_MISMATCH", "上传会话与任务不匹配");
+          invariant(upload.stationId === agentStation.id, 403, "STATION_BINDING_MISMATCH", "Agent 只能恢复自身工位的上传");
+        } else {
+          invariant(!body.uploadId && body.clientKey && body.datasetId, 404, "UPLOAD_NOT_FOUND", "找不到可恢复的上传会话");
+        }
+        const job = await service.resumeAgentUpload(segments[4], agentStation.id);
+        sendJson(response, 200, { data: job });
+        return true;
+      }
     }
 
     if (request.method === "GET" && resource === "system" && segments[3] === "storage" && segments.length === 4) {
@@ -332,15 +347,41 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       }
       if (request.method === "GET" && segments.length === 4) {
         invariant(user || agentStation, 401, "AUTH_REQUIRED", "请先登录或提供 Agent 凭证");
-        sendJson(response, 200, { data: storage.getUpload(segments[3]) });
+        sendJson(response, 200, { data: await storage.getUploadProgress(segments[3]) });
+        return true;
+      }
+      if (request.method === "DELETE" && segments.length === 4) {
+        const upload = storage.getUpload(segments[3]);
+        if (user) {
+          auth.requireRole(user, ["admin", "operator"]);
+          invariant(user.role === "admin" || upload.requestedBy === user.username, 403, "UPLOAD_OWNER_MISMATCH", "只能取消自己创建的上传");
+        } else {
+          invariant(agentStation && upload.stationId === agentStation.id, 403, "STATION_BINDING_MISMATCH", "Agent 只能取消自身工位的数据");
+        }
+        sendJson(response, 200, { data: await storage.deleteUpload(segments[3], user?.username || `agent:${agentStation.id}`) });
         return true;
       }
       if (request.method === "PUT" && segments[4] === "files" && segments.length >= 6) {
         if (user) auth.requireRole(user, ["admin", "operator"]);
         const upload = storage.getUpload(segments[3]);
         invariant(user || upload.stationId === agentStation.id, 403, "STATION_BINDING_MISMATCH", "Agent 只能上传自身工位的数据");
-        const file = await storage.writeUploadFile(segments[3], segments.slice(5).join("/"), request);
-        sendJson(response, 200, { data: file });
+        const contentRange = request.headers["content-range"];
+        let file;
+        if (contentRange) {
+          const match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/.exec(contentRange);
+          invariant(match, 400, "INVALID_CONTENT_RANGE", "Content-Range 格式无效");
+          file = await storage.writeUploadChunk(segments[3], segments.slice(5).join("/"), request, {
+            start: Number(match[1]),
+            end: Number(match[2]),
+            total: Number(match[3]),
+            chunkSha256: request.headers["x-htstation-chunk-sha256"] || null,
+          });
+        } else {
+          file = await storage.writeUploadFile(segments[3], segments.slice(5).join("/"), request);
+        }
+        sendJson(response, 200, { data: file }, file.uploadedBytes === undefined ? {} : {
+          "X-HTStation-Upload-Offset": String(file.uploadedBytes),
+        });
         return true;
       }
       if (request.method === "POST" && segments[4] === "complete" && segments.length === 5) {

@@ -87,6 +87,31 @@ test("采集任务会保存发起人的显示名称", async () => withStation(as
   assert.equal(dataset.requestedByName, "现场采集员");
 }));
 
+test("上传失败的完整采集任务可以恢复为上传中", async () => withStation(async ({ service }) => {
+  const job = await service.createCollection(collectionInput({ name: "上传恢复任务", spec: { ...collectionInput().spec, collectionMode: "agent" } }));
+  await service.acceptAgentJob(job.id, "ST-01");
+  await service.reportAgentEvent(job.id, "ST-01", { status: "running" });
+  await service.reportAgentEvent(job.id, "ST-01", { type: "progress.updated", completed: 2, target: 2 });
+  await service.reportAgentEvent(job.id, "ST-01", { status: "uploading", type: "upload.started" });
+  assert.equal(service.getJob(job.id).status, "uploading");
+  assert.equal(service.listDatasets({ jobId: job.id })[0].status, "uploading");
+  await service.reportAgentEvent(job.id, "ST-01", {
+    type: "upload.progress",
+    uploadedBytes: 5,
+    totalBytes: 10,
+    completedFiles: 0,
+    totalFiles: 1,
+    path: "data/episode0.hdf5",
+  });
+  assert.equal(service.getJob(job.id).lastEvent.type, "upload.progress");
+  assert.equal(service.getJob(job.id).uploadProgress.currentPath, "data/episode0.hdf5");
+  await service.reportAgentEvent(job.id, "ST-01", { status: "failed", code: "UPLOAD_RETRYABLE", message: "网络中断" });
+  assert.equal(service.getJob(job.id).status, "failed");
+  const resumed = await service.resumeAgentUpload(job.id, "ST-01");
+  assert.equal(resumed.status, "uploading");
+  assert.equal(service.listDatasets({ jobId: job.id })[0].status, "uploading");
+}));
+
 test("数据集和 Episode 查询支持服务端分页与组合筛选", async () => withStation(async ({ service, store }) => {
   await store.transaction((draft) => {
     draft.datasets.push(

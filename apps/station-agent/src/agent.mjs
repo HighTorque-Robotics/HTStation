@@ -3,8 +3,10 @@ import { readFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { hostname, networkInterfaces } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { runRobotwinJob } from "./robotwin-runner.mjs";
+import { resumePendingUploads } from "./uploader.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -111,6 +113,9 @@ export const loadConfig = (env = process.env) => {
     robotwinPython: env.HTSTATION_ROBOTWIN_PYTHON || "python3",
     agentDataRoot: env.HTSTATION_AGENT_DATA_ROOT || null,
     robotwinProgressIntervalMs: numberFromEnv(env.HTSTATION_ROBOTWIN_PROGRESS_INTERVAL_MS, 5000),
+    uploadChunkSizeBytes: numberFromEnv(env.HTSTATION_AGENT_UPLOAD_CHUNK_BYTES, 8 * 1024 * 1024),
+    uploadMaxRetries: numberFromEnv(env.HTSTATION_AGENT_UPLOAD_MAX_RETRIES, 5),
+    uploadRetryBaseMs: numberFromEnv(env.HTSTATION_AGENT_UPLOAD_RETRY_BASE_MS, 1000),
   };
 };
 
@@ -181,6 +186,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   let heartbeatTimer = null;
   let pollTimer = null;
   let activeJobId = null;
+  let resumeInFlight = null;
   let startedAt = null;
   let lastHeartbeatAt = null;
   let lastSuccessfulHeartbeatAt = null;
@@ -214,9 +220,30 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
 
   const reportJobEvent = (jobId, event) => agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/" + encodeURIComponent(jobId) + "/events", "POST", event, runtime.token);
 
+  const resumeUploads = async () => {
+    if (resumeInFlight || !runtime.stationId || !runtime.token) return resumeInFlight;
+    const agentDataRoot = config.agentDataRoot || join(process.cwd(), "HTStationData", "agent-staging");
+    resumeInFlight = resumePendingUploads({
+      agentDataRoot,
+      stationId: runtime.stationId,
+      serverUrl: runtime.serverUrl,
+      token: runtime.token,
+      fetchImpl,
+      report: reportJobEvent,
+      chunkSizeBytes: config.uploadChunkSizeBytes,
+      maxRetries: config.uploadMaxRetries,
+      retryBaseMs: config.uploadRetryBaseMs,
+      onProgress: (event) => reportJobEvent(event.jobId, event),
+    }).finally(() => {
+      resumeInFlight = null;
+    });
+    return resumeInFlight;
+  };
+
   const pollJobs = async () => {
     if (stopped || activeJobId || !config.enableJobPolling || !runtime.stationId || !runtime.token) return;
     try {
+      await resumeUploads();
       const nextJob = await agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/next", "GET", undefined, runtime.token);
       if (!nextJob) return;
       const job = await agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/" + encodeURIComponent(nextJob.id) + "/accept", "POST", {}, runtime.token);
@@ -284,6 +311,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       runtime.serverUrl = enrollmentConfig.serverUrl;
       runtime.identityStatus = "registered";
       await heartbeat();
+      await resumeUploads();
       scheduleHeartbeat();
       if (config.enableJobPolling) schedulePoll();
       return { station: result.station, matched: result.matched };
@@ -307,6 +335,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       startedAt = startedAt || Date.now();
       if (runtime.stationId && runtime.token) {
         await runHeartbeat();
+        await resumeUploads();
         if (config.enableJobPolling) await runPoll();
       }
     },
@@ -416,5 +445,5 @@ if (isEntryPoint) {
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   await statusServer.listen();
-  await agent.start();
+      await agent.start();
 }

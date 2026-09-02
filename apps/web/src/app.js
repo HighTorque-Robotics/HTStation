@@ -1,8 +1,14 @@
 import { api, ApiError } from "./api.js";
+import {
+  browserFileSelection,
+  listBrowserUploadSessions,
+  removeBrowserUploadSession,
+  uploadBrowserDataset,
+} from "./upload-client.js";
 
 const app = document.querySelector("#app");
 
-const activeJobStatuses = new Set(["queued", "preparing", "running", "stopping"]);
+const activeJobStatuses = new Set(["queued", "preparing", "running", "uploading", "stopping"]);
 
 const initialView = window.location.hash.replace(/^#/, "");
 
@@ -25,6 +31,8 @@ const state = {
   assetFiles: [],
   assetEpisodes: null,
   assetUploading: false,
+  assetUploadProgress: null,
+  pendingUploads: [],
   currentUser: null,
   currentSession: null,
   boundStationId: "",
@@ -127,6 +135,7 @@ const applySession = (session) => {
     state.stationDetailId = "";
     sessionStorage.removeItem("htstation.station");
   }
+  state.pendingUploads = listBrowserUploadSessions(state.currentUser?.username || null);
 };
 
 const bindLocalAgentToSession = async () => {
@@ -215,29 +224,70 @@ const taskTarget = (task) => task.progress?.target ?? task.target ?? 0;
 const taskPercent = (task) => task.progress?.percent ?? task.progress ?? 0;
 const taskOwner = (task) => task.requestedBy || task.owner || "operator";
 const taskStartedAt = (task) => task.startedAt ? new Date(task.startedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }) : "待启动";
+const taskStatusLabel = (status) => ({
+  queued: "排队中",
+  preparing: "准备中",
+  running: "采集中",
+  uploading: "上传中",
+  stopping: "停止中",
+}[status] || status || "处理中");
+const taskUpdatedAt = (task) => {
+  const value = task.lastEvent?.createdAt || task.updatedAt;
+  if (!value) return "等待更新";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "更新时间未知";
+  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+};
+const taskStatusMessage = (task) => {
+  const uploadProgress = task.uploadProgress || {};
+  if (task.status === "uploading" && uploadProgress.retryMessage) {
+    const attempt = uploadProgress.retryAttempt ? `（第 ${uploadProgress.retryAttempt} 次）` : "";
+    return `网络中断，正在重试${attempt}`;
+  }
+  if (task.lastEvent?.message) return task.lastEvent.message;
+  if (task.status === "queued") return "等待 Station Agent 领取任务";
+  if (task.status === "preparing") return "正在准备 RoboTwin 运行环境";
+  if (task.status === "running") {
+    return `正在采集，已完成 ${taskCompleted(task)}/${taskTarget(task)} 条 Episode`;
+  }
+  if (task.status === "uploading") {
+    return uploadProgress.currentPath ? `正在上传 ${uploadProgress.currentPath}` : "采集结果正在上传";
+  }
+  if (task.status === "stopping") return "正在停止任务，保留已生成的数据";
+  return "服务端已同步任务状态";
+};
 
 const renderActiveTask = (task, { embedded = false } = {}) => {
   if (!task) {
     return `
-      <div class="panel-heading"><div><span class="idle-dot"></span><span>任务待命</span></div><button class="ghost-button" data-open-task>${icon("plus")}创建任务</button></div>
+      <div class="panel-heading"><div><span class="idle-dot"></span><span>任务待命</span></div></div>
       <div class="empty-task"><span>${icon("radio")}</span><h2>当前没有正在执行的采集任务</h2><p>选择一个可用工位并创建 RoboTwin 仿真采集任务。</p><button class="secondary-button" data-open-task>开始配置</button></div>
     `;
   }
 
   const wrapper = embedded ? "article" : "div";
-  return `<${wrapper} class="active-task-card">${embedded ? "" : `<div class="panel-heading"><div><span class="live-dot"></span><span>正在执行</span></div><button class="ghost-button">任务详情${icon("chevron")}</button></div>`}
-    <div class="task-title"><span class="task-symbol">${icon("radio")}</span><div><small>${escapeHtml(task.id)}</small><h2>${escapeHtml(task.name)}</h2><p>${escapeHtml(taskSource(task))} · ${escapeHtml(taskScene(task))}</p></div><span class="running-badge">${task.status === "stopping" ? "停止中" : task.status === "preparing" ? "准备中" : "运行中"}</span></div>
-    <div class="progress-copy"><span>采集进度</span><strong>${taskCompleted(task)} / ${taskTarget(task)} 条</strong></div>
-    <div class="progress-track"><i style="width:${taskPercent(task)}%"></i></div>
-    <div class="task-stats"><div><small>当前工位</small><strong>${escapeHtml(task.stationId)}</strong></div><div><small>任务负责人</small><strong>${escapeHtml(taskOwner(task))}</strong></div><div><small>启动时间</small><strong>${escapeHtml(taskStartedAt(task))}</strong></div><div><small>完成进度</small><strong>${taskPercent(task)}%</strong></div></div>
-    <div class="task-foot"><span>${icon("activity")} ${task.status === "preparing" ? "正在准备 RoboTwin 运行环境" : "服务端已同步任务状态"}</span><button class="danger-button" id="stop-task" data-task-id="${escapeHtml(task.id)}" ${task.status === "stopping" ? "disabled" : ""}>停止任务</button></div>
+  const uploading = task.status === "uploading";
+  const uploadProgress = task.uploadProgress || {};
+  const progressPercent = uploading ? Number(uploadProgress.percent || 0) : taskPercent(task);
+  const progressLabel = uploading ? "上传进度" : "采集进度";
+  const progressValue = uploading
+    ? `${uploadProgress.completedFiles || 0} / ${uploadProgress.totalFiles || 0} 个文件`
+    : `${taskCompleted(task)} / ${taskTarget(task)} 条`;
+  const statusMessage = taskStatusMessage(task);
+  const statusIcon = uploading && uploadProgress.retryMessage ? "wifi" : "activity";
+  return `<${wrapper} class="active-task-card">${embedded ? "" : `<div class="panel-heading"><div><span class="live-dot"></span><span>任务监控</span></div><button class="ghost-button">任务详情${icon("chevron")}</button></div>`}
+    <div class="task-title"><span class="task-symbol">${icon("radio")}</span><div><small>${escapeHtml(task.id)}</small><h2>${escapeHtml(task.name)}</h2><p>${escapeHtml(taskSource(task))} · ${escapeHtml(taskScene(task))}</p></div><span class="running-badge">${escapeHtml(taskStatusLabel(task.status))}</span></div>
+    <div class="progress-copy"><span>${progressLabel}</span><strong>${progressValue}</strong></div>
+    <div class="progress-track"><i style="width:${Math.max(0, Math.min(100, progressPercent))}%"></i></div>
+    <div class="task-stats"><div><small>当前工位</small><strong>${escapeHtml(task.stationId)}</strong></div><div><small>任务负责人</small><strong>${escapeHtml(taskOwner(task))}</strong></div><div><small>启动时间</small><strong>${escapeHtml(taskStartedAt(task))}</strong></div><div><small>完成进度</small><strong>${Math.max(0, Math.min(100, progressPercent))}%</strong></div></div>
+    <div class="task-foot"><span class="task-live-message">${icon(statusIcon)}<span>${escapeHtml(statusMessage)}</span></span><time class="task-updated">更新于 ${escapeHtml(taskUpdatedAt(task))}</time><button class="danger-button" id="stop-task" data-task-id="${escapeHtml(task.id)}" ${task.status === "stopping" || uploading ? "disabled" : ""}>停止任务</button></div>
   </${wrapper}>`;
 };
 
 const renderActiveTasks = (tasks) => {
   if (!tasks.length) return renderActiveTask(null);
   return `
-    <div class="panel-heading"><div><span class="live-dot"></span><span>正在执行</span><small>${tasks.length} 个工位任务同步中</small></div><button class="ghost-button" data-open-task>${icon("plus")}创建任务</button></div>
+    <div class="panel-heading"><div><span class="live-dot"></span><span>任务监控</span><small>${tasks.length} 个工位任务同步中</small></div></div>
     <div class="active-task-list">${tasks.map((task) => renderActiveTask(task, { embedded: true })).join("")}</div>
   `;
 };
@@ -386,11 +436,12 @@ const formatBytes = (bytes) => bytes ? `${(bytes / (1024 * 1024)).toFixed(0)} MB
 const assetStatusLabel = (status) => ({
   ready: "已就绪",
   collecting: "采集中",
+  uploading: "上传中",
   partial: "部分完成",
   failed: "失败",
   cancelled: "已取消",
 }[status] || "待处理");
-const assetStatusClass = (status) => ["ready", "collecting", "partial", "failed", "cancelled"].includes(status) ? status : "pending";
+const assetStatusClass = (status) => ["ready", "collecting", "uploading", "partial", "failed", "cancelled"].includes(status) ? status : "pending";
 
 const formatCapacity = (bytes) => {
   if (bytes === null || bytes === undefined || !Number.isFinite(Number(bytes))) return "--";
@@ -405,33 +456,152 @@ const formatCapacity = (bytes) => {
 const formatDuration = (seconds) => seconds ? `${Number(seconds).toFixed(1)}s` : "--";
 const datasetFileUrl = (datasetId, path) => `/api/v1/datasets/${encodeURIComponent(datasetId)}/files/${encodeURIComponent(path)}`;
 
-const uploadDatasetFiles = async (fileList) => {
-  const files = [...fileList]
-    .map((file) => ({ file, fullPath: file.webkitRelativePath || file.name }))
-    .filter(({ fullPath }) => !fullPath.split("/").includes(".cache"));
-  if (!files.length) throw new Error("没有可上传的正式数据文件");
-  const firstRoot = files[0].fullPath.includes("/") ? files[0].fullPath.split("/")[0] : "";
-  const manifestFiles = files.map(({ file, fullPath }) => ({
-    path: firstRoot ? fullPath.slice(firstRoot.length + 1) : fullPath,
-    sizeBytes: file.size,
-    sha256: "",
-    file,
-  }));
-  const upload = await api.createUpload({
-    stationId: state.selectedStationId || state.boundStationId || "",
-    name: firstRoot || "浏览器上传数据集",
-    manifest: { sourceName: firstRoot || "browser-upload", files: manifestFiles.map(({ file, ...item }) => item) },
-  });
-  for (let index = 0; index < manifestFiles.length; index += 1) {
-    const item = manifestFiles[index];
-    showToast(`正在上传 ${index + 1}/${manifestFiles.length}：${item.path}`);
-    await api.uploadFile(upload.id, item.path, item.file);
+let activeBrowserUpload = null;
+let browserUploadResumeTarget = null;
+
+const syncPendingBrowserUploads = () => {
+  state.pendingUploads = listBrowserUploadSessions(state.currentUser?.username || null);
+};
+
+const pendingUploadProgress = (session) => {
+  const files = session.manifest?.files || [];
+  const uploadedBytes = files.reduce((sum, file) => sum + Math.min(
+    Number(file.sizeBytes) || 0,
+    Number(session.files?.[file.path]?.uploadedBytes || 0),
+  ), 0);
+  const totalBytes = files.reduce((sum, file) => sum + (Number(file.sizeBytes) || 0), 0);
+  return {
+    uploadId: session.uploadId,
+    clientKey: session.clientKey,
+    datasetId: session.datasetId,
+    name: session.name,
+    status: session.status || "paused",
+    uploadedBytes,
+    totalBytes,
+    percent: totalBytes ? Math.floor((uploadedBytes / totalBytes) * 100) : 100,
+    completedFiles: files.filter((file) => session.files?.[file.path]?.complete).length,
+    totalFiles: files.length,
+    currentPath: null,
+    retry: null,
+    lastError: session.lastError || null,
+  };
+};
+
+const uploadStatusText = (progress) => {
+  if (progress.status === "retrying") {
+    const attempt = progress.retry?.attempt ? `（第 ${progress.retry.attempt} 次）` : "";
+    return `网络中断，正在自动重试${attempt}`;
   }
-  const dataset = await api.completeUpload(upload.id);
-  state.assetDetailId = dataset.id;
-  state.assetFiles = dataset.manifest?.files || [];
-  await refreshData({ silent: true });
-  return dataset;
+  if (progress.status === "paused") return "上传已暂停，可点击继续上传";
+  if (progress.status === "failed") return "上传失败，请重新选择原目录";
+  if (progress.status === "completed") return "上传完成，数据集已登记";
+  return progress.currentPath ? `正在上传 ${progress.currentPath}` : "正在准备上传";
+};
+
+const renderBrowserUploadNotice = () => {
+  const activeProgress = state.assetUploadProgress;
+  const pending = state.pendingUploads || [];
+  const progress = activeProgress || (pending.length ? pendingUploadProgress(pending[0]) : null);
+  if (!progress || progress.status === "completed") return "";
+  const isActive = state.assetUploading && activeProgress?.clientKey === progress.clientKey;
+  const errorMessage = progress.lastError?.message && progress.status !== "retrying"
+    ? `<small class="asset-upload-error">${escapeHtml(progress.lastError.message)}</small>`
+    : "";
+  const action = isActive
+    ? `<div class="asset-upload-actions"><button class="secondary-button" data-pause-upload="${escapeHtml(progress.clientKey)}">暂停上传</button><button class="ghost-button" data-cancel-upload="${escapeHtml(progress.clientKey)}">取消上传</button></div>`
+    : `<div class="asset-upload-actions"><button class="secondary-button" data-resume-upload="${escapeHtml(progress.clientKey)}">继续上传</button><button class="ghost-button" data-cancel-upload="${escapeHtml(progress.clientKey)}">取消上传</button></div>`;
+  const detail = progress.totalBytes
+    ? `${formatCapacity(progress.uploadedBytes)} / ${formatCapacity(progress.totalBytes)} · ${progress.completedFiles}/${progress.totalFiles} 个文件`
+    : `${progress.completedFiles}/${progress.totalFiles} 个文件`;
+  const title = isActive
+    ? progress.name
+    : progress.status === "retrying" ? "数据集上传遇到网络问题" : `未完成上传：${progress.name}`;
+  return `<section class="asset-upload-notice ${escapeHtml(progress.status)}" aria-live="polite">
+    <div class="asset-upload-notice-head"><span class="asset-upload-notice-icon">${icon(progress.status === "retrying" ? "wifi" : "activity")}</span><div><strong>${escapeHtml(title)}</strong><small data-upload-status>${escapeHtml(uploadStatusText(progress))}</small>${errorMessage}</div></div>
+    <div class="asset-upload-progress"><div class="asset-upload-progress-meta"><span data-upload-progress-detail>${escapeHtml(detail)}</span><strong data-upload-percent>${progress.percent}%</strong></div><div class="asset-upload-progress-track"><i data-upload-progress-bar style="width:${Math.max(0, Math.min(100, progress.percent))}%"></i></div></div>
+    ${action}
+  </section>`;
+};
+
+const updateBrowserUploadNotice = () => {
+  const progress = state.assetUploadProgress;
+  if (!progress) return;
+  const container = document.querySelector(".asset-upload-notice");
+  if (!container) return;
+  container.className = `asset-upload-notice ${progress.status}`;
+  const status = container.querySelector("[data-upload-status]");
+  if (status) status.textContent = uploadStatusText(progress);
+  const detail = container.querySelector("[data-upload-progress-detail]");
+  if (detail) detail.textContent = progress.totalBytes
+    ? `${formatCapacity(progress.uploadedBytes)} / ${formatCapacity(progress.totalBytes)} · ${progress.completedFiles}/${progress.totalFiles} 个文件`
+    : `${progress.completedFiles}/${progress.totalFiles} 个文件`;
+  const percent = container.querySelector("[data-upload-percent]");
+  if (percent) percent.textContent = `${progress.percent}%`;
+  const bar = container.querySelector("[data-upload-progress-bar]");
+  if (bar) bar.style.width = `${Math.max(0, Math.min(100, progress.percent))}%`;
+};
+
+const setBrowserUploadProgress = (progress) => {
+  state.assetUploadProgress = progress;
+  if (progress?.clientKey && activeBrowserUpload) activeBrowserUpload.clientKey = progress.clientKey;
+  syncPendingBrowserUploads();
+  updateBrowserUploadNotice();
+};
+
+const runBrowserUpload = async (selection, session = null) => {
+  state.assetUploading = true;
+  state.assetUploadProgress = pendingUploadProgress(session || {
+    clientKey: null,
+    name: selection.rootName,
+    manifest: { files: selection.files.map(({ path, sizeBytes }) => ({ path, sizeBytes })) },
+    files: {},
+    status: "uploading",
+  });
+  const controller = new AbortController();
+  activeBrowserUpload = { selection, session, clientKey: session?.clientKey || null, controller };
+  let keepSelectionForResume = false;
+  renderAndBind();
+  try {
+    const result = await uploadBrowserDataset({
+      api,
+      selection,
+      session,
+      stationId: state.selectedStationId || state.boundStationId || "",
+      ownerUsername: state.currentUser?.username || null,
+      name: session?.name || selection.rootName,
+      onProgress: setBrowserUploadProgress,
+      signal: controller.signal,
+    });
+    state.assetDetailId = result.dataset.id;
+    state.assetFiles = result.dataset.manifest?.files || [];
+    state.assetUploadProgress = { ...state.assetUploadProgress, status: "completed", percent: 100 };
+    await refreshData({ silent: true });
+    showToast("数据集上传、校验并登记成功");
+    activeBrowserUpload = null;
+  } catch (error) {
+    keepSelectionForResume = error.code === "UPLOAD_PAUSED";
+    const failedSession = error.uploadSession;
+    if (failedSession) {
+      activeBrowserUpload.clientKey = failedSession.clientKey;
+      state.assetUploadProgress = pendingUploadProgress(failedSession);
+    } else if (session) {
+      state.assetUploadProgress = {
+        ...pendingUploadProgress(session),
+        status: "failed",
+        lastError: { code: error.code || "UPLOAD_FAILED", message: error.message, retryable: false },
+      };
+    } else {
+      state.assetUploadProgress = null;
+    }
+    if (error.code !== "UPLOAD_PAUSED") showToast(error.retryable === true || failedSession?.lastError?.retryable
+      ? "网络中断，上传已暂停；可以直接点击重试"
+      : `数据集上传失败：${error.message}`);
+  } finally {
+    state.assetUploading = false;
+    if (activeBrowserUpload?.controller === controller && !keepSelectionForResume) activeBrowserUpload = null;
+    syncPendingBrowserUploads();
+    renderAndBind();
+  }
 };
 
 const renderAssetManagementPage = () => {
@@ -441,7 +611,10 @@ const renderAssetManagementPage = () => {
   const readyCount = datasets.filter((dataset) => dataset.status === "ready").length;
   const collectingCount = datasets.filter((dataset) => dataset.status === "collecting").length;
   const partialCount = datasets.filter((dataset) => ["partial", "failed", "cancelled"].includes(dataset.status)).length;
-  const totalBytes = episodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
+  const totalBytes = datasets.reduce((sum, dataset) => sum + (
+    Number(dataset.manifest?.totalBytes)
+    || (dataset.manifest?.files || []).reduce((fileSum, file) => fileSum + (Number(file.sizeBytes) || 0), 0)
+  ), 0);
   const keyword = state.assetSearch.trim().toLowerCase();
   const filteredDatasets = listedDatasets.filter((dataset) => {
     const matchesStatus = state.assetFilter === "all" || dataset.status === state.assetFilter;
@@ -469,6 +642,7 @@ const renderAssetManagementPage = () => {
       <div><span class="eyebrow">DATA ASSETS</span><h1>数据资产</h1><p>统一查看采集数据集、文件、轨迹和当前处理状态。</p></div>
       <div class="asset-actions">${["admin", "operator"].includes(state.currentUser?.role) ? `<button class="primary-button" id="upload-dataset" ${state.assetUploading ? "disabled" : ""}>${icon("plus")}上传数据集</button><input id="dataset-upload-input" type="file" webkitdirectory multiple hidden />` : ""}<button class="ghost-button" id="refresh-assets">${icon("activity")}刷新数据</button></div>
     </div>
+    ${renderBrowserUploadNotice()}
 
     <section class="metrics asset-overview" aria-label="数据资产概览">
       <article><span class="metric-icon green">${icon("database")}</span><div><small>数据集</small><strong>${datasets.length}</strong></div><span class="trend">服务端记录</span></article>
@@ -508,7 +682,7 @@ const renderAssetManagementPage = () => {
           ${selectedFiles.length ? `<div class="asset-download-card"><span class="asset-download-icon">${icon("archive")}</span><div class="asset-download-copy"><strong>完整数据集</strong><span>${selectedFiles.length} 个文件 · ${formatBytes(selectedSize)}</span><small>包含完整目录结构，已自动排除 .cache 缓存文件</small></div><a class="asset-download-button" href="${api.getDatasetArchiveUrl(selected.id)}" download aria-label="下载完整数据集 ZIP">${icon("download")}<span>下载 ZIP</span></a></div>` : `<div class="asset-file-empty">该数据集暂无可下载文件。</div>`}
           <div class="asset-episodes-heading"><span>包含轨迹</span><small>${selectedEpisodes.length} 条${state.assetEpisodes?.total > selectedEpisodes.length ? `（当前显示 ${selectedEpisodes.length} 条）` : ""}</small></div>
           <div class="asset-episodes">${selectedEpisodes.length ? selectedEpisodes.slice(0, 8).map((episode) => `<div class="asset-episode-row"><span>${icon("layers")}</span><div><strong>${escapeHtml(episode.id)}</strong><small>${episode.frames || 0} 帧 · ${formatDuration(episode.durationSeconds)} · ${formatBytes(episode.sizeBytes)}</small></div><span class="quality ${episode.quality === "passed" ? "passed" : "pending"}">${episode.quality === "passed" ? "通过" : "待检查"}</span></div>`).join("") : `<div class="asset-episode-empty">当前数据集还没有登记轨迹。</div>`}</div>
-          <div class="asset-detail-note">${icon("activity")}Agent 已支持真实 RoboTwin 任务的输出扫描、校验、上传和 Episode 登记；高级文件操作与断点续传仍在规划中。</div>
+          <div class="asset-detail-note">${icon("activity")}Agent 已支持真实 RoboTwin 任务的输出扫描、校验、上传和 Episode 登记；浏览器上传支持分片、自动重试和刷新后的断点恢复。</div>
         </div>` : `<div class="asset-empty"><span>${icon("database")}</span><h2>暂无数据集</h2><p>完成一次采集后，数据集会显示在这里。</p></div>`}
       </section>
     </div>
@@ -528,7 +702,7 @@ const renderTrajectories = () => state.episodes.length ? state.episodes.map((tra
 `).join("") : `<tr><td colspan="8"><div class="table-empty"><span>${icon("layers")}</span><strong>暂无采集轨迹</strong><small>完成采集任务并通过校验后，轨迹会显示在这里。</small></div></td></tr>`;
 
 const overviewJobStatus = {
-  queued: ["排队中", "cyan"], preparing: ["准备中", "violet"], running: ["运行中", "green"],
+  queued: ["排队中", "cyan"], preparing: ["准备中", "violet"], running: ["运行中", "green"], uploading: ["上传中", "cyan"],
   stopping: ["停止中", "orange"], completed: ["已完成", "green"], cancelled: ["已取消", "muted"], failed: ["失败", "red"],
 };
 
@@ -742,6 +916,8 @@ const logoutCurrentUser = async () => {
   state.users = [];
   state.sessions = [];
   state.currentSession = null;
+  state.pendingUploads = [];
+  state.assetUploadProgress = null;
   sessionStorage.removeItem("htstation.auth");
   sessionStorage.removeItem("htstation.user");
   sessionStorage.removeItem("htstation.station");
@@ -1295,21 +1471,68 @@ const bindInteractions = () => {
   });
 
   document.querySelector("#upload-dataset")?.addEventListener("click", () => document.querySelector("#dataset-upload-input")?.click());
+  document.querySelectorAll("[data-pause-upload]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const clientKey = button.dataset.pauseUpload;
+      if (activeBrowserUpload?.clientKey === clientKey) {
+        activeBrowserUpload.controller.abort();
+        showToast("上传已暂停");
+      }
+    });
+  });
+  document.querySelectorAll("[data-cancel-upload]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const clientKey = button.dataset.cancelUpload;
+      const session = state.pendingUploads.find((item) => item.clientKey === clientKey)
+        || (activeBrowserUpload?.clientKey === clientKey ? activeBrowserUpload.session : null)
+        || (state.assetUploadProgress?.clientKey === clientKey ? state.assetUploadProgress : null);
+      if (!session) return;
+      if (!window.confirm("取消后将删除已上传的临时数据，且无法继续恢复，确定取消吗？")) return;
+      if (activeBrowserUpload?.clientKey === clientKey) activeBrowserUpload.controller.abort();
+      try {
+        if (session.uploadId) await api.deleteUpload(session.uploadId);
+        removeBrowserUploadSession(clientKey);
+        if (activeBrowserUpload?.clientKey === clientKey) activeBrowserUpload = null;
+        state.assetUploadProgress = null;
+        syncPendingBrowserUploads();
+        renderAndBind();
+        showToast("上传已取消，临时数据已清理");
+      } catch (error) {
+        showToast(`取消上传失败：${error.message}`);
+      }
+    });
+  });
+  document.querySelectorAll("[data-resume-upload]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const clientKey = button.dataset.resumeUpload;
+      const session = state.pendingUploads.find((item) => item.clientKey === clientKey);
+      if (!session) {
+        syncPendingBrowserUploads();
+        renderAndBind();
+        return;
+      }
+      if (activeBrowserUpload?.clientKey === clientKey && activeBrowserUpload.selection) {
+        void runBrowserUpload(activeBrowserUpload.selection, session);
+        return;
+      }
+      browserUploadResumeTarget = clientKey;
+      document.querySelector("#dataset-upload-input")?.click();
+    });
+  });
   document.querySelector("#dataset-upload-input")?.addEventListener("change", async (event) => {
     const input = event.currentTarget;
     if (!input.files?.length) return;
-    state.assetUploading = true;
-    renderAndBind();
+    const resumeTarget = browserUploadResumeTarget;
+    browserUploadResumeTarget = null;
     try {
-      await uploadDatasetFiles(input.files);
-      showToast("数据集上传、校验并登记成功");
+      const selection = browserFileSelection(input.files);
+      const session = resumeTarget ? state.pendingUploads.find((item) => item.clientKey === resumeTarget) || null : null;
+      if (resumeTarget && !session) throw new Error("未找到对应的未完成上传记录，请重新选择目录开始上传");
+      await runBrowserUpload(selection, session);
     } catch (error) {
       showToast(`数据集上传失败：${error.message}`);
-    } finally {
-      state.assetUploading = false;
-      input.value = "";
-      renderAndBind();
     }
+    input.value = "";
   });
 
   document.querySelectorAll("[data-close]").forEach((button) => {
@@ -1440,6 +1663,12 @@ const bindInteractions = () => {
 window.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((modal) => modal.classList.add("hidden"));
+});
+
+window.addEventListener("beforeunload", (event) => {
+  if (!state.assetUploading) return;
+  event.preventDefault();
+  event.returnValue = "数据集上传尚未完成，确定要离开吗？";
 });
 
 renderAndBind();

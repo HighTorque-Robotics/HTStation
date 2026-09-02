@@ -43,6 +43,9 @@ test("Station Agent 从环境读取工位配置", () => {
     robotwinPython: "python3",
     agentDataRoot: null,
     robotwinProgressIntervalMs: 5000,
+    uploadChunkSizeBytes: 8388608,
+    uploadMaxRetries: 5,
+    uploadRetryBaseMs: 1000,
   });
 });
 

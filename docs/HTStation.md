@@ -45,7 +45,7 @@ HTStation 是面向机械臂数据采集团队的内网工作台，负责账户�
 在当前工作区执行：
 
 ```text
-npm test       36/36 通过
+npm test       42/42 通过
 npm run check  通过
 git diff --check 通过
 ```
@@ -55,7 +55,8 @@ git diff --check 通过
 ### 2.3 尚未完成或只有基础能力
 
 - 高级相机、随机化、数据模态和 YAML 参数编辑界面。
-- 断点续传、完整失败重试、跨进程恢复和断线事件缓存的生产级策略。
+- 浏览器手动上传的跨页面恢复仍需用户重新选择同一目录；分片续传、暂态错误自动重试、进度提示和刷新前提醒已实现。
+- 采集进程级重试、跨进程恢复和更细粒度的断线事件治理。
 - 真实 SAPIEN `replay_data.py` 启动、Viewer 管理、依赖文件检查和异常处理；当前回放是服务端模拟生命周期，页面提供回放入口但不代表真实 Viewer 已启动。
 - 磁盘告警、超过阈值禁止创建任务和自动保留/清理策略的完整落地。
 - 数据集跨页批量下载/删除、异步导出、文件和 Episode 详情懒加载优化。
@@ -154,17 +155,19 @@ HTStation/
 创建任务 → 校验任务/配置/GPU/工位 → 锁定工位
 → Agent 主动领取 → 生成任务级配置 → 启动 RoboTwin
 → 上报状态/进度 → 扫描 data、_traj_data、instructions、seed.txt
-→ 生成 manifest 和 SHA-256 → 上传并登记 Dataset/Episode
+→ 生成 manifest 和 SHA-256 → Agent 分片上传（可续传/自动重试）→ 上传并登记 Dataset/Episode
 → ready / partial / failed
 ```
 
-`agent` 模式由目标工位 Agent 执行；`manual` 模式由中心服务模拟处理，不要求 Agent 在线，但仍记录目标工位和操作人。同一工位在 `queued`、`preparing`、`running`、`stopping` 状态只能有一个活动任务。停止任务应优雅终止，不能删除已产生数据。
+`agent` 模式由目标工位 Agent 执行；`manual` 模式由中心服务模拟处理，不要求 Agent 在线，但仍记录目标工位和操作人。同一工位在 `queued`、`preparing`、`running`、`uploading`、`stopping` 状态只能有一个活动任务。停止任务应优雅终止，不能删除已产生数据。
+
+采集中心会定时刷新活动任务：任务卡片显示当前阶段、采集或上传计数、最近一条 Agent 状态消息和更新时间。上传阶段额外显示当前文件；网络重试时显示重试提示，不计算速度或预计完成时间。
 
 真实 Runner 依赖工位本地配置的 RoboTwin 根目录、Python 解释器和暂存目录；默认保留 mock Runner，便于没有真实环境时测试。
 
 ### 5.2 数据集、Episode 与采集人
 
-数据集状态主要包括 `collecting`、`ready`、`partial`、`failed`、`cancelled`。`ready` 只表示登记和 manifest 校验完成，不表示已标注或一定可用于训练。
+数据集状态主要包括 `collecting`、`uploading`、`ready`、`partial`、`failed`、`cancelled`。`ready` 只表示登记和 manifest 校验完成，不表示已标注或一定可用于训练。
 
 数据集最重要的来源字段：
 
@@ -179,10 +182,24 @@ Agent 上传若带 `jobId`，服务端从任务恢复采集人，不使用 `agen
 上传流程：
 
 1. 数据先写入工位本地暂存目录，不在采集过程中实时写中心服务器。
-2. 采集完成后扫描允许的文件，排除 `.cache/`，生成 manifest。
-3. 文件上传到中心 `uploads/` 临时目录，逐文件校验大小和 SHA-256。
-4. 全部通过后原子移动到 `datasets/`，数据集和 Episode 才进入可用状态。
-5. ZIP 归档保留原目录结构，并排除 `.cache/`。
+2. 采集完成后扫描允许的文件，排除 `.cache/`，生成 manifest，并在任务目录保存上传状态。
+3. Agent 为每个文件创建分片上传请求，服务端将分片写入 `.partial` 文件并返回已确认偏移；任务状态中的 `uploadProgress.currentPath` 用于显示当前文件。
+4. 网络短断、Agent 重启或服务端重启后，Agent 查询上传进度，从已确认偏移继续；暂态 HTTP 错误使用退避重试，校验类错误不盲目重试。
+5. 全部文件通过大小和 SHA-256 校验后原子移动到 `datasets/`，数据集和 Episode 才进入可用状态。
+6. ZIP 归档保留原目录结构，并排除 `.cache/`。
+
+Agent 分片上传使用 `Content-Range: bytes start-end/total` 和可选的
+`X-HTStation-Chunk-Sha256`。`GET /api/v1/uploads/:uploadId` 返回每个文件的
+`uploadedBytes`、完成标记和整体进度；重复且内容一致的分片返回当前已确认偏移，
+不重复追加。Agent 在工位任务目录保存 `upload-state.json`，其中不保存 Agent Token，
+用于 Agent 重启后恢复上传。
+
+浏览器“上传数据集”按钮使用相同的分片接口。上传会话元数据保存在浏览器本地存储，
+网络短断时自动退避重试；上传过程中可以暂停，已确认的分片会保留，点击继续即可从
+服务端确认偏移恢复。刷新或重新打开页面后，数据资产页会提示未完成上传，用户重新
+选择同一目录并通过文件路径、大小和修改时间校验后继续上传。取消上传会删除服务端
+临时目录和上传会话，取消后不能恢复。
+浏览器关闭后不会在后台访问本地文件，不能承诺无交互自动续传。
 
 ### 5.3 工位删除、数据删除与历史保留
 
@@ -238,6 +255,7 @@ POST   /api/v1/agent/enroll
 GET    /api/v1/agent/jobs/next
 POST   /api/v1/agent/jobs/:jobId/accept
 POST   /api/v1/agent/jobs/:jobId/events
+POST   /api/v1/agent/jobs/:jobId/uploads/resume
 GET    /api/v1/system/storage
 GET    /api/v1/system/resources
 GET/PUT /api/v1/catalog/robotwin             # PUT 仅 admin
@@ -251,6 +269,8 @@ GET      /api/v1/jobs/:jobId
 POST     /api/v1/jobs/:jobId/stop
 POST     /api/v1/jobs/:jobId/events
 POST     /api/v1/uploads
+GET      /api/v1/uploads/:uploadId
+DELETE   /api/v1/uploads/:uploadId
 PUT      /api/v1/uploads/:uploadId/files/:relativePath
 POST     /api/v1/uploads/:uploadId/complete
 GET      /api/v1/datasets
@@ -277,7 +297,7 @@ HTSTATION_DATA_ROOT/
 ├── state.json       # JsonStore 平台元数据（开发模式）
 ├── uploads/         # 上传临时文件
 ├── datasets/        # 完成校验的数据集
-├── agent-staging/   # 工位侧暂存/Agent 任务目录
+├── agent-staging/   # 工位侧暂存/Agent 任务目录（含可恢复上传状态）
 └── logs/            # 运行日志（如启用）
 ```
 
@@ -345,7 +365,7 @@ npm run agent
 建议按风险和收益推进：
 
 1. 真实 SAPIEN 回放依赖检查、Viewer 生命周期和停止异常处理。
-2. 上传断点续传、失败重试、Agent 断线事件缓存和任务恢复。
+2. 浏览器上传的后台无交互续传、Agent 断线事件的细粒度审计以及采集进程级任务恢复。
 3. 磁盘阈值、创建任务前空间检查、缓存/临时文件清理和可审计维护入口。
 4. 数据资产跨页批量操作、异步导出、文件/Episode 懒加载和质量摘要。
 5. PostgreSQL 生产迁移、备份、MinIO/S3/NAS 与生命周期策略。
