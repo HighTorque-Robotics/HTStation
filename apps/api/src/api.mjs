@@ -40,6 +40,17 @@ const sendFile = async (response, filePath, { filename = null, removeAfter = fal
   stream.pipe(response);
 };
 
+const sendStream = (response, stream, { sizeBytes = null, filename = null, contentType = "application/octet-stream" } = {}) => {
+  response.writeHead(200, {
+    "Cache-Control": "no-store",
+    ...(sizeBytes === null ? {} : { "Content-Length": sizeBytes }),
+    "Content-Type": contentType,
+    ...(filename ? { "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}` } : {}),
+  });
+  stream.on("error", () => response.destroy());
+  stream.pipe(response);
+};
+
 const readJson = async (request) => {
   const chunks = [];
   let bytes = 0;
@@ -248,6 +259,42 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       return true;
     }
 
+    if (resource === "system" && segments[3] === "storage" && segments[4] === "quota") {
+      invariant(user, 401, "AUTH_REQUIRED", "请先登录");
+      auth.requireRole(user, ["admin"]);
+      if (request.method === "GET" && segments.length === 5) {
+        sendJson(response, 200, { data: await storage.getQuotaStatus() });
+        return true;
+      }
+    }
+
+    if (resource === "maintenance") {
+      invariant(user, 401, "AUTH_REQUIRED", "请先登录");
+      auth.requireRole(user, ["admin"]);
+      if (request.method === "GET" && segments[3] === "recycle-bin" && segments.length === 4) {
+        sendJson(response, 200, { data: storage.listRecycleBin() });
+        return true;
+      }
+      if (request.method === "GET" && segments[3] === "consistency-reports" && segments.length === 4) {
+        sendJson(response, 200, { data: storage.listConsistencyReports() });
+        return true;
+      }
+      if (request.method === "POST" && segments[3] === "cleanup" && segments.length === 4) {
+        const body = await readJson(request);
+        sendJson(response, 200, { data: await storage.cleanupExpired({ ...body, actorId: user.username }) });
+        return true;
+      }
+      if (request.method === "POST" && segments[3] === "consistency-scan" && segments.length === 4) {
+        sendJson(response, 200, { data: await storage.scanConsistency({ actorId: user.username }) });
+        return true;
+      }
+      if (request.method === "POST" && segments[3] === "recycle-bin" && segments[4] === "restore" && segments.length === 5) {
+        const body = await readJson(request);
+        sendJson(response, 200, { data: await storage.restoreDatasetFromRecycleBin(body.recycleId, user.username) });
+        return true;
+      }
+    }
+
     if (request.method === "GET" && resource === "catalog" && segments[3] === "robotwin" && segments.length === 4) {
       sendJson(response, 200, { data: service.getCatalog() });
       return true;
@@ -420,7 +467,9 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
         }
         return true;
       }
-      await sendFile(response, storage.datasetFilePath(segments[3], segments.slice(5).join("/")));
+      const file = await storage.getDatasetFile(segments[3], segments.slice(5).join("/"));
+      if (file.filePath) await sendFile(response, file.filePath);
+      else sendStream(response, file.stream, { sizeBytes: file.sizeBytes });
       return true;
     }
 

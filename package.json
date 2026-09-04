@@ -8,6 +8,7 @@
     "packages/*"
   ],
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1125.0",
     "pg": "^8.13.1"
   },
   "scripts": {
@@ -15,7 +16,9 @@
     "agent": "node apps/station-agent/src/agent.mjs",
     "start:robotwin": "./start.sh",
     "start:all": "node scripts/start-all.mjs",
-    "check": "node --check apps/web/src/app.js && node --check apps/web/src/api.js && node --check apps/web/src/upload-client.js && node --check apps/api/src/server.mjs && node --check apps/api/src/api.mjs && node --check apps/api/src/auth-service.mjs && node --check apps/api/src/data-service.mjs && node --check apps/api/src/job-service.mjs && node --check apps/api/src/postgres-store.mjs && node --check apps/api/src/seed.mjs && node --check apps/station-agent/src/agent.mjs && node --check apps/station-agent/src/robotwin-runner.mjs && node --check apps/station-agent/src/uploader.mjs && node --check scripts/start-all.mjs",
+    "backup:data": "node scripts/backup-data.mjs",
+    "restore:data": "node scripts/restore-data.mjs",
+    "check": "node --check apps/web/src/app.js && node --check apps/web/src/api.js && node --check apps/web/src/upload-client.js && node --check apps/api/src/server.mjs && node --check apps/api/src/api.mjs && node --check apps/api/src/auth-service.mjs && node --check apps/api/src/data-service.mjs && node --check apps/api/src/storage-adapter.mjs && node --check apps/api/src/job-service.mjs && node --check apps/api/src/postgres-store.mjs && node --check apps/api/src/seed.mjs && node --check apps/station-agent/src/agent.mjs && node --check apps/station-agent/src/robotwin-runner.mjs && node --check apps/station-agent/src/uploader.mjs && node --check scripts/start-all.mjs && node --check scripts/backup-data.mjs && node --check scripts/restore-data.mjs && node --check scripts/run-maintenance.mjs && bash -n scripts/backup-postgres.sh",
     "test": "node --test tests/*.test.mjs"
   }
 }

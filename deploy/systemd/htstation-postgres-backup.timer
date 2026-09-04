@@ -1,0 +1,11 @@
+[Unit]
+Description=Run HTStation PostgreSQL backup periodically
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+RandomizedDelaySec=15m
+Unit=htstation-postgres-backup.service
+
+[Install]
+WantedBy=timers.target

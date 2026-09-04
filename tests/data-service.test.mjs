@@ -230,3 +230,44 @@ test("取消未完成上传会清理临时目录和会话记录", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("上传创建会预留配额，完成或取消后释放预留", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-quota-"));
+  try {
+    const store = await new JsonStore(join(root, "state.json"), () => ({ version: 1, uploads: [], datasets: [], episodes: [] })).init();
+    const storage = new DataService({ store, dataRoot: join(root, "server-data"), quotaBytes: 10, minFreeBytes: 0 });
+    const manifest = { sourceName: "quota", files: [{ path: "payload.bin", sizeBytes: 8, sha256: "" }] };
+    const upload = await storage.createUpload({ datasetId: "DS-QUOTA", stationId: "ST-01", manifest }, "operator");
+    assert.equal((await storage.getQuotaStatus()).reservedBytes, 8);
+    await assert.rejects(() => storage.createUpload({ datasetId: "DS-QUOTA-2", stationId: "ST-01", manifest: { ...manifest, files: [{ ...manifest.files[0], sizeBytes: 4 }] } }, "operator"), (error) => error.code === "STORAGE_QUOTA_EXCEEDED");
+    await storage.deleteUpload(upload.id, "operator");
+    assert.equal((await storage.getQuotaStatus()).reservedBytes, 0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("数据集删除进入回收站并可以恢复，一致性扫描能发现缺失文件", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-governance-"));
+  try {
+    const store = await new JsonStore(join(root, "state.json"), () => ({ version: 1, uploads: [], datasets: [], episodes: [], auditLogs: [] })).init();
+    const storage = new DataService({ store, dataRoot: join(root, "server-data") });
+    const source = join(root, "source");
+    await mkdir(source, { recursive: true });
+    await writeFile(join(source, "scene_info.json"), "{}");
+    const manifest = await scanDatasetDirectory(source);
+    const upload = await storage.createUpload({ datasetId: "DS-GOV", stationId: "ST-01", manifest }, "admin");
+    await storage.writeUploadFile(upload.id, "scene_info.json", Readable.from("{}"));
+    await storage.completeUpload(upload.id);
+    const result = await storage.deleteDataset("DS-GOV", "admin");
+    assert.equal(result.deleted, true);
+    const recycleId = store.snapshot().recycleBin[0].id;
+    const restored = await storage.restoreDatasetFromRecycleBin(recycleId, "admin");
+    assert.equal(restored.id, "DS-GOV");
+    await rm(storage.datasetFilePath("DS-GOV", "scene_info.json"));
+    const report = await storage.scanConsistency();
+    assert.ok(report.issues.some((issue) => issue.type === "file_missing"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

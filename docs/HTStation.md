@@ -58,17 +58,25 @@ git diff --check 通过
 - 浏览器手动上传的跨页面恢复仍需用户重新选择同一目录；分片续传、暂态错误自动重试、进度提示和刷新前提醒已实现。
 - 采集进程级重试、跨进程恢复和更细粒度的断线事件治理。
 - 真实 SAPIEN `replay_data.py` 启动、Viewer 管理、依赖文件检查和异常处理；当前回放是服务端模拟生命周期，页面提供回放入口但不代表真实 Viewer 已启动。
-- 磁盘告警、超过阈值禁止创建任务和自动保留/清理策略的完整落地。
-- 数据存储治理仍只有基础能力：当前仅能展示文件系统用量，尚未实现创建任务/上传前的容量估算、配额预留、并发准入控制和空间耗尽时的安全降级。
-- 上传暂存、失败/部分任务产物、归档文件和孤儿文件的生命周期清理、回收站及延迟物理删除尚未落地。
-- 当前数据后端实际为本地文件系统；MinIO/S3/NAS 等对象存储适配、分片对象上传、版本控制和云端归档尚未接入。
-- 元数据与二进制文件目前分开保存，尚未实现提交协议、启动恢复、孤儿/缺失文件扫描、持续完整性校验等更强的一致性治理。
-- 数据库、数据目录和 Agent 暂存数据的自动备份、异地副本、恢复演练、RPO/RTO 目标和灾备切换尚未建立。
+- 磁盘治理已具备上传会话配额预留、配额查询和安全余量判断；任务创建前的容量估算、全局/工位并发准入和空间耗尽时的自动降级仍待补齐。
+- 生命周期治理已提供过期上传、孤儿暂存目录和回收站项目的清理接口，并支持 dry-run；服务默认每 6 小时运行一次清理，正式数据集按项目保留策略和更细粒度的删除编排仍待补齐。
+- 当前默认仍使用本地文件系统；已提供 MinIO/S3 兼容存储适配器和 multipart 接口，尚未完成生产环境的迁移工具、版本策略和高可用部署验证。
+- 已提供回收站、数据集恢复和基础孤儿/缺失/哈希不一致扫描；完整提交状态机、启动自动恢复、持续校验和并发上传锁仍属于后续增强。
+- 已提供本地状态/数据目录备份与安全恢复脚本；PostgreSQL PITR、异地副本、RPO/RTO 目标、恢复演练和灾备切换仍需结合部署环境建立。
 - 数据集跨页批量下载/删除、异步导出、文件和 Episode 详情懒加载优化。
 - Project/Tag/AnnotationTask/回收站、质量审核、标注统计、媒体在线播放。
 - 企业 SSO、组织级数据权限、生产级密码策略、限流和安全加固。
 
-以上数据治理项目仅作为后续能力储备和生产化方向记录，当前版本不承诺已实现，也不表示现在已经进入实施阶段。
+以上仍未完成的项目作为后续能力储备和生产化方向记录；已经落地的本地治理接口不等同于完成了异地灾备、集群高可用或自动化运维部署。
+
+### 2.4 当前阶段与验收边界
+
+当前项目仍处于功能开发与本地闭环验证阶段。现有测试覆盖核心业务链路和本地 systemd 部署依赖，
+但 `npm test` 通过不等同于生产验收，也不代表已经完成大规模、多节点或真实基础设施压测。
+
+在功能继续稳定前，暂不以大规模测试或正式生产上线为目标。后续应在版本范围冻结后，再安排目标 Ubuntu/Debian
+服务器上的 systemd 安装、真实 PostgreSQL 初始化与恢复演练、备份目标验证、对象存储连接测试、故障注入和
+多工位/大数据量测试，并根据测试结果决定是否进入受控生产或扩大规模。
 
 ## 3. 角色、认证与会话工位
 
@@ -263,7 +271,13 @@ POST   /api/v1/agent/jobs/:jobId/accept
 POST   /api/v1/agent/jobs/:jobId/events
 POST   /api/v1/agent/jobs/:jobId/uploads/resume
 GET    /api/v1/system/storage
+GET    /api/v1/system/storage/quota             # admin
 GET    /api/v1/system/resources
+POST   /api/v1/maintenance/cleanup              # admin
+POST   /api/v1/maintenance/consistency-scan    # admin
+GET    /api/v1/maintenance/recycle-bin         # admin
+GET    /api/v1/maintenance/consistency-reports # admin
+POST   /api/v1/maintenance/recycle-bin/restore # admin
 GET/PUT /api/v1/catalog/robotwin             # PUT 仅 admin
 ```
 
@@ -307,6 +321,20 @@ HTSTATION_DATA_ROOT/
 └── logs/            # 运行日志（如启用）
 ```
 
+数据治理配置：`HTSTATION_STORAGE_QUOTA_BYTES` 设置逻辑配额（留空时不启用逻辑配额），
+`HTSTATION_STORAGE_MIN_FREE_BYTES` 设置配额安全余量；`HTSTATION_UPLOAD_TTL_MS` 和
+`HTSTATION_RECYCLE_TTL_MS` 控制未完成上传与回收站保留时间。管理员可通过
+`GET /api/v1/system/storage/quota` 查看当前使用量和预留量，并通过维护接口执行清理和一致性扫描。
+
+生产环境可将 `HTSTATION_STORAGE_BACKEND` 设置为 `s3`，并填写 MinIO/S3 兼容服务的
+endpoint、bucket 和凭证。默认 `local` 后端保持现有单机部署行为；对象存储启用后，数据集文件
+使用 multipart/对象 API 保存，数据库只记录 bucket、prefix、manifest 和校验元数据。
+
+备份工具：`npm run backup:data [-- <backup-root>]` 将状态和数据目录复制到带时间戳的备份目录并
+生成 `backup-manifest.json`；`npm run restore:data -- <backup-dir> [target-data-root]` 仅恢复到
+不存在的目标目录，避免意外覆盖现有数据。备份目标仍需配置为独立磁盘、NAS 或对象存储挂载点，
+工具本身不替代异地复制和恢复演练。
+
 未设置 `DATABASE_URL` 时使用 JsonStore；设置后使用 PostgreSQL。数据库保存用户、会话、注册申请、工位、任务、数据集、Episode、Artifact 和审计元数据，不保存大型 HDF5 二进制内容。迁移或换服务器时必须同时迁移数据库/状态和数据目录。
 
 ### 7.2 一键启动
@@ -335,6 +363,13 @@ npm run agent
 ```
 
 默认 Web 地址：`http://127.0.0.1:4173`；Agent 状态地址：`http://127.0.0.1:4174/status`。局域网部署时，Agent 的 `HTSTATION_AGENT_SERVER_URL` 应填写服务器局域网地址，不要把远端工位误写成 `127.0.0.1`。
+
+### 7.4 Ubuntu/Debian systemd 部署
+
+小规模内网推荐不使用 Docker：由本机 PostgreSQL 保存元数据，systemd 管理 HTStation API，
+并用 systemd timer 定时执行生命周期清理、一致性扫描、数据目录备份和 PostgreSQL 备份。
+完整安装与恢复步骤见 [`deploy/systemd/README.md`](../deploy/systemd/README.md)。
+该方案仍是单机生产基线，数据备份必须放在独立磁盘、NAS 或其他异机目标上。
 
 ### 7.3 Qt 启动器
 
@@ -368,7 +403,7 @@ npm run agent
 
 ### 9.1 生产级数据治理目标（规划）
 
-以下目标用于记录未来生产化时需要补齐的约束，当前不作为已实现能力：
+以下目标用于记录未来生产化时需要补齐的约束，其中部分已有本地实现，但尚未达到完整生产级：
 
 - **容量安全**：按全局/工位/项目等维度进行空间估算、配额预留、并发准入和分级阈值控制，并把上传暂存、正式数据、归档和安全余量纳入统一核算。
 - **生命周期治理**：对未完成上传、失败产物、临时归档、回收站数据和正式数据配置可审计、可暂停、可恢复的保留与清理策略。
@@ -378,7 +413,7 @@ npm run agent
 
 ## 10. 后续工作顺序（规划储备）
 
-以下顺序是后续规划参考，不表示当前迭代已经开始实施：
+以下顺序是后续规划参考，不表示当前迭代已经开始实施；在功能开发阶段完成前，也不启动大规模生产测试：
 
 1. 真实 SAPIEN 回放依赖检查、Viewer 生命周期和停止异常处理。
 2. 浏览器上传的后台无交互续传、Agent 断线事件的细粒度审计以及采集进程级任务恢复。

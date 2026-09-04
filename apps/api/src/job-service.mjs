@@ -70,11 +70,13 @@ const setJobStatus = (job, status) => {
 };
 
 export class JobService {
-  constructor({ store, adapter, catalog, systemInfo, executionMode = "server_mock", heartbeatTimeoutMs = 15000 }) {
+  constructor({ store, adapter, catalog, systemInfo, storage = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000 }) {
     this.store = store;
     this.adapter = adapter;
     this.catalog = catalog;
     this.systemInfo = systemInfo;
+    this.storage = storage;
+    this.estimatedEpisodeBytes = Number.isSafeInteger(Number(estimatedEpisodeBytes)) ? Number(estimatedEpisodeBytes) : 0;
     this.executionMode = executionMode;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
   }
@@ -329,61 +331,73 @@ export class JobService {
     const createdAt = isoNow();
     const jobId = createId("COL");
     const datasetId = createId("DS");
-    const job = await this.store.transaction((draft) => {
-      const station = draft.stations.find((item) => item.id === input.stationId);
-      invariant(station, 404, "STATION_NOT_FOUND", `工位 ${input.stationId} 不存在`);
-      if (collectionMode === "agent") {
-        const heartbeatActive = station.lastSeenAt
-          && Date.now() - new Date(station.lastSeenAt).getTime() <= this.heartbeatTimeoutMs;
-        invariant(station.availability !== "offline" && heartbeatActive, 409, "STATION_OFFLINE", `工位 ${input.stationId} 当前离线`);
-        invariant(station.capabilities.includes("robotwin.collection"), 409, "CAPABILITY_UNAVAILABLE", "该工位不支持 RoboTwin 仿真采集");
-      }
-      this.#assertStationAvailable(draft, input.stationId);
+    await this.storage?.reserveJobCapacity({
+      jobId,
+      datasetId,
+      stationId: input.stationId,
+      bytes: input.spec.episodeCount * this.estimatedEpisodeBytes,
+    });
+    let job;
+    try {
+      job = await this.store.transaction((draft) => {
+        const station = draft.stations.find((item) => item.id === input.stationId);
+        invariant(station, 404, "STATION_NOT_FOUND", `工位 ${input.stationId} 不存在`);
+        if (collectionMode === "agent") {
+          const heartbeatActive = station.lastSeenAt
+            && Date.now() - new Date(station.lastSeenAt).getTime() <= this.heartbeatTimeoutMs;
+          invariant(station.availability !== "offline" && heartbeatActive, 409, "STATION_OFFLINE", `工位 ${input.stationId} 当前离线`);
+          invariant(station.capabilities.includes("robotwin.collection"), 409, "CAPABILITY_UNAVAILABLE", "该工位不支持 RoboTwin 仿真采集");
+        }
+        this.#assertStationAvailable(draft, input.stationId);
 
-      const nextJob = {
-        id: jobId,
-        kind: "robotwin.collection",
-        stationId: input.stationId,
-        name: input.name.trim(),
-        requestedBy,
-        requestedByName: requesterName(draft, requestedBy, requestedByName),
-        status: "queued",
-        progress: { completed: 0, target: input.spec.episodeCount, percent: 0 },
-        spec: {
+        const nextJob = {
+          id: jobId,
+          kind: "robotwin.collection",
+          stationId: input.stationId,
+          name: input.name.trim(),
+          requestedBy,
+          requestedByName: requesterName(draft, requestedBy, requestedByName),
+          status: "queued",
+          progress: { completed: 0, target: input.spec.episodeCount, percent: 0 },
+          spec: {
+            taskName: input.spec.taskName,
+            taskConfig: input.spec.taskConfig,
+            gpuId: input.spec.gpuId,
+            episodeCount: input.spec.episodeCount,
+            collectionMode,
+            overrides: structuredClone(input.spec.overrides || {}),
+          },
+          datasetId,
+          createdAt,
+          updatedAt: createdAt,
+          startedAt: null,
+          endedAt: null,
+          error: null,
+        };
+        draft.jobs.push(nextJob);
+        draft.datasets.push({
+          id: datasetId,
+          jobId,
+          stationId: input.stationId,
+          name: input.name.trim(),
+          provider: "robotwin",
+          requestedBy,
+          requestedByName: requesterName(draft, requestedBy, requestedByName),
+          status: "collecting",
           taskName: input.spec.taskName,
           taskConfig: input.spec.taskConfig,
-          gpuId: input.spec.gpuId,
-          episodeCount: input.spec.episodeCount,
-          collectionMode,
-          overrides: structuredClone(input.spec.overrides || {}),
-        },
-        datasetId,
-        createdAt,
-        updatedAt: createdAt,
-        startedAt: null,
-        endedAt: null,
-        error: null,
-      };
-      draft.jobs.push(nextJob);
-      draft.datasets.push({
-        id: datasetId,
-        jobId,
-        stationId: input.stationId,
-        name: input.name.trim(),
-        provider: "robotwin",
-        requestedBy,
-        requestedByName: requesterName(draft, requestedBy, requestedByName),
-        status: "collecting",
-        taskName: input.spec.taskName,
-        taskConfig: input.spec.taskConfig,
-        episodeCount: 0,
-        storage: { backend: "local", rootPath: null },
-        createdAt,
-        updatedAt: createdAt,
+          episodeCount: 0,
+          storage: { backend: "local", rootPath: null },
+          createdAt,
+          updatedAt: createdAt,
+        });
+        appendEvent(draft, nextJob, { type: "job.created", message: "仿真采集任务已创建" });
+        return nextJob;
       });
-      appendEvent(draft, nextJob, { type: "job.created", message: "仿真采集任务已创建" });
-      return nextJob;
-    });
+    } catch (error) {
+      await this.storage?.releaseJobCapacity(jobId);
+      throw error;
+    }
 
     const useAgent = job.spec.collectionMode === "agent"
       || (!job.spec.collectionMode && this.executionMode === "agent");
@@ -521,7 +535,7 @@ export class JobService {
 
   async reportJobEvent(jobId, event) {
     invariant(isPlainObject(event), 400, "INVALID_EVENT", "任务事件必须是 JSON 对象");
-    return this.store.transaction((draft) => {
+    const result = await this.store.transaction((draft) => {
       const job = draft.jobs.find((item) => item.id === jobId);
       invariant(job, 404, "JOB_NOT_FOUND", `任务 ${jobId} 不存在`);
 
@@ -600,6 +614,10 @@ export class JobService {
       appendEvent(draft, job, event);
       return job;
     });
+    if (["completed", "cancelled", "failed"].includes(result.status) && result.kind === "robotwin.collection") {
+      await this.storage?.releaseJobCapacity(result.id);
+    }
+    return result;
   }
 
   #validateCollection(input) {

@@ -1,0 +1,16 @@
+[Unit]
+Description=HTStation PostgreSQL backup
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=htstation
+Group=htstation
+WorkingDirectory=/opt/htstation
+EnvironmentFile=-/etc/htstation/htstation.env
+ExecStart=/bin/bash /opt/htstation/scripts/backup-postgres.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/srv/htstation-backups

@@ -8,6 +8,9 @@ export const createInitialState = () => ({
   datasets: [],
   episodes: [],
   events: [],
+  quotaReservations: [],
+  recycleBin: [],
+  consistencyReports: [],
   users: [
     {
       id: "USR-OPERATOR",

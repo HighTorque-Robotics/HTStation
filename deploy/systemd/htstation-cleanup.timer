@@ -1,0 +1,11 @@
+[Unit]
+Description=Run HTStation lifecycle cleanup periodically
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+Persistent=true
+RandomizedDelaySec=15m
+Unit=htstation-cleanup.service
+
+[Install]
+WantedBy=timers.target

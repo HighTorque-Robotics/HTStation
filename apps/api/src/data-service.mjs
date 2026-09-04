@@ -1,14 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { spawn } from "node:child_process";
-import { appendFile, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, statfs } from "node:fs/promises";
 import { basename, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { invariant } from "./errors.mjs";
 import { hashAgentToken } from "./auth-service.mjs";
+import { LocalStorageAdapter, S3StorageAdapter } from "./storage-adapter.mjs";
 
 const excludedDirectories = new Set([".cache"]);
 const maxUploadChunkBytes = 32 * 1024 * 1024;
+const defaultUploadTtlMs = 72 * 60 * 60 * 1000;
+const defaultRecycleTtlMs = 30 * 24 * 60 * 60 * 1000;
 const isoNow = () => new Date().toISOString();
 const uploadId = () => `UP-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const datasetId = () => `DS-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
@@ -59,6 +62,16 @@ const hashFile = async (filePath) => {
   return { sizeBytes, sha256: hash.digest("hex") };
 };
 
+const hashStream = async (stream) => {
+  const hash = createHash("sha256");
+  let sizeBytes = 0;
+  for await (const chunk of stream) {
+    sizeBytes += chunk.length;
+    hash.update(chunk);
+  }
+  return { sizeBytes, sha256: hash.digest("hex") };
+};
+
 const hashFileRange = async (filePath, start, length) => {
   const hash = createHash("sha256");
   let sizeBytes = 0;
@@ -101,13 +114,119 @@ export const scanDatasetDirectory = async (root) => {
 };
 
 export class DataService {
-  constructor({ store, dataRoot }) {
+  constructor({ store, dataRoot, quotaBytes = null, minFreeBytes = 0, uploadTtlMs = defaultUploadTtlMs, recycleTtlMs = defaultRecycleTtlMs, storageBackend = process.env.HTSTATION_STORAGE_BACKEND || "local", s3 = {} }) {
     this.store = store;
     this.dataRoot = resolve(dataRoot);
     this.legacyDataRoot = join(dirname(this.dataRoot), ".data");
     this.uploadRoot = join(this.dataRoot, "uploads");
     this.datasetRoot = join(this.dataRoot, "datasets");
+    this.recycleRoot = join(this.dataRoot, "recycle-bin");
+    this.quotaBytes = Number.isSafeInteger(Number(quotaBytes)) && Number(quotaBytes) > 0 ? Number(quotaBytes) : null;
+    this.minFreeBytes = Number.isSafeInteger(Number(minFreeBytes)) && Number(minFreeBytes) >= 0 ? Number(minFreeBytes) : 0;
+    this.uploadTtlMs = uploadTtlMs;
+    this.recycleTtlMs = recycleTtlMs;
+    this.storageBackend = storageBackend;
+    this.objectStorage = storageBackend === "s3"
+      ? new S3StorageAdapter({
+        bucket: s3.bucket || process.env.HTSTATION_S3_BUCKET,
+        region: s3.region || process.env.HTSTATION_S3_REGION || "us-east-1",
+        endpoint: s3.endpoint || process.env.HTSTATION_S3_ENDPOINT || null,
+        forcePathStyle: s3.forcePathStyle ?? process.env.HTSTATION_S3_FORCE_PATH_STYLE !== "false",
+        credentials: s3.accessKeyId || process.env.HTSTATION_S3_ACCESS_KEY_ID
+          ? { accessKeyId: s3.accessKeyId || process.env.HTSTATION_S3_ACCESS_KEY_ID, secretAccessKey: s3.secretAccessKey || process.env.HTSTATION_S3_SECRET_ACCESS_KEY }
+          : undefined,
+      })
+      : new LocalStorageAdapter(this.dataRoot);
     this.cancelledUploads = new Set();
+  }
+
+  async #directoryUsage(root = this.dataRoot) {
+    const directories = [root];
+    let usedBytes = 0;
+    let fileCount = 0;
+    while (directories.length) {
+      const current = directories.pop();
+      const entries = await readdir(current, { withFileTypes: true }).catch((error) => error.code === "ENOENT" ? [] : Promise.reject(error));
+      for (const entry of entries) {
+        const entryPath = join(current, entry.name);
+        if (entry.isDirectory()) directories.push(entryPath);
+        else if (entry.isFile()) {
+          const file = await stat(entryPath);
+          usedBytes += file.size;
+          fileCount += 1;
+        }
+      }
+    }
+    return { usedBytes, fileCount };
+  }
+
+  async getQuotaStatus() {
+    const [usage, filesystem] = await Promise.all([
+      this.#directoryUsage(),
+      statfs(this.dataRoot).catch(() => null),
+    ]);
+    const totalBytes = filesystem ? Number(filesystem.blocks) * Number(filesystem.bsize) : null;
+    const freeBytes = filesystem ? Number(filesystem.bavail) * Number(filesystem.bsize) : null;
+    const snapshot = this.store.snapshot();
+    const reservedBytes = (snapshot.quotaReservations || [])
+      .filter((item) => item.status === "reserved")
+      .reduce((sum, item) => sum + Number(item.bytes || 0), 0);
+    const limitBytes = this.quotaBytes || totalBytes;
+    const availableBytes = limitBytes === null ? null : Math.max(0, limitBytes - usage.usedBytes - reservedBytes);
+    return {
+      quotaBytes: this.quotaBytes,
+      usedBytes: usage.usedBytes,
+      reservedBytes,
+      availableBytes,
+      minFreeBytes: this.minFreeBytes,
+      filesystem: totalBytes === null ? null : { totalBytes, freeBytes },
+      blocked: availableBytes !== null && availableBytes <= this.minFreeBytes,
+      checkedAt: isoNow(),
+    };
+  }
+
+  async #assertFilesystemFree(bytes) {
+    const filesystem = await statfs(this.dataRoot).catch(() => null);
+    if (!filesystem || this.minFreeBytes <= 0) return;
+    const freeBytes = Number(filesystem.bavail) * Number(filesystem.bsize);
+    invariant(freeBytes - bytes >= this.minFreeBytes, 507, "STORAGE_SPACE_LOW", "文件系统可用空间低于安全余量", { freeBytes, requestedBytes: bytes, minFreeBytes: this.minFreeBytes });
+  }
+
+  #assertQuota(draft, bytes) {
+    if (!this.quotaBytes) return;
+    const reservedBytes = (draft.quotaReservations || [])
+      .filter((item) => item.status === "reserved")
+      .reduce((sum, item) => sum + Number(item.bytes || 0), 0);
+    const usedBytes = (draft.datasets || []).reduce((sum, item) => sum + Number(item.manifest?.totalBytes || 0), 0);
+    invariant(this.quotaBytes - usedBytes - reservedBytes - bytes >= this.minFreeBytes, 507, "STORAGE_QUOTA_EXCEEDED", "存储配额不足，无法创建上传会话", {
+      quotaBytes: this.quotaBytes,
+      usedBytes,
+      reservedBytes,
+      requestedBytes: bytes,
+      minFreeBytes: this.minFreeBytes,
+    });
+  }
+
+  async reserveJobCapacity({ jobId, datasetId, stationId, bytes }) {
+    if (!this.quotaBytes || !Number.isSafeInteger(bytes) || bytes <= 0) return null;
+    const timestamp = isoNow();
+    return this.store.transaction((draft) => {
+      draft.quotaReservations ||= [];
+      const existing = draft.quotaReservations.find((item) => item.jobId === jobId && item.status === "reserved");
+      if (existing) return existing;
+      this.#assertQuota(draft, bytes);
+      const reservation = { id: `JOB-${jobId}`, jobId, datasetId, stationId, bytes, status: "reserved", createdAt: timestamp, updatedAt: timestamp };
+      draft.quotaReservations.push(reservation);
+      return reservation;
+    });
+  }
+
+  async releaseJobCapacity(jobId) {
+    if (!jobId) return;
+    await this.store.transaction((draft) => {
+      draft.quotaReservations = (draft.quotaReservations || []).filter((item) => item.jobId !== jobId);
+      return null;
+    });
   }
 
   #resolveDatasetRoot(dataset) {
@@ -132,6 +251,8 @@ export class DataService {
       sha256: String(file.sha256 || "").toLowerCase(),
     }));
     files.forEach((file) => invariant(Number.isSafeInteger(file.sizeBytes) && file.sizeBytes >= 0 && (!file.sha256 || /^[a-f0-9]{64}$/.test(file.sha256)), 400, "INVALID_MANIFEST", `文件 ${file.path} 的 manifest 无效`));
+    const totalBytes = files.reduce((sum, file) => sum + file.sizeBytes, 0);
+    await this.#assertFilesystemFree(totalBytes);
     const clientKey = safeClientKey(input.clientKey);
     const stationId = String(input.stationId || "");
     const requestedDatasetId = input.datasetId === undefined || input.datasetId === null || input.datasetId === ""
@@ -143,6 +264,7 @@ export class DataService {
     try {
       const result = await this.store.transaction((draft) => {
         draft.uploads ||= [];
+        draft.quotaReservations ||= [];
         const existing = clientKey
           ? draft.uploads.find((item) => item.clientKey === clientKey && item.stationId === stationId)
           : null;
@@ -165,11 +287,16 @@ export class DataService {
           requestedByName,
           status: "uploading",
           manifest: { ...input.manifest, files },
+          totalBytes,
           manifestFingerprint: manifestFingerprint(files),
           createdAt: timestamp,
           updatedAt: timestamp,
         };
+        const jobReservation = input.jobId ? draft.quotaReservations.find((item) => item.jobId === String(input.jobId) && item.status === "reserved") : null;
+        this.#assertQuota(draft, Math.max(0, totalBytes - Number(jobReservation?.bytes || 0)));
         draft.uploads.push(record);
+        if (jobReservation) draft.quotaReservations = draft.quotaReservations.filter((item) => item !== jobReservation);
+        draft.quotaReservations.push({ id, uploadId: id, datasetId: record.datasetId, bytes: totalBytes, status: "reserved", createdAt: timestamp, updatedAt: timestamp });
         return { record, created: true };
       });
       if (!result.created) await rm(stagingPath, { recursive: true, force: true });
@@ -197,6 +324,7 @@ export class DataService {
         current.updatedAt = isoNow();
         current.cancelledBy = deletedBy;
       }
+      draft.quotaReservations = (draft.quotaReservations || []).filter((item) => item.uploadId !== id);
       return null;
     });
     await rm(join(this.uploadRoot, id), { recursive: true, force: true });
@@ -367,8 +495,41 @@ export class DataService {
     }
     const finalPath = join(this.datasetRoot, safeDatasetId(upload.datasetId));
     await mkdir(this.datasetRoot, { recursive: true });
-    const finalExists = await stat(finalPath).catch(() => null);
-    if (!finalExists) await rename(staging, finalPath);
+    let storage;
+    if (this.storageBackend === "s3") {
+      const prefix = `datasets/${safeDatasetId(upload.datasetId)}/`;
+      for (const file of upload.manifest.files) {
+        const filePath = join(staging, file.path);
+        const key = `${prefix}${file.path}`;
+        if (file.sizeBytes <= 8 * 1024 * 1024 || !this.objectStorage.createMultipartUpload) {
+          await this.objectStorage.put(key, createReadStream(filePath), {
+            expectedSize: file.sizeBytes,
+            expectedSha256: file.sha256 || null,
+            metadata: { datasetId: upload.datasetId, sha256: file.sha256 || "" },
+          });
+        } else {
+          const multipart = await this.objectStorage.createMultipartUpload(key, { datasetId: upload.datasetId, sha256: file.sha256 || "" });
+          const parts = [];
+          try {
+            const partSize = 8 * 1024 * 1024;
+            for (let offset = 0, partNumber = 1; offset < file.sizeBytes; offset += partSize, partNumber += 1) {
+              const length = Math.min(partSize, file.sizeBytes - offset);
+              parts.push(await this.objectStorage.uploadPart(key, multipart.uploadId, partNumber, createReadStream(filePath, { start: offset, end: offset + length - 1 }), length));
+            }
+            await this.objectStorage.completeMultipartUpload(key, multipart.uploadId, parts);
+          } catch (error) {
+            await this.objectStorage.abortMultipartUpload(key, multipart.uploadId).catch(() => undefined);
+            throw error;
+          }
+        }
+      }
+      await rm(staging, { recursive: true, force: true });
+      storage = { backend: "s3", bucket: this.objectStorage.bucket, prefix };
+    } else {
+      const finalExists = await stat(finalPath).catch(() => null);
+      if (!finalExists) await rename(staging, finalPath);
+      storage = { backend: "local", rootPath: finalPath };
+    }
     const episodeNumbersForDataset = episodeNumbers(upload.manifest.files);
     const completedAt = isoNow();
     const requester = resolveDatasetRequester(this.store.snapshot(), upload);
@@ -377,14 +538,14 @@ export class DataService {
       jobId: upload.jobId || null,
       stationId: upload.stationId || null,
       name: upload.name,
-      provider: "local",
+      provider: this.storageBackend,
       requestedBy: requester.requestedBy,
       requestedByName: requester.requestedByName,
       status: "ready",
       taskName: upload.taskName,
       taskConfig: upload.taskConfig,
       episodeCount: episodeNumbersForDataset.length,
-      storage: { backend: "local", rootPath: finalPath },
+      storage,
       manifest: upload.manifest,
       createdAt: upload.createdAt,
       updatedAt: completedAt,
@@ -410,6 +571,7 @@ export class DataService {
         createdAt: completedAt,
       }));
       draft.uploads = (draft.uploads || []).map((item) => item.id === id ? { ...item, status: "completed", updatedAt: completedAt, error: null } : item);
+      draft.quotaReservations = (draft.quotaReservations || []).filter((item) => item.uploadId !== id);
       return dataset;
     });
     return dataset;
@@ -417,6 +579,117 @@ export class DataService {
 
   listUploadFiles(id) {
     return this.getUpload(id).manifest.files;
+  }
+
+  async cleanupExpired({ now = Date.now(), uploadTtlMs = this.uploadTtlMs, recycleTtlMs = this.recycleTtlMs, dryRun = false, actorId = "system" } = {}) {
+    const snapshot = this.store.snapshot();
+    const expiredUploads = (snapshot.uploads || []).filter((upload) => upload.status !== "completed"
+      && now - new Date(upload.updatedAt || upload.createdAt || 0).getTime() >= uploadTtlMs);
+    const expiredRecycle = (snapshot.recycleBin || []).filter((item) => now - new Date(item.deletedAt || 0).getTime() >= recycleTtlMs);
+    const orphanUploadDirs = [];
+    for (const entry of await readdir(this.uploadRoot, { withFileTypes: true }).catch(() => [])) {
+      if (!entry.isDirectory()) continue;
+      if (!snapshot.uploads?.some((upload) => upload.id === entry.name)) orphanUploadDirs.push(entry.name);
+    }
+    if (!dryRun) {
+      for (const upload of expiredUploads) await rm(join(this.uploadRoot, upload.id), { recursive: true, force: true });
+      for (const id of orphanUploadDirs) await rm(join(this.uploadRoot, id), { recursive: true, force: true });
+      for (const item of expiredRecycle) {
+        if (item.storage?.backend === "s3") {
+          for (const object of await this.objectStorage.list(item.storage.prefix)) await this.objectStorage.delete(object.key);
+        } else if (item.path) await rm(item.path, { recursive: true, force: true });
+      }
+      await this.store.transaction((draft) => {
+        draft.uploads = (draft.uploads || []).filter((upload) => !expiredUploads.some((item) => item.id === upload.id));
+        draft.quotaReservations = (draft.quotaReservations || []).filter((item) => !expiredUploads.some((upload) => upload.id === item.uploadId));
+        draft.recycleBin = (draft.recycleBin || []).filter((item) => !expiredRecycle.some((expired) => expired.id === item.id));
+        draft.auditLogs ||= [];
+        draft.auditLogs.push({ id: randomUUID(), action: "storage.lifecycle.cleaned", actorId, targetId: null, createdAt: isoNow(), data: {
+          expiredUploadIds: expiredUploads.map((item) => item.id),
+          expiredRecycleIds: expiredRecycle.map((item) => item.id),
+          orphanUploadDirs,
+        } });
+        return null;
+      });
+    }
+    return {
+      dryRun,
+      expiredUploads: expiredUploads.map((item) => item.id),
+      expiredRecycle: expiredRecycle.map((item) => item.id),
+      orphanUploadDirs,
+    };
+  }
+
+  async scanConsistency({ persist = true, actorId = "system" } = {}) {
+    const snapshot = this.store.snapshot();
+    const issues = [];
+    for (const dataset of snapshot.datasets || []) {
+      const root = dataset.storage?.backend === "s3" ? null : this.#resolveDatasetRoot(dataset);
+      if (dataset.storage?.backend !== "s3") {
+        const rootExists = await stat(root).catch(() => null);
+        if (!rootExists?.isDirectory()) {
+          issues.push({ type: "dataset_missing", datasetId: dataset.id, path: root });
+          continue;
+        }
+      }
+      for (const file of dataset.manifest?.files || []) {
+        const digest = dataset.storage?.backend === "s3"
+          ? await hashStream(await this.objectStorage.get(`${dataset.storage.prefix}${file.path}`)).catch(() => null)
+          : await hashFile(join(root, file.path)).catch(() => null);
+        if (!digest) issues.push({ type: "file_missing", datasetId: dataset.id, path: file.path });
+        else if (digest.sizeBytes !== file.sizeBytes || (file.sha256 && digest.sha256 !== file.sha256)) {
+          issues.push({ type: "file_mismatch", datasetId: dataset.id, path: file.path, expected: file, actual: digest });
+        }
+      }
+    }
+    const knownRoots = new Set((snapshot.datasets || []).map((dataset) => safeDatasetId(dataset.id)));
+    for (const entry of await readdir(this.datasetRoot, { withFileTypes: true }).catch(() => [])) {
+      if (entry.isDirectory() && !knownRoots.has(entry.name)) issues.push({ type: "orphan_dataset_directory", path: join(this.datasetRoot, entry.name) });
+    }
+    const report = { id: randomUUID(), createdAt: isoNow(), issueCount: issues.length, issues };
+    if (persist) await this.store.transaction((draft) => {
+      draft.consistencyReports ||= [];
+      draft.consistencyReports.push(report);
+      if (draft.consistencyReports.length > 50) draft.consistencyReports.splice(0, draft.consistencyReports.length - 50);
+      draft.auditLogs ||= [];
+      draft.auditLogs.push({ id: randomUUID(), action: "storage.consistency.scanned", actorId, targetId: null, createdAt: report.createdAt, data: { issueCount: report.issueCount } });
+      return null;
+    });
+    return report;
+  }
+
+  async restoreDatasetFromRecycleBin(recycleId, restoredBy = "system") {
+    const item = this.store.snapshot().recycleBin?.find((entry) => entry.id === recycleId);
+    invariant(item, 404, "RECYCLE_ITEM_NOT_FOUND", `回收站项目 ${recycleId} 不存在`);
+    const target = join(this.datasetRoot, safeDatasetId(item.dataset.id));
+    invariant(!(await stat(target).catch(() => null)), 409, "DATASET_EXISTS", "目标数据集已存在，不能恢复");
+    await mkdir(this.datasetRoot, { recursive: true });
+    if (item.storage?.backend !== "s3") await rename(item.path, target);
+    const restored = { ...item.dataset, status: "ready", storage: { ...(item.dataset.storage || {}), backend: "local", rootPath: target }, updatedAt: isoNow() };
+    await this.store.transaction((draft) => {
+      draft.datasets ||= [];
+      draft.datasets.push(restored);
+      draft.recycleBin = (draft.recycleBin || []).filter((entry) => entry.id !== recycleId);
+      draft.auditLogs ||= [];
+      draft.auditLogs.push({ id: randomUUID(), action: "dataset.restored", actorId: restoredBy, targetId: restored.id, createdAt: isoNow(), data: { recycleId } });
+      return null;
+    });
+    return restored;
+  }
+
+  listRecycleBin() {
+    return (this.store.snapshot().recycleBin || []).map((item) => ({
+      id: item.id,
+      datasetId: item.dataset?.id || null,
+      name: item.dataset?.name || item.dataset?.id || item.id,
+      deletedAt: item.deletedAt,
+      deletedBy: item.deletedBy,
+      storage: item.storage || item.dataset?.storage || null,
+    }));
+  }
+
+  listConsistencyReports() {
+    return structuredClone(this.store.snapshot().consistencyReports || []).reverse();
   }
 
   listDatasetFiles(id) {
@@ -431,10 +704,20 @@ export class DataService {
     const activeJob = this.store.snapshot().jobs?.find((job) => job.datasetId === id && ["queued", "preparing", "running", "uploading", "stopping"].includes(job.status));
     invariant(!activeJob, 409, "DATASET_IN_USE", "数据集仍关联活动任务，不能删除");
     const rootPath = this.#resolveDatasetRoot(dataset);
-    await rm(rootPath, { recursive: true, force: true });
+    const recycleId = `RB-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
+    const recyclePath = dataset.storage?.backend === "s3" ? null : join(this.recycleRoot, recycleId);
+    if (recyclePath) {
+      await mkdir(this.recycleRoot, { recursive: true });
+      await rename(rootPath, recyclePath).catch(async (error) => {
+        if (error.code === "ENOENT") return;
+        throw error;
+      });
+    }
     await this.store.transaction((draft) => {
       draft.datasets = (draft.datasets || []).filter((item) => item.id !== id);
       draft.episodes = (draft.episodes || []).filter((item) => item.datasetId !== id);
+      draft.recycleBin ||= [];
+      draft.recycleBin.push({ id: recycleId, dataset: { ...dataset, status: "deleted" }, storage: dataset.storage, path: recyclePath, deletedAt: isoNow(), deletedBy });
       draft.auditLogs ||= [];
       draft.auditLogs.push({ id: randomUUID(), action: "dataset.deleted", actorId: deletedBy, targetId: id, createdAt: isoNow() });
       return null;
@@ -462,28 +745,57 @@ export class DataService {
   async createDatasetArchive(id) {
     const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
-    const root = this.#resolveDatasetRoot(dataset);
+    let root = this.#resolveDatasetRoot(dataset);
+    let temporaryRoot = null;
+    if (dataset.storage?.backend === "s3") {
+      temporaryRoot = await mkdtemp(join(this.dataRoot, "archive-staging-"));
+      root = temporaryRoot;
+      for (const file of dataset.manifest?.files || []) {
+        const target = join(temporaryRoot, file.path);
+        await mkdir(dirname(target), { recursive: true });
+        await pipeline(await this.objectStorage.get(`${dataset.storage.prefix}${file.path}`), createWriteStream(target));
+      }
+    }
     const files = dataset.manifest?.files || [];
     invariant(files.length > 0, 409, "DATASET_FILES_EMPTY", "该数据集没有可下载文件");
     await mkdir(join(this.dataRoot, "archives"), { recursive: true });
     const archivePath = join(this.dataRoot, "archives", `${safeDatasetId(id)}.zip`);
     await rm(archivePath, { force: true });
-    await new Promise((resolveArchive, rejectArchive) => {
-      const child = spawn("zip", ["-q", "-9", archivePath, "-@"], { cwd: root });
-      let stderr = "";
-      child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
-      child.on("error", rejectArchive);
-      child.on("close", (code) => code === 0 ? resolveArchive() : rejectArchive(new Error(stderr || `zip 退出码 ${code}`)));
-      child.stdin.on("error", rejectArchive);
-      for (const file of files) child.stdin.write(`${file.path}\n`);
-      child.stdin.end();
-    });
+    try {
+      await new Promise((resolveArchive, rejectArchive) => {
+        const child = spawn("zip", ["-q", "-9", archivePath, "-@"], { cwd: root });
+        let stderr = "";
+        child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+        child.on("error", rejectArchive);
+        child.on("close", (code) => code === 0 ? resolveArchive() : rejectArchive(new Error(stderr || `zip 退出码 ${code}`)));
+        child.stdin.on("error", rejectArchive);
+        for (const file of files) child.stdin.write(`${file.path}\n`);
+        child.stdin.end();
+      });
+    } finally {
+      if (temporaryRoot) await rm(temporaryRoot, { recursive: true, force: true });
+    }
     return { path: archivePath, filename: `${dataset.name || id}.zip` };
+  }
+
+  async getDatasetFile(id, relativePath) {
+    const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
+    invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
+    const path = safeRelativePath(relativePath);
+    const file = dataset.manifest?.files.find((item) => item.path === path);
+    invariant(file, 404, "FILE_NOT_FOUND", `文件 ${path} 不存在`);
+    if (dataset.storage?.backend === "s3") {
+      const key = `${dataset.storage.prefix}${path}`;
+      return { stream: await this.objectStorage.get(key), sizeBytes: file.sizeBytes, path };
+    }
+    const filePath = this.datasetFilePath(id, path);
+    return { stream: createReadStream(filePath), sizeBytes: file.sizeBytes, path, filePath };
   }
 
   datasetFilePath(id, relativePath) {
     const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
+    invariant(dataset.storage?.backend !== "s3", 409, "REMOTE_STORAGE_FILE", "该数据集存储在对象存储中，请通过流式接口读取");
     const path = safeRelativePath(relativePath);
     invariant(dataset.manifest?.files.some((file) => file.path === path), 404, "FILE_NOT_FOUND", `文件 ${path} 不存在`);
     const root = this.#resolveDatasetRoot(dataset);

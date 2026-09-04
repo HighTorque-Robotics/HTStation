@@ -1,0 +1,16 @@
+[Unit]
+Description=HTStation data directory backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=htstation
+Group=htstation
+WorkingDirectory=/opt/htstation
+EnvironmentFile=-/etc/htstation/htstation.env
+ExecStart=/usr/bin/node /opt/htstation/scripts/backup-data.mjs /srv/htstation-backups
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/srv/htstation-data /srv/htstation-backups

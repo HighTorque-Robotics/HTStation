@@ -24,6 +24,11 @@ export const createHTStation = async ({
   executionMode = process.env.HTSTATION_EXECUTION_MODE || "server_mock",
   adapterOptions = {},
   recoverInterrupted = true,
+  quotaBytes = process.env.HTSTATION_STORAGE_QUOTA_BYTES || null,
+  minFreeBytes = process.env.HTSTATION_STORAGE_MIN_FREE_BYTES || 0,
+  lifecycleIntervalMs = Number(process.env.HTSTATION_LIFECYCLE_INTERVAL_MS || 6 * 60 * 60 * 1000),
+  storageBackend = process.env.HTSTATION_STORAGE_BACKEND || "local",
+  s3 = {},
 } = {}) => {
   const resolvedDataFile = dataFile || process.env.HTSTATION_STATE_FILE || join(dataRoot, "state.json");
   await mkdir(dataRoot, { recursive: true });
@@ -34,8 +39,37 @@ export const createHTStation = async ({
   await auth.ensureDefaults();
   const adapter = new MockRoboTwinAdapter(adapterOptions);
   const systemInfo = new SystemInfo({ dataRoot });
-  const storage = new DataService({ store, dataRoot });
-  const service = new JobService({ store, adapter, catalog: robotwinCatalog, systemInfo, executionMode });
+  const storage = new DataService({
+    store,
+    dataRoot,
+    quotaBytes,
+    minFreeBytes,
+    uploadTtlMs: Number(process.env.HTSTATION_UPLOAD_TTL_MS || 72 * 60 * 60 * 1000),
+    recycleTtlMs: Number(process.env.HTSTATION_RECYCLE_TTL_MS || 30 * 24 * 60 * 60 * 1000),
+    storageBackend,
+    s3: {
+      ...s3,
+      bucket: s3.bucket || process.env.HTSTATION_S3_BUCKET,
+      region: s3.region || process.env.HTSTATION_S3_REGION,
+      endpoint: s3.endpoint || process.env.HTSTATION_S3_ENDPOINT,
+      forcePathStyle: s3.forcePathStyle ?? process.env.HTSTATION_S3_FORCE_PATH_STYLE !== "false",
+      accessKeyId: s3.accessKeyId || process.env.HTSTATION_S3_ACCESS_KEY_ID,
+      secretAccessKey: s3.secretAccessKey || process.env.HTSTATION_S3_SECRET_ACCESS_KEY,
+    },
+  });
+  const service = new JobService({
+    store,
+    adapter,
+    catalog: robotwinCatalog,
+    systemInfo,
+    storage,
+    estimatedEpisodeBytes: Number(process.env.HTSTATION_ESTIMATED_EPISODE_BYTES || 0),
+    executionMode,
+  });
+  const lifecycleTimer = lifecycleIntervalMs > 0
+    ? setInterval(() => storage.cleanupExpired().catch(() => undefined), lifecycleIntervalMs)
+    : null;
+  lifecycleTimer?.unref();
   if (recoverInterrupted) await service.recoverInterruptedJobs();
   const server = createAppServer({ root, service, auth, storage });
 
@@ -47,6 +81,7 @@ export const createHTStation = async ({
     storage,
     store,
     async close() {
+      if (lifecycleTimer) clearInterval(lifecycleTimer);
       await adapter.shutdown();
       if (server.listening) {
         await new Promise((resolveClose, rejectClose) => {

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run HTStation consistency scan periodically
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=true
+RandomizedDelaySec=15m
+Unit=htstation-consistency.service
+
+[Install]
+WantedBy=timers.target
