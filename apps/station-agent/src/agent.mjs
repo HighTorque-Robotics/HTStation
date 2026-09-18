@@ -5,6 +5,10 @@ import { createServer } from "node:http";
 import { hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { runHardwareDiscoveryJob } from "./device-discovery-runner.mjs";
+import { realDeviceProbe, resolveHardwareProbeConfig } from "./device-probe.mjs";
+import { runLerobotJob } from "./lerobot-runner.mjs";
+import { createPreviewHub } from "./preview-hub.mjs";
 import { runRobotwinJob } from "./robotwin-runner.mjs";
 import { resumePendingUploads } from "./uploader.mjs";
 
@@ -96,6 +100,7 @@ const readGpuInfo = async () => {
 };
 
 export const loadConfig = (env = process.env) => {
+  const hardwareProbeConfig = resolveHardwareProbeConfig({ env });
   return {
     serverUrl: normalizeServerUrl(env.HTSTATION_AGENT_SERVER_URL || "http://127.0.0.1:4173"),
     statusHost: String(env.HTSTATION_AGENT_STATUS_HOST || "127.0.0.1"),
@@ -106,7 +111,7 @@ export const loadConfig = (env = process.env) => {
     jobPollIntervalMs: numberFromEnv(env.HTSTATION_AGENT_JOB_POLL_INTERVAL_MS, 1000),
     mockEpisodeMs: numberFromEnv(env.HTSTATION_AGENT_MOCK_EPISODE_MS, 100),
     enableJobPolling: env.HTSTATION_AGENT_ENABLE_JOB_POLLING !== "false",
-    capabilities: String(env.HTSTATION_AGENT_CAPABILITIES || "robotwin.collection,robotwin.replay")
+    capabilities: String(env.HTSTATION_AGENT_CAPABILITIES || "hardware.discovery,lerobot.collection,robotwin.collection,robotwin.replay")
       .split(",").map((item) => item.trim()).filter(Boolean),
     runner: String(env.HTSTATION_AGENT_RUNNER || "mock").trim().toLowerCase(),
     robotwinRoot: env.HTSTATION_ROBOTWIN_ROOT || null,
@@ -116,6 +121,13 @@ export const loadConfig = (env = process.env) => {
     uploadChunkSizeBytes: numberFromEnv(env.HTSTATION_AGENT_UPLOAD_CHUNK_BYTES, 8 * 1024 * 1024),
     uploadMaxRetries: numberFromEnv(env.HTSTATION_AGENT_UPLOAD_MAX_RETRIES, 5),
     uploadRetryBaseMs: numberFromEnv(env.HTSTATION_AGENT_UPLOAD_RETRY_BASE_MS, 1000),
+    hardwareProbe: env.HTSTATION_AGENT_HARDWARE_PROBE === "true",
+    hardwareProbeIntervalMs: numberFromEnv(env.HTSTATION_AGENT_HARDWARE_INTERVAL_MS, 15000),
+    lerobotPython: hardwareProbeConfig.python,
+    pantheraSdkScripts: hardwareProbeConfig.sdkScripts,
+    pantheraFollowerConfig: hardwareProbeConfig.followerConfig,
+    lerobotRoot: hardwareProbeConfig.lerobotRoot,
+    lerobotControlPollIntervalMs: numberFromEnv(env.HTSTATION_LEROBOT_CONTROL_POLL_INTERVAL_MS, 200),
   };
 };
 
@@ -180,11 +192,17 @@ const runMockJob = async ({ job, config, report }) => {
   }
 };
 
-export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectHardwareInfo, jobRunner = null } = {}) => {
-  const selectedJobRunner = jobRunner || (config.runner === "robotwin" ? runRobotwinJob : runMockJob);
+export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectHardwareInfo, jobRunner = null, previewHub = createPreviewHub(), hardwareProbeImpl = realDeviceProbe } = {}) => {
+  const selectedJobRunner = jobRunner || ((input) => (
+    input.job.kind === "hardware.discovery"
+      ? runHardwareDiscoveryJob(input)
+      : input.job.kind === "lerobot.collection" ? runLerobotJob(input)
+      : config.runner === "robotwin" ? runRobotwinJob(input) : runMockJob(input)
+  ));
   let stopped = true;
   let heartbeatTimer = null;
   let pollTimer = null;
+  let hardwareTimer = null;
   let activeJobId = null;
   let resumeInFlight = null;
   let startedAt = null;
@@ -200,11 +218,11 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
 
   const runtimeConfig = () => ({ ...config, fetchImpl, serverUrl: runtime.serverUrl, token: runtime.token });
 
-  const heartbeat = async () => {
+  const heartbeat = async (knownHardwareInfo = null) => {
     if (!runtime.stationId || !runtime.token) throw new Error("Agent 尚未绑定工位，请先登录采集平台");
     lastHeartbeatAt = Date.now();
     try {
-      const info = await hardwareInfo();
+      const info = knownHardwareInfo || await hardwareInfo();
       const result = await agentRequest(fetchImpl, runtimeConfig(), "/stations/" + encodeURIComponent(runtime.stationId) + "/heartbeat", "POST", {
         ...info,
         capabilities: config.capabilities,
@@ -219,6 +237,34 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   };
 
   const reportJobEvent = (jobId, event) => agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/" + encodeURIComponent(jobId) + "/events", "POST", event, runtime.token);
+  const getJobControls = (jobId, after) => agentRequest(fetchImpl, runtimeConfig(), `/agent/jobs/${encodeURIComponent(jobId)}/controls?after=${encodeURIComponent(after)}`, "GET", undefined, runtime.token);
+
+  const probeHardware = async () => {
+    if (!config.hardwareProbe || activeJobId || !runtime.stationId || !runtime.token) return null;
+    try {
+      const hardware = await hardwareProbeImpl({
+        python: config.lerobotPython,
+        sdkScripts: config.pantheraSdkScripts,
+        followerConfig: config.pantheraFollowerConfig,
+      });
+      await agentRequest(fetchImpl, runtimeConfig(), "/stations/" + encodeURIComponent(runtime.stationId) + "/hardware", "POST", hardware, runtime.token);
+      return hardware;
+    } catch (error) {
+      console.error("[Station Agent] 硬件探测失败：" + error.message);
+      return null;
+    }
+  };
+
+  const scheduleHardwareProbe = (delayMs = config.hardwareProbeIntervalMs) => {
+    if (stopped || !config.hardwareProbe || !runtime.stationId || !runtime.token) return;
+    if (hardwareTimer) clearTimeout(hardwareTimer);
+    hardwareTimer = setTimeout(() => void runHardwareProbe(), delayMs);
+  };
+
+  const runHardwareProbe = async () => {
+    if (stopped) return;
+    try { await probeHardware(); } finally { scheduleHardwareProbe(); }
+  };
 
   const resumeUploads = async () => {
     if (resumeInFlight || !runtime.stationId || !runtime.token) return resumeInFlight;
@@ -248,7 +294,15 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       if (!nextJob) return;
       const job = await agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/" + encodeURIComponent(nextJob.id) + "/accept", "POST", {}, runtime.token);
       activeJobId = job.id;
-      await selectedJobRunner({ job, config: runtimeConfig(), report: reportJobEvent });
+      if (job.kind === "lerobot.collection") previewHub.setActiveJob(job.id);
+      await selectedJobRunner({
+        job,
+        config: runtimeConfig(),
+        report: reportJobEvent,
+        getControls: getJobControls,
+        publishPreview: (jobId, message) => previewHub.publish(jobId, message),
+        clearPreview: (jobId) => previewHub.clear(jobId),
+      });
     } catch (error) {
       console.error("[Station Agent] " + (runtime.stationId || "未绑定工位") + " 任务执行失败：" + error.message);
     } finally {
@@ -295,6 +349,8 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   };
 
   return {
+    previewHub,
+    getServerOrigin: () => new URL(runtime.serverUrl).origin,
     heartbeat,
     pollJobs,
     bindSession: (challenge) => agentRequest(fetchImpl, runtimeConfig(), "/auth/station-context/bind", "POST", { challenge }, runtime.token),
@@ -310,9 +366,14 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       runtime.token = result.agentToken;
       runtime.serverUrl = enrollmentConfig.serverUrl;
       runtime.identityStatus = "registered";
-      await heartbeat();
-      await resumeUploads();
+      // 入网结果不能等待电机探测或上传恢复，否则浏览器会话绑定请求会超时。
+      // 复用本次已读取的主机信息，避免重复执行 GPU 等耗时查询。
+      await heartbeat(info);
+      void resumeUploads().catch((error) => console.error("[Station Agent] 上传恢复失败：" + error.message));
+      if (heartbeatTimer) clearTimeout(heartbeatTimer);
       scheduleHeartbeat();
+      scheduleHardwareProbe(0);
+      if (pollTimer) clearTimeout(pollTimer);
       if (config.enableJobPolling) schedulePoll();
       return { station: result.station, matched: result.matched };
     },
@@ -336,6 +397,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       if (runtime.stationId && runtime.token) {
         await runHeartbeat();
         await resumeUploads();
+        if (config.hardwareProbe) { await probeHardware(); scheduleHardwareProbe(); }
         if (config.enableJobPolling) await runPoll();
       }
     },
@@ -343,8 +405,10 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       stopped = true;
       if (heartbeatTimer) clearTimeout(heartbeatTimer);
       if (pollTimer) clearTimeout(pollTimer);
+      if (hardwareTimer) clearTimeout(hardwareTimer);
       heartbeatTimer = null;
       pollTimer = null;
+      hardwareTimer = null;
     },
   };
 };
@@ -405,6 +469,7 @@ export const createAgentStatusServer = (agent, { host = "127.0.0.1", port = 4174
     });
     response.end(body);
   });
+  const previewServer = agent.previewHub?.attach(server, { allowedOrigin: () => agent.getServerOrigin() });
 
   return {
     server,
@@ -426,6 +491,8 @@ export const createAgentStatusServer = (agent, { host = "127.0.0.1", port = 4174
       });
     },
     close() {
+      previewServer?.clients?.forEach((client) => client.close());
+      previewServer?.close();
       if (!server.listening) return Promise.resolve();
       return new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
     },

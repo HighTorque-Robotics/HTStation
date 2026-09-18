@@ -53,7 +53,7 @@ const bindLocalAgentSession = (challenge) => localAgentRequest("/bind-session", 
 const enrollLocalAgentSession = (challenge) => localAgentRequest("/enroll-session", {
   method: "POST",
   body: JSON.stringify({ challenge }),
-});
+}, { timeoutMs: 15000 });
 
 export const api = {
   getHealth: () => request("/health"),
@@ -85,6 +85,7 @@ export const api = {
   getConsistencyReports: () => request("/maintenance/consistency-reports"),
   restoreFromRecycleBin: (recycleId) => request("/maintenance/recycle-bin/restore", json("POST", { recycleId })),
   getStations: () => request("/stations"),
+  scanHardware: (stationId, body = {}) => request(`/stations/${encodeURIComponent(stationId)}/hardware-discovery`, json("POST", body)),
   getCatalog: () => request("/catalog/robotwin"),
   updateCatalog: (body) => request("/catalog/robotwin", json("PUT", body)),
   getJobs: () => request("/jobs"),
@@ -124,6 +125,8 @@ export const api = {
   }),
   completeUpload: (uploadId, { signal } = {}) => request(`/uploads/${encodeURIComponent(uploadId)}/complete`, { method: "POST", signal }),
   createCollection: (body) => request("/jobs", json("POST", { kind: "robotwin.collection", ...body })),
+  createLerobotCollection: (body) => request("/jobs", json("POST", { kind: "lerobot.collection", ...body })),
+  controlLerobotJob: (jobId, command) => request(`/jobs/${encodeURIComponent(jobId)}/control`, json("POST", { command })),
   stopJob: (jobId) => request(`/jobs/${encodeURIComponent(jobId)}/stop`, { method: "POST" }),
   createReplay: (body) => request("/replays", json("POST", body)),
   stopReplay: (jobId) => request(`/replays/${encodeURIComponent(jobId)}/stop`, { method: "POST" }),

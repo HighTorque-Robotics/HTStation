@@ -4,6 +4,8 @@ import { createAgentToken, hashAgentToken } from "./auth-service.mjs";
 
 export const activeJobStatuses = new Set(["queued", "preparing", "running", "uploading", "stopping"]);
 const stoppableJobStatuses = new Set(["queued", "preparing", "running", "stopping"]);
+const lerobotPhases = new Set(["connecting", "ready", "recording", "saving", "resetting", "finalizing"]);
+const lerobotControlCommands = new Set(["start_episode", "end_episode", "rerecord_episode", "stop_recording"]);
 
 const allowedTransitions = {
   queued: new Set(["preparing", "running", "stopping", "cancelled", "failed"]),
@@ -26,9 +28,61 @@ const requesterName = (draft, requestedBy, requestedByName) => (
     : draft.users?.find((user) => user.username === requestedBy)?.displayName || null
 );
 
-const publicStation = (station) => {
-  const { agentTokenHash, hardwareFingerprintHash, ...safeStation } = station;
+const publicStation = (station, { includeHardware = false } = {}) => {
+  const { agentTokenHash, hardwareFingerprintHash, hardwareSnapshot, hardwareSummary, ...safeStation } = station;
+  if (includeHardware) safeStation.hardwareSummary = hardwareSummary || null;
   return safeStation;
+};
+
+const validateHardwareReport = (hardware) => {
+  invariant(isPlainObject(hardware), 400, "INVALID_HARDWARE_REPORT", "硬件识别结果必须是 JSON 对象");
+  invariant(Array.isArray(hardware.devices), 400, "INVALID_HARDWARE_REPORT", "硬件识别结果必须包含设备列表");
+  const devices = hardware.devices.map((device) => {
+    invariant(isPlainObject(device), 400, "INVALID_HARDWARE_REPORT", "设备记录必须是 JSON 对象");
+    invariant(nonEmptyString(device.id), 400, "INVALID_HARDWARE_REPORT", "设备 ID 不能为空");
+    invariant(["robot", "camera"].includes(device.kind), 400, "INVALID_HARDWARE_REPORT", "设备类型无效");
+    invariant(typeof device.connected === "boolean" && typeof device.ready === "boolean", 400, "INVALID_HARDWARE_REPORT", "设备连接状态无效");
+    return {
+      id: device.id.trim(),
+      kind: device.kind,
+      family: nonEmptyString(device.family) ? device.family.trim() : null,
+      role: nonEmptyString(device.role) ? device.role.trim() : null,
+      model: nonEmptyString(device.model) ? device.model.trim() : null,
+      connected: device.connected,
+      ready: device.ready,
+      motorCount: Number.isInteger(device.motorCount) ? device.motorCount : null,
+      frameVerified: typeof device.frameVerified === "boolean" ? device.frameVerified : null,
+      jointNames: Array.isArray(device.jointNames) ? device.jointNames.filter(nonEmptyString).slice(0, 32) : [],
+    };
+  });
+  invariant(new Set(devices.map((device) => device.id)).size === devices.length, 409, "DUPLICATE_HARDWARE_DEVICE", "设备 ID 不能重复");
+  const errors = Array.isArray(hardware.errors) ? hardware.errors.slice(0, 16).map((error) => ({
+    code: nonEmptyString(error?.code) ? error.code.trim() : "HARDWARE_PROBE_FAILED",
+    message: nonEmptyString(error?.message) ? error.message.trim() : "硬件探测失败",
+  })) : [];
+  const robots = devices.filter((device) => device.kind === "robot");
+  const cameras = devices.filter((device) => device.kind === "camera");
+  const connectedArmCount = robots.filter((device) => device.connected).length;
+  const readyCameraCount = cameras.filter((device) => device.ready).length;
+  const armConnectionStatus = robots.length === 0
+    ? errors.length ? "error" : "disconnected"
+    : connectedArmCount === robots.length ? "connected" : connectedArmCount > 0 ? "partial" : "disconnected";
+  return {
+    schemaVersion: Number(hardware.schemaVersion) || 1,
+    scannedAt: nonEmptyString(hardware.scannedAt) ? new Date(hardware.scannedAt).toISOString() : isoNow(),
+    devices,
+    errors,
+    summary: {
+      armCount: robots.length,
+      connectedArmCount,
+      armConnectionStatus,
+      cameraCount: cameras.length,
+      readyCameraCount,
+      hardwareReady: robots.length > 0 && cameras.length > 0
+        && connectedArmCount === robots.length
+        && readyCameraCount === cameras.length,
+    },
+  };
 };
 
 const appendEvent = (draft, job, event) => {
@@ -167,7 +221,7 @@ export class JobService {
     return this.systemInfo.getResources();
   }
 
-  listStations() {
+  listStations({ includeHardware = false, hardwareStationId = null } = {}) {
     const state = this.store.snapshot();
     const now = Date.now();
     return state.stations.filter((station) => !station.deletedAt).map((station) => {
@@ -178,7 +232,7 @@ export class JobService {
         ...station,
         status: station.availability === "offline" || heartbeatExpired ? "offline" : activeJob ? "busy" : "online",
         activeJobId: activeJob?.id || null,
-      });
+      }, { includeHardware: includeHardware && (!hardwareStationId || station.id === hardwareStationId) });
     });
   }
 
@@ -271,6 +325,19 @@ export class JobService {
       station.availability = "online";
       station.lastSeenAt = isoNow();
       return publicStation(station);
+    });
+  }
+
+  async updateStationHardware(stationId, payload, agentToken = null) {
+    invariant(nonEmptyString(agentToken), 401, "INVALID_AGENT_TOKEN", "工位 Agent 凭证缺失");
+    const hardware = validateHardwareReport(payload);
+    return this.store.transaction((draft) => {
+      const station = draft.stations.find((item) => item.id === stationId && !item.deletedAt);
+      invariant(station, 404, "STATION_NOT_FOUND", `工位 ${stationId} 不存在`);
+      invariant(station.agentTokenHash && hashAgentToken(agentToken) === station.agentTokenHash, 401, "INVALID_AGENT_TOKEN", "工位 Agent 凭证无效");
+      station.hardwareSnapshot = { ...hardware, stationId };
+      station.hardwareSummary = { ...hardware.summary, checkedAt: hardware.scannedAt };
+      return publicStation(station, { includeHardware: true });
     });
   }
 
@@ -411,6 +478,152 @@ export class JobService {
     return job;
   }
 
+  async createLerobotCollection(input, requestedBy = "operator", requestedByName = null) {
+    this.#validateLerobotCollection(input);
+    const createdAt = isoNow();
+    const jobId = createId("LRC");
+    const datasetId = createId("DS");
+    await this.storage?.reserveJobCapacity({
+      jobId,
+      datasetId,
+      stationId: input.stationId,
+      bytes: input.spec.episodeCount * this.estimatedEpisodeBytes,
+    });
+    try {
+      return await this.store.transaction((draft) => {
+        const station = draft.stations.find((item) => item.id === input.stationId && !item.deletedAt);
+        invariant(station, 404, "STATION_NOT_FOUND", `工位 ${input.stationId} 不存在`);
+        const heartbeatActive = station.lastSeenAt
+          && Date.now() - new Date(station.lastSeenAt).getTime() <= this.heartbeatTimeoutMs;
+        invariant(station.availability !== "offline" && heartbeatActive, 409, "STATION_OFFLINE", `工位 ${input.stationId} 当前离线`);
+        invariant(station.capabilities.includes("lerobot.collection"), 409, "CAPABILITY_UNAVAILABLE", "该工位不支持 LeRobot 采集");
+        invariant(station.hardwareSummary?.checkedAt && Date.now() - new Date(station.hardwareSummary.checkedAt).getTime() <= 60000, 409, "HARDWARE_STATUS_STALE", "硬件状态已过期，请等待 Agent 重新检测");
+        const follower = station.hardwareSnapshot?.devices?.find((device) => device.kind === "robot" && device.role === "follower");
+        const readyCameras = station.hardwareSnapshot?.devices?.filter((device) => device.kind === "camera" && device.ready) || [];
+        invariant(follower?.ready, 409, "FOLLOWER_NOT_READY", "Panthera Follower 尚未就绪，不能开始采集");
+        invariant(readyCameras.length > 0, 409, "CAMERA_NOT_READY", "没有可用的采集相机，不能开始采集");
+        this.#assertStationAvailable(draft, input.stationId);
+        const job = {
+          id: jobId,
+          kind: "lerobot.collection",
+          stationId: input.stationId,
+          name: input.name.trim(),
+          requestedBy,
+          requestedByName: requesterName(draft, requestedBy, requestedByName),
+          status: "queued",
+          progress: { completed: 0, target: input.spec.episodeCount, percent: 0 },
+          spec: {
+            mode: "manual_teaching",
+            singleTask: input.spec.singleTask.trim(),
+            episodeCount: input.spec.episodeCount,
+            episodeTimeS: Number(input.spec.episodeTimeS),
+            resetTimeS: Number(input.spec.resetTimeS),
+            fps: Number(input.spec.fps),
+            video: input.spec.video !== false,
+          },
+          runtime: { phase: "connecting", episodeIndex: 0, cameras: [], updatedAt: createdAt },
+          controls: [],
+          datasetId,
+          createdAt,
+          updatedAt: createdAt,
+          startedAt: null,
+          endedAt: null,
+          error: null,
+        };
+        draft.jobs.push(job);
+        draft.datasets.push({
+          id: datasetId,
+          jobId,
+          stationId: input.stationId,
+          name: input.name.trim(),
+          provider: "lerobot",
+          format: "lerobot-v3",
+          requestedBy,
+          requestedByName: requesterName(draft, requestedBy, requestedByName),
+          status: "collecting",
+          taskName: input.spec.singleTask.trim(),
+          taskConfig: "manual_teaching",
+          episodeCount: 0,
+          storage: { backend: "local", rootPath: null },
+          createdAt,
+          updatedAt: createdAt,
+        });
+        appendEvent(draft, job, { type: "job.created", message: "LeRobot 单臂手动示教任务已创建" });
+        return job;
+      });
+    } catch (error) {
+      await this.storage?.releaseJobCapacity(jobId);
+      throw error;
+    }
+  }
+
+  async queueLerobotControl(jobId, input, requestedBy = "operator") {
+    invariant(isPlainObject(input) && lerobotControlCommands.has(input.command), 400, "INVALID_LEROBOT_CONTROL", "LeRobot 控制命令无效");
+    return this.store.transaction((draft) => {
+      const job = draft.jobs.find((item) => item.id === jobId);
+      invariant(job, 404, "JOB_NOT_FOUND", `任务 ${jobId} 不存在`);
+      invariant(job.kind === "lerobot.collection", 409, "INVALID_JOB_KIND", "该任务不是 LeRobot 采集任务");
+      invariant(["preparing", "running"].includes(job.status), 409, "JOB_NOT_ACTIVE", "LeRobot 任务当前不可控制");
+      invariant(!job.runtime?.pendingControl, 409, "LEROBOT_CONTROL_PENDING", "上一条控制命令仍在处理中");
+      const phase = job.runtime?.phase;
+      if (input.command === "start_episode") invariant(phase === "ready", 409, "LEROBOT_NOT_READY", "当前不能开始 Episode");
+      if (["end_episode", "rerecord_episode"].includes(input.command)) invariant(phase === "recording", 409, "LEROBOT_NOT_RECORDING", "当前没有正在录制的 Episode");
+      const sequence = Number(job.controls?.at(-1)?.sequence || 0) + 1;
+      const control = { sequence, command: input.command, requestedBy, createdAt: isoNow() };
+      job.controls ||= [];
+      job.controls.push(control);
+      if (job.controls.length > 100) job.controls.splice(0, job.controls.length - 100);
+      job.updatedAt = control.createdAt;
+      job.runtime = { ...(job.runtime || {}), pendingControl: input.command, updatedAt: control.createdAt };
+      if (input.command === "stop_recording") job.runtime.stopRequested = true;
+      appendEvent(draft, job, { type: "lerobot.control.queued", message: `已发送控制命令：${input.command}` });
+      return { jobId, ...control };
+    });
+  }
+
+  getAgentLerobotControls(jobId, stationId, after = 0) {
+    const job = this.getJob(jobId);
+    invariant(job.stationId === stationId, 403, "STATION_BINDING_MISMATCH", "Agent 只能读取自身工位的任务控制命令");
+    invariant(job.kind === "lerobot.collection", 409, "INVALID_JOB_KIND", "该任务不是 LeRobot 采集任务");
+    return (job.controls || []).filter((control) => control.sequence > Number(after || 0));
+  }
+
+  async createHardwareDiscovery(input, requestedBy = "admin", requestedByName = null) {
+    invariant(isPlainObject(input), 400, "INVALID_BODY", "硬件识别请求必须是 JSON 对象");
+    invariant(nonEmptyString(input.stationId), 400, "STATION_REQUIRED", "必须选择执行识别的工位");
+    const createdAt = isoNow();
+    const jobId = createId("HW");
+    return this.store.transaction((draft) => {
+      const station = draft.stations.find((item) => item.id === input.stationId && !item.deletedAt);
+      invariant(station, 404, "STATION_NOT_FOUND", `工位 ${input.stationId} 不存在`);
+      const heartbeatActive = station.lastSeenAt
+        && Date.now() - new Date(station.lastSeenAt).getTime() <= this.heartbeatTimeoutMs;
+      invariant(station.availability !== "offline" && heartbeatActive, 409, "STATION_OFFLINE", `工位 ${input.stationId} 当前离线`);
+      invariant(station.capabilities.includes("hardware.discovery"), 409, "CAPABILITY_UNAVAILABLE", "该工位不支持硬件识别");
+      this.#assertStationAvailable(draft, input.stationId);
+      const job = {
+        id: jobId,
+        kind: "hardware.discovery",
+        stationId: input.stationId,
+        name: nonEmptyString(input.name) ? input.name.trim() : `工位 ${input.stationId} 硬件识别`,
+        requestedBy,
+        requestedByName: requesterName(draft, requestedBy, requestedByName),
+        status: "queued",
+        progress: { completed: 0, target: 1, percent: 0 },
+        spec: { verifyCommunication: input.verifyCommunication !== false, verifyCameraFrame: input.verifyCameraFrame !== false },
+        datasetId: null,
+        createdAt,
+        updatedAt: createdAt,
+        startedAt: null,
+        endedAt: null,
+        error: null,
+      };
+      draft.jobs.push(job);
+      appendEvent(draft, job, { type: "job.created", message: "硬件识别任务已创建" });
+      return job;
+    });
+  }
+
   async createReplay(input, requestedBy = "operator", requestedByName = null) {
     invariant(isPlainObject(input), 400, "INVALID_BODY", "回放请求必须是 JSON 对象");
     invariant(nonEmptyString(input.episodeId), 400, "EPISODE_REQUIRED", "必须选择一条轨迹");
@@ -542,7 +755,43 @@ export class JobService {
       // 适配器停止时，已经进入终态的任务可能仍有一个在途事件；终态任务不再接受后续进度或失败事件。
       if (["completed", "cancelled", "failed"].includes(job.status)) return job;
 
-      if (event.type === "episode.completed") {
+      if (event.type === "lerobot.cameras.updated") {
+        invariant(job.kind === "lerobot.collection", 409, "INVALID_EVENT", "只有 LeRobot 任务可以上报相机列表");
+        job.runtime = { ...(job.runtime || {}), cameras: Array.isArray(event.cameras) ? event.cameras.filter(nonEmptyString).slice(0, 16) : [], updatedAt: isoNow() };
+        job.updatedAt = job.runtime.updatedAt;
+      } else if (event.type === "lerobot.phase.updated") {
+        invariant(job.kind === "lerobot.collection", 409, "INVALID_EVENT", "只有 LeRobot 任务可以上报采集阶段");
+        invariant(lerobotPhases.has(event.phase), 400, "INVALID_LEROBOT_PHASE", "LeRobot 采集阶段无效");
+        if (job.status === "preparing") setJobStatus(job, "running");
+        invariant(job.status === "running", 409, "INVALID_EVENT", "LeRobot 任务当前不能更新采集阶段");
+        job.runtime = {
+          ...(job.runtime || {}),
+          phase: event.phase,
+          episodeIndex: Number.isInteger(event.episodeIndex) ? event.episodeIndex : job.progress.completed,
+          cameras: Array.isArray(event.cameras) ? event.cameras.filter(nonEmptyString).slice(0, 16) : job.runtime?.cameras || [],
+          episodeStartedAt: event.phase === "recording" ? isoNow() : event.phase === "ready" ? null : job.runtime?.episodeStartedAt || null,
+          updatedAt: isoNow(),
+          pendingControl: null,
+        };
+        job.updatedAt = job.runtime.updatedAt;
+      } else if (event.type === "lerobot.episode.saved") {
+        invariant(job.kind === "lerobot.collection" && job.status === "running", 409, "INVALID_EVENT", "当前任务不能登记 LeRobot Episode");
+        if (job.progress.completed < job.progress.target) job.progress.completed += 1;
+        job.progress.percent = Math.round((job.progress.completed / job.progress.target) * 100);
+        job.runtime = { ...(job.runtime || {}), phase: job.progress.completed >= job.progress.target ? "finalizing" : "ready", episodeIndex: job.progress.completed, episodeStartedAt: null, pendingControl: null, updatedAt: isoNow() };
+        job.updatedAt = job.runtime.updatedAt;
+      } else if (event.type === "hardware.discovery.completed") {
+        invariant(job.kind === "hardware.discovery", 409, "INVALID_EVENT", "只有硬件识别任务可以上报硬件结果");
+        invariant(["preparing", "running"].includes(job.status), 409, "INVALID_EVENT", "任务当前不能上报硬件结果");
+        const hardware = validateHardwareReport(event.hardware);
+        const station = draft.stations.find((item) => item.id === job.stationId);
+        invariant(station, 404, "STATION_NOT_FOUND", `工位 ${job.stationId} 不存在`);
+        station.hardwareSnapshot = { ...hardware, stationId: station.id };
+        station.hardwareSummary = { ...hardware.summary, checkedAt: hardware.scannedAt };
+        setJobStatus(job, "completed");
+        job.progress.completed = 1;
+        job.progress.percent = 100;
+      } else if (event.type === "episode.completed") {
         invariant(job.kind === "robotwin.collection", 409, "INVALID_EVENT", "只有采集任务可以上报轨迹完成事件");
         invariant(job.status === "running", 409, "INVALID_EVENT", "采集任务未运行，不能登记轨迹");
         if (job.progress.completed < job.progress.target) {
@@ -593,8 +842,12 @@ export class JobService {
       } else if (event.status) {
         setJobStatus(job, event.status);
         if (event.status === "completed") {
-          job.progress.completed = job.progress.target;
-          job.progress.percent = 100;
+          if (job.kind === "lerobot.collection") {
+            job.progress.percent = Math.round((job.progress.completed / job.progress.target) * 100);
+          } else {
+            job.progress.completed = job.progress.target;
+            job.progress.percent = 100;
+          }
         }
         if (event.status === "failed") {
           job.error = { code: event.code || "ADAPTER_FAILED", message: event.message || "任务执行失败" };
@@ -614,7 +867,7 @@ export class JobService {
       appendEvent(draft, job, event);
       return job;
     });
-    if (["completed", "cancelled", "failed"].includes(result.status) && result.kind === "robotwin.collection") {
+    if (["completed", "cancelled", "failed"].includes(result.status) && ["robotwin.collection", "lerobot.collection"].includes(result.kind)) {
       await this.storage?.releaseJobCapacity(result.id);
     }
     return result;
@@ -634,6 +887,19 @@ export class JobService {
     invariant(Number.isInteger(input.spec.episodeCount) && input.spec.episodeCount >= 1 && input.spec.episodeCount <= 1000, 400, "INVALID_EPISODE_COUNT", "目标轨迹数必须为 1 到 1000 的整数");
     invariant(Number.isInteger(input.spec.gpuId) && input.spec.gpuId >= 0 && input.spec.gpuId <= 15, 400, "INVALID_GPU_ID", "GPU 编号必须为 0 到 15 的整数");
     invariant(input.spec.overrides === undefined || isPlainObject(input.spec.overrides), 400, "INVALID_ROBOTWIN_OVERRIDES", "RoboTwin 高级参数必须是 JSON 对象");
+  }
+
+  #validateLerobotCollection(input) {
+    invariant(isPlainObject(input), 400, "INVALID_BODY", "LeRobot 采集请求必须是 JSON 对象");
+    invariant(nonEmptyString(input.name), 400, "NAME_REQUIRED", "必须填写任务名称");
+    invariant(nonEmptyString(input.stationId), 400, "STATION_REQUIRED", "必须选择执行工位");
+    invariant(isPlainObject(input.spec), 400, "SPEC_REQUIRED", "必须提供 LeRobot 采集参数");
+    invariant((input.spec.mode || "manual_teaching") === "manual_teaching", 400, "INVALID_LEROBOT_MODE", "第一阶段只支持单臂手动示教");
+    invariant(nonEmptyString(input.spec.singleTask), 400, "TASK_NAME_REQUIRED", "必须填写示教任务描述");
+    invariant(Number.isInteger(input.spec.episodeCount) && input.spec.episodeCount >= 1 && input.spec.episodeCount <= 1000, 400, "INVALID_EPISODE_COUNT", "目标 Episode 数必须为 1 到 1000 的整数");
+    invariant(Number.isFinite(Number(input.spec.episodeTimeS)) && Number(input.spec.episodeTimeS) >= 1 && Number(input.spec.episodeTimeS) <= 600, 400, "INVALID_EPISODE_TIME", "单条最长时长必须为 1 到 600 秒");
+    invariant(Number.isFinite(Number(input.spec.resetTimeS)) && Number(input.spec.resetTimeS) >= 0 && Number(input.spec.resetTimeS) <= 600, 400, "INVALID_RESET_TIME", "复位等待必须为 0 到 600 秒");
+    invariant(Number.isInteger(input.spec.fps) && input.spec.fps >= 1 && input.spec.fps <= 60, 400, "INVALID_FPS", "采集帧率必须为 1 到 60 的整数");
   }
 
   #assertStationAvailable(draft, stationId) {

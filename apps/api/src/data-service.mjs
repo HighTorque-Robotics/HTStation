@@ -251,6 +251,14 @@ export class DataService {
       sha256: String(file.sha256 || "").toLowerCase(),
     }));
     files.forEach((file) => invariant(Number.isSafeInteger(file.sizeBytes) && file.sizeBytes >= 0 && (!file.sha256 || /^[a-f0-9]{64}$/.test(file.sha256)), 400, "INVALID_MANIFEST", `文件 ${file.path} 的 manifest 无效`));
+    const format = input.format || input.manifest?.format || null;
+    if (format === "lerobot-v3") {
+      const episodes = input.manifest?.metadata?.episodes;
+      invariant(Array.isArray(episodes) && episodes.length > 0 && episodes.length <= 1000, 400, "INVALID_LEROBOT_MANIFEST", "LeRobot manifest 必须包含 Episode 元数据");
+      const indices = episodes.map((episode) => Number(episode.episodeIndex));
+      invariant(indices.every(Number.isInteger) && new Set(indices).size === indices.length, 400, "INVALID_LEROBOT_MANIFEST", "LeRobot Episode 编号无效");
+      invariant(episodes.every((episode) => Number.isInteger(Number(episode.length)) && Number(episode.length) > 0), 400, "INVALID_LEROBOT_MANIFEST", "LeRobot Episode 帧数无效");
+    }
     const totalBytes = files.reduce((sum, file) => sum + file.sizeBytes, 0);
     await this.#assertFilesystemFree(totalBytes);
     const clientKey = safeClientKey(input.clientKey);
@@ -283,6 +291,8 @@ export class DataService {
           name: String(input.name || input.manifest.sourceName || id),
           taskName: input.taskName || null,
           taskConfig: input.taskConfig || null,
+          format,
+          provider: input.provider || null,
           requestedBy,
           requestedByName,
           status: "uploading",
@@ -530,7 +540,12 @@ export class DataService {
       if (!finalExists) await rename(staging, finalPath);
       storage = { backend: "local", rootPath: finalPath };
     }
-    const episodeNumbersForDataset = episodeNumbers(upload.manifest.files);
+    const lerobotEpisodes = upload.manifest?.format === "lerobot-v3" && Array.isArray(upload.manifest?.metadata?.episodes)
+      ? upload.manifest.metadata.episodes
+      : null;
+    const episodeNumbersForDataset = lerobotEpisodes
+      ? lerobotEpisodes.map((episode) => Number(episode.episodeIndex)).sort((left, right) => left - right)
+      : episodeNumbers(upload.manifest.files);
     const completedAt = isoNow();
     const requester = resolveDatasetRequester(this.store.snapshot(), upload);
     const dataset = {
@@ -538,7 +553,8 @@ export class DataService {
       jobId: upload.jobId || null,
       stationId: upload.stationId || null,
       name: upload.name,
-      provider: this.storageBackend,
+      provider: upload.provider || (upload.manifest?.format === "lerobot-v3" ? "lerobot" : this.storageBackend),
+      format: upload.format || upload.manifest?.format || null,
       requestedBy: requester.requestedBy,
       requestedByName: requester.requestedByName,
       status: "ready",
@@ -556,20 +572,32 @@ export class DataService {
       draft.datasets = draft.datasets.filter((item) => item.id !== dataset.id);
       draft.datasets.push(dataset);
       draft.episodes = draft.episodes.filter((item) => item.datasetId !== dataset.id);
-      episodeNumbersForDataset.forEach((sequence) => draft.episodes.push({
-        id: `${dataset.id}-EP-${String(sequence).padStart(6, "0")}`,
-        datasetId: dataset.id,
-        jobId: dataset.jobId,
-        stationId: dataset.stationId,
-        sequence,
-        artifacts: {
-          root: `episode${sequence}`,
-          hdf5Path: `data/episode${sequence}.hdf5`,
-          trajectoryPath: `_traj_data/episode${sequence}.pkl`,
-        },
-        quality: "pending",
-        createdAt: completedAt,
-      }));
+      episodeNumbersForDataset.forEach((sequence) => {
+        const lerobotEpisode = lerobotEpisodes?.find((episode) => Number(episode.episodeIndex) === sequence);
+        draft.episodes.push({
+          id: `${dataset.id}-EP-${String(sequence).padStart(6, "0")}`,
+          datasetId: dataset.id,
+          jobId: dataset.jobId,
+          stationId: dataset.stationId,
+          sequence,
+          task: lerobotEpisode?.tasks?.[0] || dataset.taskName,
+          frames: lerobotEpisode?.length || null,
+          durationSeconds: lerobotEpisode?.durationSeconds || null,
+          artifacts: lerobotEpisode ? {
+            format: "lerobot-v3",
+            dataChunkIndex: lerobotEpisode.dataChunkIndex ?? null,
+            dataFileIndex: lerobotEpisode.dataFileIndex ?? null,
+            datasetFromIndex: lerobotEpisode.datasetFromIndex ?? null,
+            datasetToIndex: lerobotEpisode.datasetToIndex ?? null,
+          } : {
+            root: `episode${sequence}`,
+            hdf5Path: `data/episode${sequence}.hdf5`,
+            trajectoryPath: `_traj_data/episode${sequence}.pkl`,
+          },
+          quality: "pending",
+          createdAt: completedAt,
+        });
+      });
       draft.uploads = (draft.uploads || []).map((item) => item.id === id ? { ...item, status: "completed", updatedAt: completedAt, error: null } : item);
       draft.quotaReservations = (draft.quotaReservations || []).filter((item) => item.uploadId !== id);
       return dataset;

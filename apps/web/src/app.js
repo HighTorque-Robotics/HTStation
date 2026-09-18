@@ -7,10 +7,15 @@ import {
 } from "./upload-client.js";
 
 const app = document.querySelector("#app");
+let captureSocket = null;
+let captureViewer = null;
+let captureRuntimeJobId = null;
+let captureClockTimer = null;
 
 const activeJobStatuses = new Set(["queued", "preparing", "running", "uploading", "stopping"]);
 
 const initialView = window.location.hash.replace(/^#/, "");
+const initialCaptureJobId = initialView.startsWith("capture/") ? initialView.slice("capture/".length) : "";
 
 const state = {
   stations: [],
@@ -19,7 +24,9 @@ const state = {
   catalog: { collection: { tasks: [] } },
   system: { storage: null, resources: null },
   selectedStationId: sessionStorage.getItem("htstation.station") || "",
-  currentView: ["overview", "stations", "datasets", "collection", "catalog", "accounts"].includes(initialView) ? initialView : "overview",
+  currentView: initialCaptureJobId ? "capture" : ["overview", "stations", "datasets", "collection", "catalog", "accounts"].includes(initialView) ? initialView : "overview",
+  captureJobId: initialCaptureJobId,
+  captureCamera: sessionStorage.getItem("htstation.captureCamera") || "wrist",
   stationDetailId: sessionStorage.getItem("htstation.station") || "",
   datasets: [],
   assetFilter: "all",
@@ -217,8 +224,8 @@ const renderStationCards = () => state.stations.length ? state.stations.map((sta
   `;
 }).join("") : `<div class="empty-task station-empty"><span>${icon("monitor")}</span><h2>暂无已登记工位</h2><p>请管理员先登记工位，Station Agent 上线后会在这里显示。</p></div>`;
 
-const taskSource = (task) => task.kind === "robotwin.replay" ? "SAPIEN 回放" : "RoboTwin";
-const taskScene = (task) => task.spec?.taskName || task.scene || "--";
+const taskSource = (task) => task.kind === "robotwin.replay" ? "SAPIEN 回放" : task.kind === "lerobot.collection" ? "LeRobot 实机" : "RoboTwin";
+const taskScene = (task) => task.spec?.singleTask || task.spec?.taskName || task.scene || "--";
 const taskCompleted = (task) => task.progress?.completed ?? task.completed ?? 0;
 const taskTarget = (task) => task.progress?.target ?? task.target ?? 0;
 const taskPercent = (task) => task.progress?.percent ?? task.progress ?? 0;
@@ -246,8 +253,9 @@ const taskStatusMessage = (task) => {
   }
   if (task.lastEvent?.message) return task.lastEvent.message;
   if (task.status === "queued") return "等待 Station Agent 领取任务";
-  if (task.status === "preparing") return "正在准备 RoboTwin 运行环境";
+  if (task.status === "preparing") return task.kind === "lerobot.collection" ? "正在连接机械臂和相机" : "正在准备 RoboTwin 运行环境";
   if (task.status === "running") {
+    if (task.kind === "lerobot.collection") return `${lerobotPhaseLabel(task.runtime?.phase)}，已完成 ${taskCompleted(task)}/${taskTarget(task)} 条 Episode`;
     return `正在采集，已完成 ${taskCompleted(task)}/${taskTarget(task)} 条 Episode`;
   }
   if (task.status === "uploading") {
@@ -280,7 +288,7 @@ const renderActiveTask = (task, { embedded = false } = {}) => {
     <div class="progress-copy"><span>${progressLabel}</span><strong>${progressValue}</strong></div>
     <div class="progress-track"><i style="width:${Math.max(0, Math.min(100, progressPercent))}%"></i></div>
     <div class="task-stats"><div><small>当前工位</small><strong>${escapeHtml(task.stationId)}</strong></div><div><small>任务负责人</small><strong>${escapeHtml(taskOwner(task))}</strong></div><div><small>启动时间</small><strong>${escapeHtml(taskStartedAt(task))}</strong></div><div><small>完成进度</small><strong>${Math.max(0, Math.min(100, progressPercent))}%</strong></div></div>
-    <div class="task-foot"><span class="task-live-message">${icon(statusIcon)}<span>${escapeHtml(statusMessage)}</span></span><time class="task-updated">更新于 ${escapeHtml(taskUpdatedAt(task))}</time><button class="danger-button" id="stop-task" data-task-id="${escapeHtml(task.id)}" ${task.status === "stopping" || uploading ? "disabled" : ""}>停止任务</button></div>
+    <div class="task-foot"><span class="task-live-message">${icon(statusIcon)}<span>${escapeHtml(statusMessage)}</span></span><time class="task-updated">更新于 ${escapeHtml(taskUpdatedAt(task))}</time>${task.kind === "lerobot.collection" ? `<button class="primary-button" data-enter-capture="${escapeHtml(task.id)}">进入采集界面</button>` : `<button class="danger-button" id="stop-task" data-task-id="${escapeHtml(task.id)}" ${task.status === "stopping" || uploading ? "disabled" : ""}>停止任务</button>`}</div>
   </${wrapper}>`;
 };
 
@@ -328,6 +336,14 @@ const stationType = (station) => station?.capabilities?.some((capability) => cap
   : station?.capabilities?.some((capability) => capability.includes("panthera"))
     ? "Panthera 摇操"
     : "待配置";
+
+const hardwareStatusLabel = (status) => ({
+  connected: "已连接",
+  partial: "部分连接",
+  disconnected: "未连接",
+  error: "检测异常",
+  unknown: "未检测",
+}[status] || "未检测");
 
 const renderStationManagementPage = () => {
   const onlineStations = state.stations.filter((station) => stationStatus(station) !== "offline").length;
@@ -381,6 +397,7 @@ const renderStationManagementPage = () => {
             <div><small>当前任务</small><strong>${selectedJob ? escapeHtml(selectedJob.id) : "空闲"}</strong></div>
           </div>
           <div class="station-capabilities"><small>已登记能力</small><div>${(selected.capabilities || []).length ? selected.capabilities.map((capability) => `<span>${escapeHtml(capability)}</span>`).join("") : "<span>尚未登记执行能力</span>"}</div></div>
+          ${selected.hardwareSummary ? `<div class="station-hardware-summary"><div><small>机械臂连接</small><strong>${selected.hardwareSummary.connectedArmCount || 0} 台</strong></div><div><small>相机就绪</small><strong>${selected.hardwareSummary.readyCameraCount || 0}/${selected.hardwareSummary.cameraCount || 0} 台</strong></div><div><small>连接状态</small><strong>${hardwareStatusLabel(selected.hardwareSummary.armConnectionStatus)}</strong></div><div><small>最近检测</small><strong>${selected.hardwareSummary.checkedAt ? formatLastSeen(selected.hardwareSummary.checkedAt) : "未检测"}</strong></div>${state.currentUser?.role === "admin" ? `<button class="ghost-button" id="scan-hardware" data-station-id="${escapeHtml(selected.id)}">${icon("activity")}扫描硬件</button>` : ""}</div>` : state.currentUser?.role === "admin" ? `<div class="station-hardware-summary"><div><small>机械臂连接</small><strong>--</strong></div><div><small>相机就绪</small><strong>--</strong></div><div><small>连接状态</small><strong>未检测</strong></div><div><small>最近检测</small><strong>未检测</strong></div><button class="ghost-button" id="scan-hardware" data-station-id="${escapeHtml(selected.id)}">${icon("activity")}扫描硬件</button></div>` : ""}
           <div class="station-detail-note">${selectedStatus === "offline" ? `${icon("activity")}工位当前离线，后续 Agent 接入后将自动更新心跳。` : selectedJob ? `${icon("activity")}该工位正在执行任务，其他用户将看到相同状态。` : `${icon("wifi")}工位当前可用于创建 RoboTwin 仿真采集任务。`}</div>
         </div>` : `<div class="empty-task"><span>${icon("monitor")}</span><h2>暂无工位</h2><p>等待管理员登记工位。</p></div>`}
       </section>
@@ -701,6 +718,125 @@ const renderTrajectories = () => state.episodes.length ? state.episodes.map((tra
   </tr>
 `).join("") : `<tr><td colspan="8"><div class="table-empty"><span>${icon("layers")}</span><strong>暂无采集轨迹</strong><small>完成采集任务并通过校验后，轨迹会显示在这里。</small></div></td></tr>`;
 
+const lerobotPhaseLabel = (phase) => ({
+  connecting: "正在连接设备",
+  ready: "等待开始本条",
+  recording: "正在录制",
+  saving: "正在保存",
+  resetting: "机械臂复位中",
+  finalizing: "正在完成数据集",
+  completed: "任务已完成",
+  cancelled: "任务已取消",
+  failed: "任务失败",
+}[phase] || "等待 Agent 更新");
+
+const preferredCamera = (names) => {
+  const preferences = [state.captureCamera, "wrist", "right_wrist", "left_wrist", "top", "side"];
+  return preferences.find((name) => names.includes(name)) || names[0] || "";
+};
+
+const renderCapturePage = () => {
+  const job = state.jobs.find((item) => item.id === state.captureJobId && item.kind === "lerobot.collection");
+  if (!job) return `<div class="page-heading"><div><span class="eyebrow">LEROBOT COLLECTION</span><h1>采集任务不存在</h1><p>任务可能已经结束或当前账户无权访问。</p></div><button class="ghost-button" data-capture-back>返回采集中心</button></div>`;
+  const terminal = ["completed", "cancelled", "failed"].includes(job.status);
+  const phase = terminal
+    ? job.status
+    : job.runtime?.phase || "connecting";
+  const cameras = job.runtime?.cameras || [];
+  const selectedCamera = preferredCamera(cameras);
+  const recording = phase === "recording";
+  const ready = phase === "ready";
+  const controllable = ["preparing", "running"].includes(job.status);
+  const controlPending = Boolean(job.runtime?.pendingControl);
+  return `<div class="capture-page" data-capture-job="${escapeHtml(job.id)}">
+    <div class="page-heading capture-heading"><div><span class="eyebrow">LEROBOT MANUAL TEACHING</span><h1>${escapeHtml(job.name)}</h1><p>${escapeHtml(job.spec.singleTask)} · ${escapeHtml(job.stationId)}</p></div><button class="ghost-button" data-capture-back>${icon("chevron")}返回采集中心</button></div>
+    <section class="capture-status-bar"><div><small>任务阶段</small><strong data-capture-phase>${escapeHtml(lerobotPhaseLabel(phase))}</strong></div><div><small>Episode</small><strong>${taskCompleted(job)} / ${taskTarget(job)}</strong></div><div><small>本条时间</small><strong><span data-record-elapsed>${recording ? "00:00" : "--:--"}</span> / ${job.spec.episodeTimeS} 秒</strong></div><div><small>实时连接</small><strong data-preview-status>${terminal ? "任务已结束" : "正在连接本机 Agent"}</strong></div></section>
+    <div class="capture-visual-grid">
+      <section class="panel capture-camera-panel"><div class="panel-heading"><div><span>LeRobot 相机画面</span><small>默认优先 wrist</small></div><span class="capture-live-dot"><i></i>LIVE</span></div><div class="capture-camera-stage"><img data-capture-camera alt="LeRobot 实时相机画面" /><div class="capture-camera-empty" data-camera-empty>${icon("radio")}<strong>等待相机画面</strong><small>画面来自 LeRobot 当前 observation</small></div></div><div class="capture-camera-tabs" data-camera-tabs>${cameras.map((name) => `<button class="${name === selectedCamera ? "active" : ""}" data-camera-name="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("")}</div></section>
+      <section class="panel capture-robot-panel"><div class="panel-heading"><div><span>Panthera 数字模型</span><small>鼠标旋转、缩放和平移</small></div><button class="ghost-button" data-reset-robot-view>恢复视角</button></div><div class="capture-robot-stage" data-robot-viewer><div class="capture-camera-empty">${icon("activity")}<strong>正在加载完整 URDF</strong></div></div></section>
+    </div>
+    <section class="panel capture-controls"><div class="capture-control-copy"><span class="status-pill ${recording ? "busy" : ready || job.status === "completed" ? "online" : "offline"}"><i></i>${escapeHtml(lerobotPhaseLabel(phase))}</span><small>${job.status === "failed" ? escapeHtml(job.error?.message || "LeRobot 任务执行失败") : terminal ? escapeHtml(job.lastEvent?.message || lerobotPhaseLabel(phase)) : controlPending ? "控制命令处理中…" : recording ? "离开页面不会中断当前 Episode" : "点击开始后才会写入数据集"}</small></div><div class="capture-control-buttons"><button class="primary-button" data-lerobot-control="start_episode" ${ready && !controlPending ? "" : "disabled"}>${icon("play")}开始本条</button><button class="secondary-button" data-lerobot-control="end_episode" ${recording && !controlPending ? "" : "disabled"}>结束本条</button><button class="secondary-button" data-lerobot-control="rerecord_episode" ${recording && !controlPending ? "" : "disabled"}>重采本条</button><button class="danger-button" data-lerobot-control="stop_recording" ${controllable && !controlPending ? "" : "disabled"}>结束任务</button></div><div class="capture-shortcuts"><span>Space / Enter 开始</span><span>→ / N 结束本条</span><span>← / R 重采</span><span>Esc / Q 结束任务</span></div></section>
+  </div>`;
+};
+
+const cleanupCaptureRuntime = () => {
+  captureSocket?.close();
+  captureSocket = null;
+  captureViewer?.dispose?.();
+  captureViewer = null;
+  captureRuntimeJobId = null;
+  if (captureClockTimer) window.clearInterval(captureClockTimer);
+  captureClockTimer = null;
+};
+
+const updateCameraTabs = (names) => {
+  const tabs = document.querySelector("[data-camera-tabs]");
+  if (!tabs) return;
+  if (!names.includes(state.captureCamera)) state.captureCamera = preferredCamera(names);
+  tabs.innerHTML = names.map((name) => `<button class="${name === state.captureCamera ? "active" : ""}" data-camera-name="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("");
+};
+
+const applyCapturePreview = (message) => {
+  const cameras = message.cameras || {};
+  const names = Object.keys(cameras);
+  updateCameraTabs(names);
+  const image = document.querySelector("[data-capture-camera]");
+  const empty = document.querySelector("[data-camera-empty]");
+  const frame = cameras[state.captureCamera] || cameras[preferredCamera(names)];
+  if (image && frame) {
+    image.src = `data:image/jpeg;base64,${frame}`;
+    image.classList.add("visible");
+    empty?.classList.add("hidden");
+  }
+  captureViewer?.setJoints?.(message.joints || {});
+  const status = document.querySelector("[data-preview-status]");
+  if (status) status.textContent = "实时同步";
+};
+
+const startCaptureRuntime = async () => {
+  const jobId = state.captureJobId;
+  if (!jobId || !document.querySelector("[data-capture-job]")) return;
+  cleanupCaptureRuntime();
+  const job = state.jobs.find((item) => item.id === jobId);
+  captureRuntimeJobId = jobId;
+  const updateClock = () => {
+    const job = state.jobs.find((item) => item.id === jobId);
+    const target = document.querySelector("[data-record-elapsed]");
+    if (!target) return;
+    if (job?.runtime?.phase !== "recording" || !job.runtime.episodeStartedAt) {
+      target.textContent = "--:--";
+      return;
+    }
+    const seconds = Math.max(0, Math.floor((Date.now() - new Date(job.runtime.episodeStartedAt).getTime()) / 1000));
+    target.textContent = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+  };
+  updateClock();
+  captureClockTimer = window.setInterval(updateClock, 250);
+  const viewerContainer = document.querySelector("[data-robot-viewer]");
+  if (viewerContainer) {
+    import("./robot-viewer.js").then(async ({ createPantheraViewer }) => {
+      if (captureRuntimeJobId !== jobId) return;
+      captureViewer = await createPantheraViewer(viewerContainer);
+    }).catch((error) => {
+      if (viewerContainer) viewerContainer.innerHTML = `<div class="capture-camera-empty">${icon("activity")}<strong>3D 模型加载失败</strong><small>${escapeHtml(error.message)}</small></div>`;
+    });
+  }
+  if (["completed", "cancelled", "failed"].includes(job?.status)) return;
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  captureSocket = new WebSocket(`${protocol}//127.0.0.1:4174/preview?jobId=${encodeURIComponent(jobId)}`);
+  captureSocket.addEventListener("open", () => {
+    const status = document.querySelector("[data-preview-status]");
+    if (status) status.textContent = "已连接，等待画面";
+  });
+  captureSocket.addEventListener("message", (event) => {
+    try { applyCapturePreview(JSON.parse(event.data)); } catch { /* 忽略损坏的单帧。 */ }
+  });
+  captureSocket.addEventListener("close", () => {
+    const status = document.querySelector("[data-preview-status]");
+    if (status) status.textContent = "预览暂不可用";
+  });
+};
+
 const overviewJobStatus = {
   queued: ["排队中", "cyan"], preparing: ["准备中", "violet"], running: ["运行中", "green"], uploading: ["上传中", "cyan"],
   stopping: ["停止中", "orange"], completed: ["已完成", "green"], cancelled: ["已取消", "muted"], failed: ["失败", "red"],
@@ -708,6 +844,8 @@ const overviewJobStatus = {
 
 const renderOverviewPage = () => {
   const stations = state.stations || [];
+  const currentStationId = state.selectedStationId || state.currentUser?.currentStationId || null;
+  const currentStation = stations.find((station) => station.id === currentStationId) || null;
   const jobs = state.jobs || [];
   const datasets = state.datasets || [];
   const episodes = state.episodes || [];
@@ -733,6 +871,8 @@ const renderOverviewPage = () => {
     return `<button class="overview-health-row" data-overview-route="stations"><span class="station-mini ${status}">${icon("monitor")}</span><span><strong>${escapeHtml(station.name || station.id)}</strong><small>${escapeHtml(station.id)} · ${escapeHtml(station.host || "未上报")}</small></span><span class="health-state ${status}">${stationLabel(status) || "未知"}</span><span class="overview-health-job">${activeJob ? escapeHtml(activeJob.name || activeJob.id) : "空闲"}</span></button>`;
   }).join("");
   const datasetRows = recentDatasets.map((dataset) => `<button class="overview-dataset-row" data-overview-route="datasets"><span class="asset-row-icon ${assetStatusClass(dataset.status)}">${icon("database")}</span><span><strong>${escapeHtml(dataset.name || dataset.id)}</strong><small>${escapeHtml(dataset.taskName || "RoboTwin")} · ${dataset.episodeCount || 0} 条轨迹</small></span><span class="asset-status ${assetStatusClass(dataset.status)}">${assetStatusLabel(dataset.status)}</span></button>`).join("");
+  const currentHardware = currentStation?.hardwareSummary;
+  const hardwareCard = `<section class="panel overview-hardware-card"><div class="panel-heading"><div><span>当前工位硬件</span><small>${currentStation ? escapeHtml(`${currentStation.name} · ${currentStation.id}`) : "尚未选择工位"}</small></div><span class="status-pill ${currentHardware?.hardwareReady ? "online" : "offline"}"><i></i>${currentHardware ? (currentHardware.hardwareReady ? "可采集" : "需检查") : "未检测"}</span></div>${currentStation ? `<div class="overview-hardware-grid"><div><small>机械臂</small><strong>${currentHardware ? `${currentHardware.connectedArmCount || 0} 台 · ${hardwareStatusLabel(currentHardware.armConnectionStatus)}` : "未检测"}</strong></div><div><small>相机</small><strong>${currentHardware ? `${currentHardware.readyCameraCount || 0}/${currentHardware.cameraCount || 0} 台就绪` : "未检测"}</strong></div><div><small>最近检测</small><strong>${currentHardware?.checkedAt ? formatLastSeen(currentHardware.checkedAt) : "--"}</strong></div></div>` : `<div class="overview-empty">${icon("monitor")}<strong>尚未绑定或选择工位</strong><small>登录并绑定工位后，这里会显示机械臂和相机状态。</small></div>`}</section>`;
   return `<div class="page-heading overview-page-heading"><div><span class="eyebrow">PLATFORM OVERVIEW</span><h1>平台总览</h1><p>快速了解工位、采集任务与数据资产的整体状态。</p></div><button class="ghost-button" id="refresh-overview">${icon("activity")}刷新数据</button></div>
     <section class="metrics overview-metrics" aria-label="平台核心指标">
       <article class="overview-metric-card" data-overview-route="stations"><span class="metric-icon green">${icon("monitor")}</span><div><small>在线工位</small><strong>${stations.length ? `${online} <em>/ ${stations.length}</em>` : "--"}</strong></div><span class="trend">${stations.length ? "实时同步" : "暂无工位"}</span></article>
@@ -740,6 +880,7 @@ const renderOverviewPage = () => {
       <article class="overview-metric-card" data-overview-route="datasets"><span class="metric-icon violet">${icon("layers")}</span><div><small>已登记轨迹</small><strong>${state.apiOnline ? episodes.length : "--"}</strong></div><span class="trend">Episode</span></article>
       <article class="overview-metric-card storage-metric ${storageTone}"><div class="storage-heading"><span class="metric-icon orange">${icon("database")}</span><small>HTStation 存储用量</small></div><div class="storage-compact"><strong>${storagePercent === null ? "--" : `${storagePercent.toFixed(2)}%`}</strong><span>${storage ? `${formatCapacity(storage.usedBytes)}/${formatCapacity(storage.totalBytes)}` : "数据暂不可用"}</span></div></article>
     </section>
+    ${hardwareCard}
     <div class="overview-grid overview-grid-top"><section class="panel overview-panel"><div class="panel-heading"><div><span>工位运行状态</span><small>${online}/${stations.length || 0} 个在线或执行中</small></div><button class="ghost-button" data-overview-route="stations">查看全部${icon("chevron")}</button></div><div class="overview-health-list">${healthRows || `<div class="overview-empty">${icon("monitor")}<strong>暂无已登记工位</strong><small>请先在工位管理中登记工位。</small></div>`}</div></section><section class="panel overview-panel"><div class="panel-heading"><div><span>需要关注</span><small>${attention.length ? `${attention.length} 项待处理` : "当前无异常"}</small></div></div><div class="overview-attention-list">${attention.length ? attention.map((item) => `<button class="overview-attention ${item.tone}" data-overview-route="${item.route}"><span class="attention-icon">${icon("activity")}</span><span><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.detail)}</small></span>${icon("chevron")}</button>`).join("") : `<div class="overview-empty success">${icon("wifi")}<strong>平台运行正常</strong><small>暂无离线工位、失败任务或存储风险。</small></div>`}</div></section></div>
     <div class="overview-grid overview-grid-bottom"><section class="panel overview-panel"><div class="panel-heading"><div><span>任务状态分布</span><small>${jobs.length} 个任务</small></div><button class="ghost-button" data-overview-route="collection">进入采集中心${icon("chevron")}</button></div><div class="overview-status-list">${statusCounts.length ? statusCounts.map((item) => `<button class="overview-status-row" data-overview-route="collection"><span class="status-dot ${item.tone}"></span><span>${item.label}</span><strong>${item.count}</strong><i><b class="${item.tone}" style="width:${Math.max(8, Math.round((item.count / jobs.length) * 100))}%"></b></i></button>`).join("") : `<div class="overview-empty">${icon("activity")}<strong>暂无任务记录</strong><small>创建采集任务后会显示状态分布。</small></div>`}</div></section><section class="panel overview-panel"><div class="panel-heading"><div><span>最近数据资产</span><small>${datasets.length} 个数据集 · ${episodes.length} 条 Episode</small></div><button class="ghost-button" data-overview-route="datasets">查看全部${icon("chevron")}</button></div><div class="overview-dataset-list">${datasetRows || `<div class="overview-empty">${icon("database")}<strong>暂无数据集</strong><small>完成采集或上传数据后会显示在这里。</small></div>`}</div></section></div>
   `;
@@ -758,7 +899,7 @@ const renderApp = () => {
         <div class="scope-label">数据采集平台</div>
         <nav>
           <a class="${state.currentView === "overview" ? "active" : ""}" href="#overview">${icon("grid")}<span>总览</span></a>
-          <a class="${state.currentView === "collection" ? "active" : ""}" href="#collection">${icon("radio")}<span>采集中心</span></a>
+          <a class="${["collection", "capture"].includes(state.currentView) ? "active" : ""}" href="#collection">${icon("radio")}<span>采集中心</span></a>
           <a class="${state.currentView === "datasets" ? "active" : ""}" href="#datasets">${icon("database")}<span>数据资产</span></a>
           <a href="#playback">${icon("play")}<span>轨迹回放</span></a>
         </nav>
@@ -776,7 +917,7 @@ const renderApp = () => {
 
       <main class="workspace">
         <header class="topbar">
-          <div class="breadcrumb"><span>${state.currentView === "overview" ? "数据平台" : ["stations", "catalog", "accounts"].includes(state.currentView) ? "系统" : state.currentView === "datasets" ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "overview" ? "总览" : state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : state.currentView === "catalog" ? "采集配置" : state.currentView === "accounts" ? "账户管理" : "仿真采集"}</strong></div>
+          <div class="breadcrumb"><span>${state.currentView === "overview" ? "数据平台" : ["stations", "catalog", "accounts"].includes(state.currentView) ? "系统" : state.currentView === "datasets" ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "overview" ? "总览" : state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : state.currentView === "catalog" ? "采集配置" : state.currentView === "accounts" ? "账户管理" : state.currentView === "capture" ? "单臂手动示教" : "采集任务"}</strong></div>
           <div class="top-actions">
             <span class="network-state">${icon("wifi")}${state.apiOnline ? "服务端在线" : "服务端未连接"}</span>
             <button class="station-switch ${canSelectStation ? "" : "locked"}" id="station-switch" ${canSelectStation ? "" : "disabled title=\"普通操作员使用绑定工位\""}>${icon("monitor")}<span>${stationLabelText}</span>${canSelectStation ? icon("chevron") : icon("archive")}</button>
@@ -786,8 +927,8 @@ const renderApp = () => {
 
         <section class="page" id="page-content">
           <div class="page-heading">
-            <div><span class="eyebrow">ROBOTWIN SIMULATION</span><h1>仿真采集中心</h1><p>统一管理本机仿真任务，实时同步所有工位的采集状态。</p></div>
-            <button class="primary-button" id="create-task" ${canOperate ? "" : "disabled title=\"只读账户不能创建任务\""}>${icon("plus")}新建采集任务</button>
+            <div><span class="eyebrow">COLLECTION CENTER</span><h1>采集中心</h1><p>统一管理 RoboTwin 仿真和 LeRobot 实机采集任务。</p></div>
+            <div class="page-heading-actions"><button class="secondary-button" id="create-lerobot-task" ${canOperate && state.boundStationId ? "" : "disabled title=\"需要在已绑定 Agent 的本机工位创建\""}>${icon("radio")}单臂手动示教</button><button class="primary-button" id="create-task" ${canOperate ? "" : "disabled title=\"只读账户不能创建任务\""}>${icon("plus")}新建仿真采集</button></div>
           </div>
 
           <div class="content-grid">
@@ -797,6 +938,7 @@ const renderApp = () => {
               <div class="panel-heading"><div><span>工位运行状态</span></div><button class="icon-button" id="open-stations">${icon("grid")}</button></div>
               <div class="health-list">${renderStationHealth()}</div>
             </section>
+            ${selectedStation?.hardwareSummary ? `<section class="panel health-panel"><div class="panel-heading"><div><span>当前工位硬件</span><small>${escapeHtml(selectedStation.name || selectedStation.id)}</small></div></div><div class="station-hardware-inline"><div><small>机械臂</small><strong>${selectedStation.hardwareSummary.connectedArmCount || 0} 台 · ${hardwareStatusLabel(selectedStation.hardwareSummary.armConnectionStatus)}</strong></div><div><small>相机</small><strong>${selectedStation.hardwareSummary.readyCameraCount || 0}/${selectedStation.hardwareSummary.cameraCount || 0} 台就绪</strong></div></div></section>` : ""}
           </div>
 
           <section class="panel trajectory-panel">
@@ -861,6 +1003,22 @@ const renderApp = () => {
           <label><span>备注</span><textarea name="note" rows="3" placeholder="记录本次采集参数或目的"></textarea></label>
           <div class="form-note">${icon("activity")}提交后将由所选工位的 Agent 领取并启动 RoboTwin 任务。</div>
           <footer><button type="button" class="secondary-button" data-close="task-modal">取消</button><button type="submit" class="primary-button">${icon("play")}启动仿真采集</button></footer>
+        </form>
+      </section>
+    </div>
+
+    <div class="modal-backdrop hidden" id="lerobot-task-modal" role="dialog" aria-modal="true" aria-label="新建单臂手动示教任务">
+      <section class="modal task-modal">
+        <header><div><span class="eyebrow">LEROBOT COLLECTION</span><h2>新建单臂手动示教</h2><p>连接 Panthera Follower 和采集相机，进入等待开始状态。</p></div><button class="modal-close" data-close="lerobot-task-modal">${icon("x")}</button></header>
+        <form id="lerobot-task-form">
+          <label><span>任务名称</span><input name="name" placeholder="例如：抓取香蕉手动示教" required /></label>
+          <label><span>任务描述</span><input name="singleTask" placeholder="例如：抓取香蕉并放到盘中" required /></label>
+          <label><span>执行工位</span><select name="station" disabled>${state.stations.filter((station) => station.id === state.boundStationId).map((station) => `<option value="${escapeHtml(station.id)}">${escapeHtml(station.name)} · ${escapeHtml(station.id)}</option>`).join("")}</select><input type="hidden" name="station" value="${escapeHtml(state.boundStationId)}" /><small class="field-note">真实机械臂任务只能在当前浏览器绑定的本机工位执行。</small></label>
+          <div class="form-row"><label><span>目标 Episode</span><input name="episodeCount" type="number" min="1" max="1000" value="20" required /></label><label><span>采集 FPS</span><input name="fps" type="number" min="1" max="60" value="30" required /></label></div>
+          <div class="form-row"><label><span>单条最长时长</span><input name="episodeTimeS" type="number" min="1" max="600" value="30" required /><small class="field-note">手动结束为主，超时自动保存。</small></label><label><span>复位等待</span><input name="resetTimeS" type="number" min="0" max="600" value="10" required /></label></div>
+          <div class="form-note">${icon("activity")}任务启动会按照 LeRobot Panthera 接口移动到初始位。请先清空机械臂工作空间并确认急停可用。</div>
+          <label class="safety-confirm"><input name="safetyConfirmed" type="checkbox" required /><span>我已确认机械臂工作空间安全，可以执行自动初始位和退出归零动作。</span></label>
+          <footer><button type="button" class="secondary-button" data-close="lerobot-task-modal">取消</button><button type="submit" class="primary-button">${icon("play")}连接设备并进入采集</button></footer>
         </form>
       </section>
     </div>
@@ -993,12 +1151,15 @@ const applyCurrentView = () => {
   if (state.currentView === "datasets") page.innerHTML = renderAssetManagementPage();
   if (state.currentView === "catalog") page.innerHTML = renderCatalogSettingsPage();
   if (state.currentView === "accounts") page.innerHTML = renderAccountManagementPage();
+  if (state.currentView === "capture") page.innerHTML = renderCapturePage();
 };
 
 const renderAndBind = () => {
+  cleanupCaptureRuntime();
   renderApp();
   applyCurrentView();
   bindInteractions();
+  if (state.currentView === "capture") void startCaptureRuntime();
   if (state.currentUser) stopAgentStatusPolling();
   else startAgentStatusPolling();
 };
@@ -1020,6 +1181,7 @@ const refreshData = async ({ silent = false } = {}) => {
   if (!state.currentUser) return;
   if (isModalOpen()) return;
   try {
+    const previousCaptureJob = state.jobs.find((job) => job.id === state.captureJobId) || null;
     const [stations, jobs, datasets, episodes, catalog, storage, resources] = await Promise.all([
       api.getStations(),
       api.getJobs(),
@@ -1073,13 +1235,15 @@ const refreshData = async ({ silent = false } = {}) => {
       state.sessions = [];
     }
     state.apiOnline = true;
+    const nextCaptureJob = jobs.find((job) => job.id === state.captureJobId) || null;
+    const captureJobChanged = !sameJson(previousCaptureJob, nextCaptureJob);
     if (state.selectedStationId && !state.stations.some((station) => station.id === state.selectedStationId)) {
       state.selectedStationId = "";
       sessionStorage.removeItem("htstation.station");
     }
     // 轮询期间不要重绘正在编辑的表单，否则会丢失用户名、工位和任务草稿。
     // 没有数据变化时不重绘；用户选中文字、复制或编辑表单时绝不替换 DOM。
-    if (dataChanged && !isModalOpen() && !isUserContextMenuOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
+    if (dataChanged && (state.currentView !== "capture" || captureJobChanged) && !isModalOpen() && !isUserContextMenuOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
   } catch (error) {
     state.apiOnline = false;
     if (error instanceof ApiError && error.code === "AUTH_REQUIRED") {
@@ -1138,8 +1302,15 @@ const bindInteractions = () => {
           renderAndBind();
           await refreshData({ silent: true });
         }
-      } catch {
-        // Agent 未运行或尚未登记时允许进入平台，任务操作仍由服务端权限校验保护。
+      } catch (error) {
+        // 请求超时不等于服务端绑定失败，先同步一次权威会话状态。
+        try {
+          const recoveredSession = await api.getCurrentUser();
+          applySession(recoveredSession);
+          if (recoveredSession.user.currentStationId) matchedSession = recoveredSession;
+          renderAndBind();
+        } catch { /* 身份失败仍由服务端权限校验保护。 */ }
+        if (!matchedSession) showToast(`工位绑定失败：${error.message || "本机 Agent 未返回绑定结果"}。请检查本机 Agent 后刷新页面。`);
       }
       showToast(matchedSession?.user?.currentStationId
         ? `${matchedSession.user.displayName} 登录成功，已自动进入工位 ${matchedSession.user.currentStationId}`
@@ -1234,6 +1405,20 @@ const bindInteractions = () => {
     event.currentTarget.disabled = true;
     await refreshData({ silent: true });
     showToast("工位状态已刷新");
+  });
+
+  document.querySelector("#scan-hardware")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await api.scanHardware(button.dataset.stationId);
+      await refreshData({ silent: true });
+      showToast("硬件识别任务已提交");
+    } catch (error) {
+      showToast(`提交硬件识别失败：${error.message}`);
+    } finally {
+      button.disabled = false;
+    }
   });
 
   document.querySelector("#refresh-overview")?.addEventListener("click", async (event) => {
@@ -1547,6 +1732,7 @@ const bindInteractions = () => {
   });
 
   document.querySelector("#create-task")?.addEventListener("click", openTaskForm);
+  document.querySelector("#create-lerobot-task")?.addEventListener("click", () => openModal("lerobot-task-modal"));
   document.querySelectorAll("[data-open-task]").forEach((button) => button.addEventListener("click", openTaskForm));
 
   document.querySelector("#task-form")?.addEventListener("submit", async (event) => {
@@ -1589,6 +1775,74 @@ const bindInteractions = () => {
       submitButton.disabled = false;
     }
   });
+
+  document.querySelector("#lerobot-task-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const formData = new FormData(form);
+    const stationId = String(formData.get("station") || "");
+    const submitButton = form.querySelector("button[type=submit]");
+    submitButton.disabled = true;
+    try {
+      const task = await api.createLerobotCollection({
+        name: String(formData.get("name") || ""),
+        stationId,
+        spec: {
+          mode: "manual_teaching",
+          singleTask: String(formData.get("singleTask") || ""),
+          episodeCount: Number(formData.get("episodeCount")),
+          episodeTimeS: Number(formData.get("episodeTimeS")),
+          resetTimeS: Number(formData.get("resetTimeS")),
+          fps: Number(formData.get("fps")),
+          video: true,
+        },
+      });
+      state.selectedStationId = stationId;
+      state.captureJobId = task.id;
+      state.currentView = "capture";
+      sessionStorage.setItem("htstation.station", stationId);
+      closeModal("lerobot-task-modal");
+      window.history.replaceState(null, "", `#capture/${encodeURIComponent(task.id)}`);
+      await refreshData({ silent: true });
+      renderAndBind();
+    } catch (error) {
+      showToast(`启动 LeRobot 任务失败：${error.message}`);
+    } finally {
+      submitButton.disabled = false;
+    }
+  });
+
+  document.querySelectorAll("[data-enter-capture]").forEach((button) => button.addEventListener("click", () => {
+    state.captureJobId = button.dataset.enterCapture;
+    state.currentView = "capture";
+    window.history.replaceState(null, "", `#capture/${encodeURIComponent(state.captureJobId)}`);
+    renderAndBind();
+  }));
+
+  document.querySelector("[data-capture-back]")?.addEventListener("click", () => {
+    state.currentView = "collection";
+    window.history.replaceState(null, "", "#collection");
+    renderAndBind();
+  });
+
+  document.querySelector("[data-camera-tabs]")?.addEventListener("click", (event) => {
+    const button = event.target.closest?.("[data-camera-name]");
+    if (!button) return;
+    state.captureCamera = button.dataset.cameraName;
+    sessionStorage.setItem("htstation.captureCamera", state.captureCamera);
+    updateCameraTabs([...document.querySelectorAll("[data-camera-name]")].map((item) => item.dataset.cameraName));
+  });
+  document.querySelector("[data-reset-robot-view]")?.addEventListener("click", () => captureViewer?.resetView?.());
+  document.querySelectorAll("[data-lerobot-control]").forEach((button) => button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await api.controlLerobotJob(state.captureJobId, button.dataset.lerobotControl);
+      await refreshData({ silent: true });
+    } catch (error) {
+      showToast(`控制失败：${error.message}`);
+      button.disabled = false;
+    }
+  }));
 
   document.querySelectorAll(".danger-button[data-task-id]").forEach((button) => {
     button.addEventListener("click", async (event) => {
@@ -1646,6 +1900,7 @@ const bindInteractions = () => {
       if (["overview", "collection", "stations", "datasets", "catalog", "accounts"].includes(view)) {
         event.preventDefault();
         state.currentView = view;
+        if (state.captureJobId && state.jobs.find((job) => job.id === state.captureJobId)?.runtime?.phase === "recording") showToast("当前 Episode 仍在录制，离开页面不会中断采集");
         if (view === "stations" && !state.stationDetailId) {
           state.stationDetailId = state.selectedStationId || state.stations[0]?.id || "";
         }
@@ -1661,6 +1916,24 @@ const bindInteractions = () => {
 };
 
 window.addEventListener("keydown", (event) => {
+  const targetTag = event.target?.tagName?.toLowerCase();
+  if (state.currentView === "capture" && !["input", "textarea", "select"].includes(targetTag)) {
+    const phase = state.jobs.find((job) => job.id === state.captureJobId)?.runtime?.phase;
+    const pendingControl = state.jobs.find((job) => job.id === state.captureJobId)?.runtime?.pendingControl;
+    const key = event.key.toLowerCase();
+    const command = phase === "ready" && [" ", "enter"].includes(key)
+      ? "start_episode"
+      : phase === "recording" && ["arrowright", "n"].includes(key)
+        ? "end_episode"
+        : phase === "recording" && ["arrowleft", "r"].includes(key)
+          ? "rerecord_episode"
+          : ["escape", "q"].includes(key) ? "stop_recording" : null;
+    if (command && !pendingControl && !event.repeat) {
+      event.preventDefault();
+      void api.controlLerobotJob(state.captureJobId, command).then(() => refreshData({ silent: true })).catch((error) => showToast(`快捷键控制失败：${error.message}`));
+      return;
+    }
+  }
   if (event.key !== "Escape") return;
   document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((modal) => modal.classList.add("hidden"));
 });
@@ -1687,8 +1960,8 @@ const restoreSession = async () => {
         renderAndBind();
         await refreshData({ silent: true });
       }
-    } catch {
-      // 已有会话仍可继续使用；Agent 状态和服务端工位状态会单独提示。
+    } catch (error) {
+      if (!state.boundStationId) showToast(`工位绑定失败：${error.message || "本机 Agent 未返回绑定结果"}。`);
     }
   } catch {
     sessionStorage.removeItem("htstation.auth");

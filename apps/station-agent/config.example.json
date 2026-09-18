@@ -6,8 +6,15 @@
   "jobPollIntervalMs": 1000,
   "mockEpisodeMs": 100,
   "enableJobPolling": true,
-  "capabilities": ["robotwin.collection", "robotwin.replay"],
+  "capabilities": ["hardware.discovery", "lerobot.collection", "robotwin.collection", "robotwin.replay"],
   "uploadChunkSizeBytes": 8388608,
   "uploadMaxRetries": 5,
-  "uploadRetryBaseMs": 1000
+  "uploadRetryBaseMs": 1000,
+  "hardwareProbe": false,
+  "hardwareProbeIntervalMs": 15000,
+  "lerobotPython": "python3",
+  "pantheraSdkScripts": null,
+  "pantheraFollowerConfig": null,
+  "lerobotRoot": null,
+  "lerobotControlPollIntervalMs": 200
 }

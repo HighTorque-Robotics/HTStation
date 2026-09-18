@@ -199,6 +199,12 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       return true;
     }
 
+    if (request.method === "POST" && resource === "stations" && segments[4] === "hardware" && segments.length === 5) {
+      const station = await service.updateStationHardware(segments[3], await readJson(request), agentTokenFrom(request));
+      sendJson(response, 200, { data: station });
+      return true;
+    }
+
     let user = auth.authenticate(sessionTokenFrom(request));
     const agentStation = storage?.authenticateAgentStation(agentTokenFrom(request));
     if (!user && !agentStation) user = auth.requireUser(sessionTokenFrom(request));
@@ -230,6 +236,11 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       if (request.method === "POST" && segments[5] === "events" && segments.length === 6) {
         const job = await service.reportAgentEvent(segments[4], agentStation.id, await readJson(request));
         sendJson(response, 200, { data: job });
+        return true;
+      }
+      if (request.method === "GET" && segments[5] === "controls" && segments.length === 6) {
+        const controls = service.getAgentLerobotControls(segments[4], agentStation.id, url.searchParams.get("after"));
+        sendJson(response, 200, { data: controls });
         return true;
       }
       if (request.method === "POST" && segments[5] === "uploads" && segments[6] === "resume" && segments.length === 7) {
@@ -308,7 +319,20 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     }
 
     if (request.method === "GET" && resource === "stations" && segments.length === 3) {
-      sendJson(response, 200, { data: service.listStations() });
+      sendJson(response, 200, {
+        data: service.listStations({
+          includeHardware: user?.role === "admin" || user?.role === "operator",
+          hardwareStationId: user?.role === "operator" ? user.currentStationId : null,
+        }),
+      });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "stations" && segments[4] === "hardware-discovery" && segments.length === 5) {
+      auth.requireRole(user, ["admin"]);
+      const body = await readJson(request);
+      const job = await service.createHardwareDiscovery({ ...body, stationId: segments[3] }, user.username, user.displayName);
+      sendJson(response, 202, { data: job });
       return true;
     }
 
@@ -488,13 +512,18 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       if (request.method === "POST") {
         auth.requireRole(user, ["admin", "operator"]);
         const body = await readJson(request);
-        invariant(body.kind === "robotwin.collection", 400, "UNSUPPORTED_JOB_KIND", "当前只支持 robotwin.collection 任务");
-        if (user.role === "operator") {
+        invariant(["robotwin.collection", "lerobot.collection"].includes(body.kind), 400, "UNSUPPORTED_JOB_KIND", "当前只支持 RoboTwin 或 LeRobot 采集任务");
+        if (body.kind === "lerobot.collection") {
+          invariant(user.currentStationId, 403, "STATION_NOT_BOUND", "当前会话尚未绑定本机工位，不能启动真实机械臂采集");
+          invariant(body.stationId === user.currentStationId, 403, "STATION_BINDING_MISMATCH", `真实机械臂任务只能在当前工位 ${user.currentStationId} 启动`);
+        } else if (user.role === "operator") {
           const stationId = user.currentStationId;
           invariant(stationId, 403, "STATION_NOT_BOUND", "当前操作员尚未匹配工位");
           invariant(body.stationId === stationId, 403, "STATION_BINDING_MISMATCH", `普通操作员只能在当前工位 ${stationId} 上创建任务`);
         }
-        const job = await service.createCollection(body, user.username, user.displayName);
+        const job = body.kind === "lerobot.collection"
+          ? await service.createLerobotCollection(body, user.username, user.displayName)
+          : await service.createCollection(body, user.username, user.displayName);
         sendJson(response, 202, { data: job });
         return true;
       }
@@ -511,6 +540,16 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       requireJobStationAccess(user, job);
       const stoppedJob = await service.stopJob(segments[3]);
       sendJson(response, 202, { data: stoppedJob });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "jobs" && segments[4] === "control" && segments.length === 5) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const job = service.getJob(segments[3]);
+      invariant(user.currentStationId, 403, "STATION_NOT_BOUND", "当前会话尚未绑定本机工位，不能控制真实机械臂采集");
+      invariant(job.stationId === user.currentStationId, 403, "STATION_BINDING_MISMATCH", `只能控制当前工位 ${user.currentStationId} 的真实机械臂任务`);
+      const control = await service.queueLerobotControl(job.id, await readJson(request), user.username);
+      sendJson(response, 202, { data: control });
       return true;
     }
 

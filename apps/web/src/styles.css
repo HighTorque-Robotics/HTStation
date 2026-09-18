@@ -1176,6 +1176,10 @@ td:first-child small {
 
 .overview-page-heading .ghost-button svg { color: var(--green); }
 .overview-metrics { margin-bottom: 16px; }
+.overview-hardware-card { margin-bottom: 16px; }
+.overview-hardware-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding: 16px 20px 20px; }
+.overview-hardware-grid small { display: block; color: var(--text-muted); font-size: 11px; }
+.overview-hardware-grid strong { display: block; margin-top: 5px; color: var(--text-primary); font-size: 14px; }
 .overview-metric-card { cursor: pointer; transition: transform 160ms ease, border-color 160ms ease, background 160ms ease; }
 .overview-metric-card:hover { transform: translateY(-2px); border-color: rgba(118, 230, 166, 0.28); background: rgba(21, 39, 31, 0.96); }
 .overview-grid { display: grid; gap: 16px; }
@@ -1539,6 +1543,124 @@ td:first-child small {
   background: rgba(118, 230, 166, 0.035);
   font-size: 10px;
   line-height: 1.5;
+}
+
+.station-hardware-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+  gap: 12px;
+  align-items: end;
+  margin-top: 18px;
+  padding: 14px;
+  border: 1px solid rgba(126, 207, 181, 0.12);
+  border-radius: 12px;
+  background: rgba(126, 207, 181, 0.04);
+}
+
+.station-hardware-summary small {
+  display: block;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.station-hardware-summary strong {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-primary);
+  font-size: 14px;
+}
+
+.station-hardware-inline {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+}
+
+.station-hardware-inline small {
+  display: block;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.station-hardware-inline strong {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-primary);
+  font-size: 14px;
+}
+
+.page-heading-actions,
+.capture-control-buttons,
+.capture-shortcuts,
+.capture-camera-tabs {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.safety-confirm {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 13px 14px;
+  border: 1px solid rgba(239, 172, 99, 0.22);
+  border-radius: 10px;
+  background: rgba(239, 172, 99, 0.05);
+}
+
+.safety-confirm input { width: auto; margin-top: 2px; }
+
+.capture-page { display: grid; gap: 16px; }
+.capture-heading { margin-bottom: 0; }
+.capture-status-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--line);
+}
+.capture-status-bar > div { padding: 14px 18px; background: var(--panel); }
+.capture-status-bar small,
+.capture-control-copy small { display: block; color: var(--text-muted); font-size: 11px; }
+.capture-status-bar strong { display: block; margin-top: 5px; color: var(--text-primary); font-size: 14px; }
+.capture-visual-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.capture-camera-panel,
+.capture-robot-panel { min-width: 0; overflow: hidden; }
+.capture-camera-stage,
+.capture-robot-stage { position: relative; height: min(52vh, 520px); min-height: 360px; background: #050a08; }
+.capture-camera-stage img { width: 100%; height: 100%; object-fit: contain; display: none; }
+.capture-camera-stage img.visible { display: block; }
+.capture-camera-empty { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 9px; color: var(--text-muted); text-align: center; padding: 24px; }
+.capture-camera-empty.hidden { display: none; }
+.capture-camera-empty svg { width: 28px; height: 28px; color: var(--green); }
+.capture-camera-empty strong { color: var(--text-primary); }
+.capture-camera-tabs { min-height: 54px; padding: 10px 14px; border-top: 1px solid var(--line); }
+.capture-camera-tabs button { padding: 7px 12px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--text-muted); cursor: pointer; }
+.capture-camera-tabs button.active { border-color: rgba(87, 229, 174, .45); background: rgba(87, 229, 174, .1); color: var(--green); }
+.capture-robot-stage canvas { display: block; width: 100%; height: 100%; }
+.capture-live-dot { color: var(--green); font-size: 11px; }
+.capture-live-dot i { display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
+.capture-controls { display: grid; gap: 14px; padding: 18px; }
+.capture-control-copy { display: flex; align-items: center; gap: 12px; }
+.capture-shortcuts { padding-top: 12px; border-top: 1px solid var(--line); color: var(--text-muted); font-size: 11px; }
+.capture-shortcuts span { padding-right: 12px; }
+
+@media (max-width: 1100px) {
+  .capture-visual-grid { grid-template-columns: 1fr; }
+  .capture-camera-stage, .capture-robot-stage { height: 420px; min-height: 320px; }
+}
+
+@media (max-width: 700px) {
+  .capture-status-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .page-heading-actions { width: 100%; }
+}
+
+@media (max-width: 900px) {
+  .station-hardware-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 .station-detail-note svg {

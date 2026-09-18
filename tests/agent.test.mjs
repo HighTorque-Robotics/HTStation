@@ -46,6 +46,13 @@ test("Station Agent 从环境读取工位配置", () => {
     uploadChunkSizeBytes: 8388608,
     uploadMaxRetries: 5,
     uploadRetryBaseMs: 1000,
+    hardwareProbe: false,
+    hardwareProbeIntervalMs: 15000,
+    lerobotPython: "python3",
+    pantheraSdkScripts: null,
+    pantheraFollowerConfig: null,
+    lerobotRoot: null,
+    lerobotControlPollIntervalMs: 200,
   });
 });
 
@@ -196,6 +203,62 @@ test("Station Agent 首次登录可以自动创建工位，重复登录匹配同
   } finally {
     await agent.stop();
     await statusServer.close();
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Station Agent 入网不会等待耗时的真实硬件探测", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-agent-fast-enroll-"));
+  const app = await createHTStation({
+    dataFile: join(root, "state.json"),
+    dataRoot: join(root, "data"),
+    recoverInterrupted: false,
+  });
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  const apiAddress = app.server.address();
+  let releaseProbe;
+  let probeStarted = false;
+  const probeGate = new Promise((resolve) => { releaseProbe = resolve; });
+  const agent = createAgent({
+    config: {
+      serverUrl: "http://127.0.0.1:1",
+      intervalMs: 1000,
+      hardwareProbeIntervalMs: 15000,
+      hardwareProbe: true,
+      enableJobPolling: false,
+      capabilities: ["hardware.discovery", "lerobot.collection"],
+    },
+    hardwareInfo: async () => ({
+      host: "slow-probe-host",
+      ip: "127.0.0.1",
+      gpu: null,
+      gpuCount: 0,
+      hardwareFingerprint: "b".repeat(64),
+      hardwareFingerprintVersion: "v1",
+      hardwareSources: ["machineId"],
+    }),
+    hardwareProbeImpl: async () => {
+      probeStarted = true;
+      await probeGate;
+      return { schemaVersion: 1, scannedAt: new Date().toISOString(), devices: [] };
+    },
+  });
+  try {
+    await agent.start();
+    const session = await app.auth.login("operator", "htstation");
+    const challenge = await app.auth.createStationBindingChallenge(session.token);
+    const startedAt = Date.now();
+    const enrolled = await agent.enrollSession(challenge.challenge, `http://127.0.0.1:${apiAddress.port}`);
+    assert.equal(enrolled.station.id, "ST-01");
+    assert.equal(app.auth.requireUser(session.token).currentStationId, "ST-01");
+    assert.ok(Date.now() - startedAt < 1000, "入网不应等待硬件探测完成");
+    await waitFor(() => probeStarted);
+    releaseProbe();
+    await waitFor(() => app.service.listStations({ includeHardware: true })[0]?.hardwareSummary);
+  } finally {
+    releaseProbe();
+    await agent.stop();
     await app.close();
     await rm(root, { recursive: true, force: true });
   }

@@ -296,6 +296,9 @@ export const uploadDatasetDirectory = async ({
   jobId,
   taskName,
   taskConfig,
+  format = null,
+  provider = null,
+  manifestMetadata = null,
   directory,
   name = basename(directory),
   fetchImpl = fetch,
@@ -307,7 +310,8 @@ export const uploadDatasetDirectory = async ({
   onProgress = null,
 }) => {
   const root = serverUrl.replace(/\/$/, "");
-  const sourceManifest = await scanDatasetDirectory(directory);
+  const scannedManifest = await scanDatasetDirectory(directory);
+  const sourceManifest = manifestMetadata ? { ...scannedManifest, ...manifestMetadata, files: scannedManifest.files, totalBytes: scannedManifest.totalBytes } : scannedManifest;
   const existingState = await readUploadState(statePath);
   if (existingState?.manifest && !manifestsEqual(existingState.manifest, sourceManifest)) {
     throw Object.assign(new Error("本地源目录在上传过程中发生变化，不能安全续传"), { code: "UPLOAD_SOURCE_CHANGED" });
@@ -321,6 +325,8 @@ export const uploadDatasetDirectory = async ({
     jobId: jobId || null,
     taskName: taskName || null,
     taskConfig: taskConfig || null,
+    format: format || null,
+    provider: provider || null,
     name,
     directory,
     clientKey: `agent-${randomUUID()}`,
@@ -343,6 +349,8 @@ export const uploadDatasetDirectory = async ({
         jobId,
         taskName,
         taskConfig,
+        format: state.format || format,
+        provider: state.provider || provider,
         name,
         clientKey: state.clientKey,
         manifest,
@@ -447,6 +455,8 @@ export const resumePendingUploads = async ({
         jobId: state.jobId,
         taskName: state.taskName,
         taskConfig: state.taskConfig,
+        format: state.format,
+        provider: state.provider,
         directory: state.directory,
         name: state.name,
         fetchImpl,

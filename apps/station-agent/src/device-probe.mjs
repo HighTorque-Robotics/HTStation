@@ -1,0 +1,74 @@
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { isAbsolute, join, resolve } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+const scriptPath = fileURLToPath(new URL("./device_probe.py", import.meta.url));
+
+const firstExisting = (candidates) => candidates.find((candidate) => candidate && existsSync(candidate)) || null;
+const normalizeOptionalPath = (value, baseDir) => {
+  if (!value) return null;
+  return isAbsolute(value) ? value : resolve(baseDir, value);
+};
+const normalizeExecutable = (value, baseDir) => {
+  if (!value) return null;
+  return value.includes("/") ? normalizeOptionalPath(value, baseDir) : value;
+};
+
+export const resolveHardwareProbeConfig = ({ env = process.env, cwd = process.cwd() } = {}) => {
+  const lerobotRoot = normalizeOptionalPath(env.HTSTATION_LEROBOT_ROOT, cwd);
+  const pantheraRoot = normalizeOptionalPath(env.HTSTATION_PANTHERA_ROOT, cwd);
+  const sdkRoot = normalizeOptionalPath(env.HTSTATION_PANTHERA_SDK_ROOT, cwd)
+    || (pantheraRoot ? join(pantheraRoot, "Panthera-HT_SDK") : null)
+    || (lerobotRoot ? resolve(lerobotRoot, "..", "Panthera-HT_SDK") : null);
+  const sdkScripts = normalizeOptionalPath(env.PANTHERA_SDK_SCRIPTS, cwd)
+    || (sdkRoot ? join(sdkRoot, "panthera_python", "scripts") : null);
+  const followerConfig = normalizeOptionalPath(env.HTSTATION_PANTHERA_FOLLOWER_CONFIG, cwd)
+    || (sdkRoot ? join(sdkRoot, "panthera_python", "robot_param", "Follower.yaml") : null);
+  const python = normalizeExecutable(env.HTSTATION_LEROBOT_PYTHON, cwd)
+    || firstExisting([
+      lerobotRoot ? join(lerobotRoot, ".venv", "bin", "python") : null,
+      lerobotRoot ? join(lerobotRoot, "lerobot", ".venv", "bin", "python") : null,
+      env.CONDA_PREFIX ? join(env.CONDA_PREFIX, "bin", "python") : null,
+    ])
+    || "python3";
+  return { python, sdkScripts, followerConfig, lerobotRoot, pantheraRoot, sdkRoot };
+};
+
+const unavailableResult = (error) => ({
+  schemaVersion: 1,
+  scannedAt: new Date().toISOString(),
+  devices: [],
+  summary: {
+    armCount: 0,
+    connectedArmCount: 0,
+    armConnectionStatus: "unknown",
+    cameraCount: 0,
+    readyCameraCount: 0,
+    hardwareReady: false,
+  },
+  errors: [{ code: "HARDWARE_PROBE_UNAVAILABLE", message: error.message || String(error), cause: error.code || null }],
+});
+
+export const realDeviceProbe = async ({ python, sdkScripts, followerConfig, timeoutMs = 12000, env = process.env, cwd = process.cwd() } = {}) => {
+  const resolved = resolveHardwareProbeConfig({ env: { ...env, ...(python ? { HTSTATION_LEROBOT_PYTHON: python } : {}), ...(sdkScripts ? { PANTHERA_SDK_SCRIPTS: sdkScripts } : {}), ...(followerConfig ? { HTSTATION_PANTHERA_FOLLOWER_CONFIG: followerConfig } : {}) }, cwd });
+  try {
+    const { stdout } = await execFileAsync(resolved.python, ["-u", scriptPath], {
+      timeout: timeoutMs,
+      env: {
+        ...env,
+        ...(resolved.sdkScripts ? { PANTHERA_SDK_SCRIPTS: resolved.sdkScripts } : {}),
+        ...(resolved.followerConfig ? { HTSTATION_PANTHERA_FOLLOWER_CONFIG: resolved.followerConfig } : {}),
+      },
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const line = stdout.trim().split("\n").at(-1);
+    const result = JSON.parse(line);
+    if (!result || !Array.isArray(result.devices) || !result.summary) throw new Error("硬件探测器返回了无效结果");
+    return result;
+  } catch (error) {
+    return unavailableResult(error);
+  }
+};

@@ -1,6 +1,6 @@
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer } from "node:http";
-import { extname, join, normalize } from "node:path";
+import { extname, join, normalize, resolve } from "node:path";
 import { createApiHandler } from "./api.mjs";
 
 const mimeTypes = {
@@ -11,14 +11,23 @@ const mimeTypes = {
   ".png": "image/png",
   ".svg": "image/svg+xml",
   ".webp": "image/webp",
+  ".stl": "application/octet-stream",
+  ".urdf": "application/xml; charset=utf-8",
 };
 
 const serveStatic = (root, request, response) => {
   const pathname = new URL(request.url, `http://${request.headers.host || "localhost"}`).pathname;
   const requestedPath = pathname === "/" ? "/index.html" : pathname;
   const safePath = normalize(requestedPath).replace(/^(\.\.(\/|\\|$))+/, "");
-  const candidates = [join(root, safePath), join(root, "public", safePath)];
-  const filePath = candidates.find((candidate) => candidate.startsWith(root) && existsSync(candidate) && statSync(candidate).isFile());
+  const nodeModulesRoot = resolve(root, "..", "..", "node_modules");
+  const vendorCandidates = pathname.startsWith("/vendor/three/")
+    ? [join(nodeModulesRoot, "three", pathname.slice("/vendor/three/".length))]
+    : pathname.startsWith("/vendor/urdf-loader/")
+      ? [join(nodeModulesRoot, "urdf-loader", pathname.slice("/vendor/urdf-loader/".length))]
+      : [];
+  const candidates = [...vendorCandidates, join(root, safePath), join(root, "public", safePath)];
+  const allowedRoots = [root, join(nodeModulesRoot, "three"), join(nodeModulesRoot, "urdf-loader")];
+  const filePath = candidates.find((candidate) => allowedRoots.some((allowedRoot) => candidate.startsWith(`${allowedRoot}/`)) && existsSync(candidate) && statSync(candidate).isFile());
 
   if (!filePath) {
     response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -27,7 +36,7 @@ const serveStatic = (root, request, response) => {
   }
 
   response.writeHead(200, {
-    "Cache-Control": "no-store",
+    "Cache-Control": pathname.startsWith("/models/") || pathname.startsWith("/vendor/") ? "public, max-age=86400" : "no-store",
     "Content-Type": mimeTypes[extname(filePath)] || "application/octet-stream",
   });
   createReadStream(filePath).pipe(response);

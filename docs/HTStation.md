@@ -262,6 +262,10 @@ GET/POST/DELETE /api/v1/auth/users[/:id]...               # admin
 ```text
 GET    /api/v1/stations
 POST   /api/v1/stations/register             # admin
+POST   /api/v1/stations/:id/hardware-discovery # admin
+POST   /api/v1/stations/:id/hardware          # 对应 Station Agent
+POST   /api/v1/jobs                            # robotwin.collection / lerobot.collection
+POST   /api/v1/jobs/:id/control                # LeRobot Episode 控制
 POST   /api/v1/stations/:stationId/rename    # admin
 DELETE /api/v1/stations/:stationId           # admin
 POST   /api/v1/stations/:stationId/heartbeat # Agent
@@ -269,6 +273,7 @@ POST   /api/v1/agent/enroll
 GET    /api/v1/agent/jobs/next
 POST   /api/v1/agent/jobs/:jobId/accept
 POST   /api/v1/agent/jobs/:jobId/events
+GET    /api/v1/agent/jobs/:jobId/controls?after=:sequence
 POST   /api/v1/agent/jobs/:jobId/uploads/resume
 GET    /api/v1/system/storage
 GET    /api/v1/system/storage/quota             # admin
