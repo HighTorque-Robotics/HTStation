@@ -43,12 +43,15 @@ const reportFailure = async (report, job, error) => {
   }).catch(() => undefined);
 };
 
-export const buildLerobotArgs = ({ job, datasetRoot, controlSocket, followerConfig }) => [
+export const buildLerobotArgs = ({ job, datasetRoot, controlSocket, followerConfig, leaderConfig }) => [
   "-u",
   "-m",
   "lerobot.scripts.lerobot_record",
   "--robot.type=panthera_follower",
   ...(followerConfig ? [`--robot.param_path=${followerConfig}`] : []),
+  ...(job.spec?.mode === "teleoperation"
+    ? ["--teleop.type=panthera_leader", ...(leaderConfig ? [`--teleop.param_path=${leaderConfig}`] : [])]
+    : []),
   `--dataset.repo_id=local/panthera_${safeSegment(job.id, "任务 ID").toLowerCase()}`,
   `--dataset.root=${datasetRoot}`,
   `--dataset.single_task=${job.spec.singleTask}`,
@@ -101,8 +104,19 @@ export const runLerobotJob = async ({
     // LeRobotDataset.create() 要求 datasetRoot 尚不存在；这里只创建任务根目录，
     // 让 LeRobot 自己初始化数据集目录。
     await mkdir(jobRoot, { recursive: true });
-    await report(job.id, { status: "running", type: "lerobot.phase.updated", phase: "connecting", message: "正在连接 Panthera Follower 和相机" });
-    const args = buildLerobotArgs({ job, datasetRoot, controlSocket, followerConfig: config.pantheraFollowerConfig });
+    await report(job.id, {
+      status: "running",
+      type: "lerobot.phase.updated",
+      phase: "connecting",
+      message: job.spec?.mode === "teleoperation" ? "正在连接 Panthera Leader、Follower 和相机" : "正在连接 Panthera Follower 和相机",
+    });
+    const args = buildLerobotArgs({
+      job,
+      datasetRoot,
+      controlSocket,
+      followerConfig: config.pantheraFollowerConfig,
+      leaderConfig: config.pantheraLeaderConfig,
+    });
     const pythonPath = [
       join(lerobotRoot, "lerobot", "src"),
       join(lerobotRoot, "Panthera-HT_robot_lerobot", "src"),
@@ -207,7 +221,7 @@ export const runLerobotJob = async ({
       jobId: job.id,
       name: job.name,
       taskName: job.spec.singleTask,
-      taskConfig: "manual_teaching",
+      taskConfig: job.spec?.mode || "manual_teaching",
       format: "lerobot-v3",
       provider: "lerobot",
       manifestMetadata: { format: manifest.format, metadata: manifest.metadata, episodeNumbers: manifest.episodeNumbers },

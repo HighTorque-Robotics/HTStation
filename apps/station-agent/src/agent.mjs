@@ -126,6 +126,7 @@ export const loadConfig = (env = process.env) => {
     lerobotPython: hardwareProbeConfig.python,
     pantheraSdkScripts: hardwareProbeConfig.sdkScripts,
     pantheraFollowerConfig: hardwareProbeConfig.followerConfig,
+    pantheraLeaderConfig: hardwareProbeConfig.leaderConfig,
     lerobotRoot: hardwareProbeConfig.lerobotRoot,
     lerobotControlPollIntervalMs: numberFromEnv(env.HTSTATION_LEROBOT_CONTROL_POLL_INTERVAL_MS, 200),
   };
@@ -246,6 +247,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
         python: config.lerobotPython,
         sdkScripts: config.pantheraSdkScripts,
         followerConfig: config.pantheraFollowerConfig,
+        leaderConfig: config.pantheraLeaderConfig,
       });
       await agentRequest(fetchImpl, runtimeConfig(), "/stations/" + encodeURIComponent(runtime.stationId) + "/hardware", "POST", hardware, runtime.token);
       return hardware;

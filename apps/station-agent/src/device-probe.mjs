@@ -27,6 +27,8 @@ export const resolveHardwareProbeConfig = ({ env = process.env, cwd = process.cw
     || (sdkRoot ? join(sdkRoot, "panthera_python", "scripts") : null);
   const followerConfig = normalizeOptionalPath(env.HTSTATION_PANTHERA_FOLLOWER_CONFIG, cwd)
     || (sdkRoot ? join(sdkRoot, "panthera_python", "robot_param", "Follower.yaml") : null);
+  const leaderConfig = normalizeOptionalPath(env.HTSTATION_PANTHERA_LEADER_CONFIG, cwd)
+    || (sdkRoot ? join(sdkRoot, "panthera_python", "robot_param", "Leader.yaml") : null);
   const python = normalizeExecutable(env.HTSTATION_LEROBOT_PYTHON, cwd)
     || firstExisting([
       lerobotRoot ? join(lerobotRoot, ".venv", "bin", "python") : null,
@@ -34,7 +36,7 @@ export const resolveHardwareProbeConfig = ({ env = process.env, cwd = process.cw
       env.CONDA_PREFIX ? join(env.CONDA_PREFIX, "bin", "python") : null,
     ])
     || "python3";
-  return { python, sdkScripts, followerConfig, lerobotRoot, pantheraRoot, sdkRoot };
+  return { python, sdkScripts, followerConfig, leaderConfig, lerobotRoot, pantheraRoot, sdkRoot };
 };
 
 const unavailableResult = (error) => ({
@@ -52,8 +54,8 @@ const unavailableResult = (error) => ({
   errors: [{ code: "HARDWARE_PROBE_UNAVAILABLE", message: error.message || String(error), cause: error.code || null }],
 });
 
-export const realDeviceProbe = async ({ python, sdkScripts, followerConfig, timeoutMs = 12000, env = process.env, cwd = process.cwd() } = {}) => {
-  const resolved = resolveHardwareProbeConfig({ env: { ...env, ...(python ? { HTSTATION_LEROBOT_PYTHON: python } : {}), ...(sdkScripts ? { PANTHERA_SDK_SCRIPTS: sdkScripts } : {}), ...(followerConfig ? { HTSTATION_PANTHERA_FOLLOWER_CONFIG: followerConfig } : {}) }, cwd });
+export const realDeviceProbe = async ({ python, sdkScripts, followerConfig, leaderConfig, timeoutMs = 12000, env = process.env, cwd = process.cwd() } = {}) => {
+  const resolved = resolveHardwareProbeConfig({ env: { ...env, ...(python ? { HTSTATION_LEROBOT_PYTHON: python } : {}), ...(sdkScripts ? { PANTHERA_SDK_SCRIPTS: sdkScripts } : {}), ...(followerConfig ? { HTSTATION_PANTHERA_FOLLOWER_CONFIG: followerConfig } : {}), ...(leaderConfig ? { HTSTATION_PANTHERA_LEADER_CONFIG: leaderConfig } : {}) }, cwd });
   try {
     const { stdout } = await execFileAsync(resolved.python, ["-u", scriptPath], {
       timeout: timeoutMs,
@@ -61,6 +63,7 @@ export const realDeviceProbe = async ({ python, sdkScripts, followerConfig, time
         ...env,
         ...(resolved.sdkScripts ? { PANTHERA_SDK_SCRIPTS: resolved.sdkScripts } : {}),
         ...(resolved.followerConfig ? { HTSTATION_PANTHERA_FOLLOWER_CONFIG: resolved.followerConfig } : {}),
+        ...(resolved.leaderConfig ? { HTSTATION_PANTHERA_LEADER_CONFIG: resolved.leaderConfig } : {}),
       },
       maxBuffer: 4 * 1024 * 1024,
     });

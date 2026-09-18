@@ -264,7 +264,7 @@ GET    /api/v1/stations
 POST   /api/v1/stations/register             # admin
 POST   /api/v1/stations/:id/hardware-discovery # admin
 POST   /api/v1/stations/:id/hardware          # 对应 Station Agent
-POST   /api/v1/jobs                            # robotwin.collection / lerobot.collection
+POST   /api/v1/jobs                            # robotwin.collection / lerobot.collection（spec.mode=manual_teaching 或 teleoperation）
 POST   /api/v1/jobs/:id/control                # LeRobot Episode 控制
 POST   /api/v1/stations/:stationId/rename    # admin
 DELETE /api/v1/stations/:stationId           # admin

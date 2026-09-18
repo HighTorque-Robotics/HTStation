@@ -9,6 +9,7 @@ export const runHardwareDiscoveryJob = async ({ job, config = {}, report, probe 
       python: config.lerobotPython,
       sdkScripts: config.pantheraSdkScripts,
       followerConfig: config.pantheraFollowerConfig,
+      leaderConfig: config.pantheraLeaderConfig,
     }));
     const hardware = await selectedProbe({ stationId: job.stationId, spec: job.spec });
     await report(job.id, {

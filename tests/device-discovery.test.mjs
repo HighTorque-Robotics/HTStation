@@ -82,6 +82,7 @@ test("真实探测配置可以从工位根目录推导，迁移时不依赖固�
   assert.equal(config.python, "python3");
   assert.equal(config.sdkScripts, "/opt/htstation/Panthera-HT/Panthera-HT_SDK/panthera_python/scripts");
   assert.equal(config.followerConfig, "/opt/htstation/Panthera-HT/Panthera-HT_SDK/panthera_python/robot_param/Follower.yaml");
+  assert.equal(config.leaderConfig, "/opt/htstation/Panthera-HT/Panthera-HT_SDK/panthera_python/robot_param/Leader.yaml");
 });
 
 test("真实探测依赖不可用时返回结构化未就绪结果", async () => {

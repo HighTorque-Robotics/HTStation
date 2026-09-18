@@ -38,7 +38,7 @@ PostgreSQL Store 会创建 `users`、`sessions`、`registration_requests`、`aud
 
 ### 真实硬件状态探测
 
-Station Agent 可以在工位本机周期探测 RealSense 相机和 Panthera Follower。探测器不依赖固定用户目录：迁移到另一台电脑时，只需配置 Panthera/LeRobot 根目录和 Python 环境，SDK 与 `Follower.yaml` 会按标准目录自动推导。
+Station Agent 可以在工位本机周期探测 RealSense 相机和 Panthera Leader/Follower。探测器不依赖固定用户目录：迁移到另一台电脑时，只需配置 Panthera/LeRobot 根目录和 Python 环境，SDK 与 `Leader.yaml`、`Follower.yaml` 会按标准目录自动推导。
 
 ```bash
 HTSTATION_AGENT_HARDWARE_PROBE=true \
@@ -48,7 +48,7 @@ HTSTATION_LEROBOT_PYTHON=/opt/venvs/panthera-lerobot/bin/python \
 npm run agent
 ```
 
-如目录布局不同，可显式设置 `PANTHERA_SDK_SCRIPTS` 和 `HTSTATION_PANTHERA_FOLLOWER_CONFIG`。探测失败会返回结构化未就绪状态，不会让 Agent 进程退出；执行采集任务期间会暂停周期探测，避免与采集进程争用硬件。
+如目录布局不同，可显式设置 `PANTHERA_SDK_SCRIPTS`、`HTSTATION_PANTHERA_FOLLOWER_CONFIG` 和 `HTSTATION_PANTHERA_LEADER_CONFIG`。探测失败会返回结构化未就绪状态，不会让 Agent 进程退出；执行采集任务期间会暂停周期探测，避免与采集进程争用硬件。
 
 ### LeRobot 单臂手动示教
 
@@ -57,6 +57,10 @@ npm run agent
 采集页面直接显示 LeRobot observation 中的相机画面，并用同一帧中的关节位置驱动完整 Panthera URDF 模型。预览只通过工位本机 Agent 的回环 WebSocket 提供；切换页面不会结束任务，重新进入时会恢复最新状态。
 
 快捷键：`Space/Enter` 开始本条、`→/N` 结束并保存、`←/R` 丢弃当前条重采、`Esc/Q` 按 LeRobot 行为结束任务。
+
+### LeRobot 主从摇操采集
+
+在同一采集中心选择“主从摇操采集”后，Agent 使用 `panthera_leader` 读取 Leader 关节动作，并通过 `panthera_follower` 驱动从臂；相机、Episode 控制、预览、v3 数据校验和上传沿用手动示教流程。主从摇操任务只有在 Leader、Follower 和至少一台相机都通过最近一次硬件检查后才允许创建。
 
 工位侧先启动 Agent。首次登录平台时，浏览器会把一次性挑战交给本机 Agent；Agent 根据
 硬件指纹自动创建或匹配工位并取得凭证，不需要手工配置工位 ID 或 Token：

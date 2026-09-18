@@ -27,6 +27,7 @@ const state = {
   currentView: initialCaptureJobId ? "capture" : ["overview", "stations", "datasets", "collection", "catalog", "accounts"].includes(initialView) ? initialView : "overview",
   captureJobId: initialCaptureJobId,
   captureCamera: sessionStorage.getItem("htstation.captureCamera") || "wrist",
+  lerobotMode: "manual_teaching",
   stationDetailId: sessionStorage.getItem("htstation.station") || "",
   datasets: [],
   assetFilter: "all",
@@ -748,8 +749,9 @@ const renderCapturePage = () => {
   const ready = phase === "ready";
   const controllable = ["preparing", "running"].includes(job.status);
   const controlPending = Boolean(job.runtime?.pendingControl);
+  const teleoperation = job.spec?.mode === "teleoperation";
   return `<div class="capture-page" data-capture-job="${escapeHtml(job.id)}">
-    <div class="page-heading capture-heading"><div><span class="eyebrow">LEROBOT MANUAL TEACHING</span><h1>${escapeHtml(job.name)}</h1><p>${escapeHtml(job.spec.singleTask)} · ${escapeHtml(job.stationId)}</p></div><button class="ghost-button" data-capture-back>${icon("chevron")}返回采集中心</button></div>
+    <div class="page-heading capture-heading"><div><span class="eyebrow">${teleoperation ? "LEROBOT TELEOPERATION" : "LEROBOT MANUAL TEACHING"}</span><h1>${escapeHtml(job.name)}</h1><p>${escapeHtml(job.spec.singleTask)} · ${escapeHtml(job.stationId)}</p></div><button class="ghost-button" data-capture-back>${icon("chevron")}返回采集中心</button></div>
     <section class="capture-status-bar"><div><small>任务阶段</small><strong data-capture-phase>${escapeHtml(lerobotPhaseLabel(phase))}</strong></div><div><small>Episode</small><strong>${taskCompleted(job)} / ${taskTarget(job)}</strong></div><div><small>本条时间</small><strong><span data-record-elapsed>${recording ? "00:00" : "--:--"}</span> / ${job.spec.episodeTimeS} 秒</strong></div><div><small>实时连接</small><strong data-preview-status>${terminal ? "任务已结束" : "正在连接本机 Agent"}</strong></div></section>
     <div class="capture-visual-grid">
       <section class="panel capture-camera-panel"><div class="panel-heading"><div><span>LeRobot 相机画面</span><small>默认优先 wrist</small></div><span class="capture-live-dot"><i></i>LIVE</span></div><div class="capture-camera-stage"><img data-capture-camera alt="LeRobot 实时相机画面" /><div class="capture-camera-empty" data-camera-empty>${icon("radio")}<strong>等待相机画面</strong><small>画面来自 LeRobot 当前 observation</small></div></div><div class="capture-camera-tabs" data-camera-tabs>${cameras.map((name) => `<button class="${name === selectedCamera ? "active" : ""}" data-camera-name="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("")}</div></section>
@@ -928,7 +930,7 @@ const renderApp = () => {
         <section class="page" id="page-content">
           <div class="page-heading">
             <div><span class="eyebrow">COLLECTION CENTER</span><h1>采集中心</h1><p>统一管理 RoboTwin 仿真和 LeRobot 实机采集任务。</p></div>
-            <div class="page-heading-actions"><button class="secondary-button" id="create-lerobot-task" ${canOperate && state.boundStationId ? "" : "disabled title=\"需要在已绑定 Agent 的本机工位创建\""}>${icon("radio")}单臂手动示教</button><button class="primary-button" id="create-task" ${canOperate ? "" : "disabled title=\"只读账户不能创建任务\""}>${icon("plus")}新建仿真采集</button></div>
+            <div class="page-heading-actions"><button class="secondary-button" id="create-lerobot-task" ${canOperate && state.boundStationId ? "" : "disabled title=\"需要在已绑定 Agent 的本机工位创建\""}>${icon("radio")}单臂手动示教</button><button class="secondary-button" id="create-lerobot-teleop-task" ${canOperate && state.boundStationId ? "" : "disabled title=\"需要在已绑定 Agent 的本机工位创建\""}>${icon("radio")}主从摇操采集</button><button class="primary-button" id="create-task" ${canOperate ? "" : "disabled title=\"只读账户不能创建任务\""}>${icon("plus")}新建仿真采集</button></div>
           </div>
 
           <div class="content-grid">
@@ -1016,7 +1018,7 @@ const renderApp = () => {
           <label><span>执行工位</span><select name="station" disabled>${state.stations.filter((station) => station.id === state.boundStationId).map((station) => `<option value="${escapeHtml(station.id)}">${escapeHtml(station.name)} · ${escapeHtml(station.id)}</option>`).join("")}</select><input type="hidden" name="station" value="${escapeHtml(state.boundStationId)}" /><small class="field-note">真实机械臂任务只能在当前浏览器绑定的本机工位执行。</small></label>
           <div class="form-row"><label><span>目标 Episode</span><input name="episodeCount" type="number" min="1" max="1000" value="20" required /></label><label><span>采集 FPS</span><input name="fps" type="number" min="1" max="60" value="30" required /></label></div>
           <div class="form-row"><label><span>单条最长时长</span><input name="episodeTimeS" type="number" min="1" max="600" value="30" required /><small class="field-note">手动结束为主，超时自动保存。</small></label><label><span>复位等待</span><input name="resetTimeS" type="number" min="0" max="600" value="10" required /></label></div>
-          <div class="form-note">${icon("activity")}任务启动会按照 LeRobot Panthera 接口移动到初始位。请先清空机械臂工作空间并确认急停可用。</div>
+          <div class="form-note">${icon("activity")}任务启动会按照 LeRobot Panthera 接口连接 ${state.lerobotMode === "teleoperation" ? "Leader 和 Follower，并进入主从摇操" : "Follower 并进入手动示教"}。请先清空机械臂工作空间并确认急停可用。</div>
           <label class="safety-confirm"><input name="safetyConfirmed" type="checkbox" required /><span>我已确认机械臂工作空间安全，可以执行自动初始位和退出归零动作。</span></label>
           <footer><button type="button" class="secondary-button" data-close="lerobot-task-modal">取消</button><button type="submit" class="primary-button">${icon("play")}连接设备并进入采集</button></footer>
         </form>
@@ -1732,7 +1734,19 @@ const bindInteractions = () => {
   });
 
   document.querySelector("#create-task")?.addEventListener("click", openTaskForm);
-  document.querySelector("#create-lerobot-task")?.addEventListener("click", () => openModal("lerobot-task-modal"));
+  const openLerobotModal = (mode) => {
+    state.lerobotMode = mode;
+    const modal = document.querySelector("#lerobot-task-modal");
+    const title = modal?.querySelector("h2");
+    const description = modal?.querySelector("header p");
+    if (title) title.textContent = mode === "teleoperation" ? "新建主从摇操采集" : "新建单臂手动示教";
+    if (description) description.textContent = mode === "teleoperation"
+      ? "连接 Panthera Leader、Follower 和采集相机，进入主从摇操状态。"
+      : "连接 Panthera Follower 和采集相机，进入等待开始状态。";
+    openModal("lerobot-task-modal");
+  };
+  document.querySelector("#create-lerobot-task")?.addEventListener("click", () => openLerobotModal("manual_teaching"));
+  document.querySelector("#create-lerobot-teleop-task")?.addEventListener("click", () => openLerobotModal("teleoperation"));
   document.querySelectorAll("[data-open-task]").forEach((button) => button.addEventListener("click", openTaskForm));
 
   document.querySelector("#task-form")?.addEventListener("submit", async (event) => {
@@ -1788,7 +1802,7 @@ const bindInteractions = () => {
         name: String(formData.get("name") || ""),
         stationId,
         spec: {
-          mode: "manual_teaching",
+          mode: state.lerobotMode,
           singleTask: String(formData.get("singleTask") || ""),
           episodeCount: Number(formData.get("episodeCount")),
           episodeTimeS: Number(formData.get("episodeTimeS")),

@@ -51,6 +51,7 @@ test("Station Agent 从环境读取工位配置", () => {
     lerobotPython: "python3",
     pantheraSdkScripts: null,
     pantheraFollowerConfig: null,
+    pantheraLeaderConfig: null,
     lerobotRoot: null,
     lerobotControlPollIntervalMs: 200,
   });

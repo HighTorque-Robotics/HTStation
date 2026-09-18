@@ -480,6 +480,7 @@ export class JobService {
 
   async createLerobotCollection(input, requestedBy = "operator", requestedByName = null) {
     this.#validateLerobotCollection(input);
+    const mode = input.spec.mode || "manual_teaching";
     const createdAt = isoNow();
     const jobId = createId("LRC");
     const datasetId = createId("DS");
@@ -499,8 +500,10 @@ export class JobService {
         invariant(station.capabilities.includes("lerobot.collection"), 409, "CAPABILITY_UNAVAILABLE", "该工位不支持 LeRobot 采集");
         invariant(station.hardwareSummary?.checkedAt && Date.now() - new Date(station.hardwareSummary.checkedAt).getTime() <= 60000, 409, "HARDWARE_STATUS_STALE", "硬件状态已过期，请等待 Agent 重新检测");
         const follower = station.hardwareSnapshot?.devices?.find((device) => device.kind === "robot" && device.role === "follower");
+        const leader = station.hardwareSnapshot?.devices?.find((device) => device.kind === "robot" && device.role === "leader");
         const readyCameras = station.hardwareSnapshot?.devices?.filter((device) => device.kind === "camera" && device.ready) || [];
         invariant(follower?.ready, 409, "FOLLOWER_NOT_READY", "Panthera Follower 尚未就绪，不能开始采集");
+        invariant(mode !== "teleoperation" || leader?.ready, 409, "LEADER_NOT_READY", "Panthera Leader 尚未就绪，不能开始主从摇操采集");
         invariant(readyCameras.length > 0, 409, "CAMERA_NOT_READY", "没有可用的采集相机，不能开始采集");
         this.#assertStationAvailable(draft, input.stationId);
         const job = {
@@ -513,7 +516,7 @@ export class JobService {
           status: "queued",
           progress: { completed: 0, target: input.spec.episodeCount, percent: 0 },
           spec: {
-            mode: "manual_teaching",
+            mode,
             singleTask: input.spec.singleTask.trim(),
             episodeCount: input.spec.episodeCount,
             episodeTimeS: Number(input.spec.episodeTimeS),
@@ -542,13 +545,16 @@ export class JobService {
           requestedByName: requesterName(draft, requestedBy, requestedByName),
           status: "collecting",
           taskName: input.spec.singleTask.trim(),
-          taskConfig: "manual_teaching",
+          taskConfig: mode,
           episodeCount: 0,
           storage: { backend: "local", rootPath: null },
           createdAt,
           updatedAt: createdAt,
         });
-        appendEvent(draft, job, { type: "job.created", message: "LeRobot 单臂手动示教任务已创建" });
+        appendEvent(draft, job, {
+          type: "job.created",
+          message: mode === "teleoperation" ? "LeRobot 主从摇操采集任务已创建" : "LeRobot 单臂手动示教任务已创建",
+        });
         return job;
       });
     } catch (error) {
@@ -894,7 +900,7 @@ export class JobService {
     invariant(nonEmptyString(input.name), 400, "NAME_REQUIRED", "必须填写任务名称");
     invariant(nonEmptyString(input.stationId), 400, "STATION_REQUIRED", "必须选择执行工位");
     invariant(isPlainObject(input.spec), 400, "SPEC_REQUIRED", "必须提供 LeRobot 采集参数");
-    invariant((input.spec.mode || "manual_teaching") === "manual_teaching", 400, "INVALID_LEROBOT_MODE", "第一阶段只支持单臂手动示教");
+    invariant(["manual_teaching", "teleoperation"].includes(input.spec.mode || "manual_teaching"), 400, "INVALID_LEROBOT_MODE", "LeRobot 采集模式无效");
     invariant(nonEmptyString(input.spec.singleTask), 400, "TASK_NAME_REQUIRED", "必须填写示教任务描述");
     invariant(Number.isInteger(input.spec.episodeCount) && input.spec.episodeCount >= 1 && input.spec.episodeCount <= 1000, 400, "INVALID_EPISODE_COUNT", "目标 Episode 数必须为 1 到 1000 的整数");
     invariant(Number.isFinite(Number(input.spec.episodeTimeS)) && Number(input.spec.episodeTimeS) >= 1 && Number(input.spec.episodeTimeS) <= 600, 400, "INVALID_EPISODE_TIME", "单条最长时长必须为 1 到 600 秒");

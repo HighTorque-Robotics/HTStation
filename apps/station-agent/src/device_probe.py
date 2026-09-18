@@ -54,9 +54,9 @@ def probe_cameras():
     return devices, None
 
 
-def probe_panthera(config_path):
+def probe_panthera(config_path, role="follower"):
     if not config_path:
-        return None, {"code": "PANTHERA_CONFIG_MISSING", "message": "未配置 Panthera Follower.yaml"}
+        return None, {"code": "PANTHERA_CONFIG_MISSING", "message": f"未配置 Panthera {role.capitalize()}.yaml"}
     path = Path(config_path)
     if not path.is_file():
         return None, {"code": "PANTHERA_CONFIG_NOT_FOUND", "message": f"配置文件不存在：{path}"}
@@ -79,10 +79,10 @@ def probe_panthera(config_path):
         expected = len(joint_names)
         motor_count = int(getattr(robot, "motor_count", max(0, len(motors) - 1)))
         device = {
-            "id": "panthera-follower",
+            "id": f"panthera-{role}",
             "kind": "robot",
             "family": "panthera",
-            "role": "follower",
+            "role": role,
             "model": "panthera-6dof",
             "connected": False,
             "ready": False,
@@ -126,11 +126,19 @@ def main():
     devices.extend(camera_devices)
     if camera_error:
         errors.append(camera_error)
-    robot, robot_error = probe_panthera(os.environ.get("HTSTATION_PANTHERA_FOLLOWER_CONFIG"))
-    if robot:
-        devices.append(robot)
-    if robot_error:
-        errors.append(robot_error)
+    follower, follower_error = probe_panthera(os.environ.get("HTSTATION_PANTHERA_FOLLOWER_CONFIG"), "follower")
+    leader_config = os.environ.get("HTSTATION_PANTHERA_LEADER_CONFIG")
+    leader, leader_error = (probe_panthera(leader_config, "leader")
+                            if leader_config and Path(leader_config).is_file()
+                            else (None, None))
+    if follower:
+        devices.append(follower)
+    if follower_error:
+        errors.append(follower_error)
+    if leader:
+        devices.append(leader)
+    if leader_error:
+        errors.append(leader_error)
     robots = [device for device in devices if device["kind"] == "robot"]
     cameras = [device for device in devices if device["kind"] == "camera"]
     connected_arm_count = sum(device["connected"] for device in robots)

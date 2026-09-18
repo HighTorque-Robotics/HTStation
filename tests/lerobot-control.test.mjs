@@ -27,6 +27,7 @@ const withReadyStation = async (callback) => {
     scannedAt: new Date().toISOString(),
     devices: [
       { id: "follower", kind: "robot", family: "panthera", role: "follower", model: "panthera-6dof", connected: true, ready: true, motorCount: 6 },
+      { id: "leader", kind: "robot", family: "panthera", role: "leader", model: "panthera-6dof", connected: true, ready: true, motorCount: 6 },
       { id: "wrist", kind: "camera", family: "realsense", role: "wrist", model: "D405", connected: true, ready: true, frameVerified: true },
     ],
   }, registration.agentToken);
@@ -60,6 +61,25 @@ test("LeRobot 单臂任务进入 ready 后接受顺序控制命令", async () =>
   assert.equal(app.service.listDatasets({ jobId: job.id })[0].episodeCount, 1);
 }));
 
+test("LeRobot 主从摇操任务要求 Leader 并构造 teleop 参数", async () => withReadyStation(async ({ app }) => {
+  const job = await app.service.createLerobotCollection({
+    ...lerobotInput(),
+    name: "主从摇操测试",
+    spec: { ...lerobotInput().spec, mode: "teleoperation" },
+  }, "operator", "采集员");
+  assert.equal(job.spec.mode, "teleoperation");
+  assert.equal(app.service.listDatasets({ jobId: job.id })[0].taskConfig, "teleoperation");
+  const args = buildLerobotArgs({
+    job,
+    datasetRoot: "/data/job/dataset",
+    controlSocket: "/tmp/control.sock",
+    followerConfig: "/config/Follower.yaml",
+    leaderConfig: "/config/Leader.yaml",
+  });
+  assert.equal(args.includes("--teleop.type=panthera_leader"), true);
+  assert.equal(args.includes("--teleop.param_path=/config/Leader.yaml"), true);
+}));
+
 test("LeRobot 任务拒绝未就绪硬件", async () => {
   const root = await mkdtemp(join(tmpdir(), "htstation-lerobot-not-ready-"));
   const app = await createHTStation({ dataFile: join(root, "state.json"), dataRoot: join(root, "data"), recoverInterrupted: false });
@@ -75,6 +95,31 @@ test("LeRobot 任务拒绝未就绪硬件", async () => {
       ],
     }, registration.agentToken);
     await assert.rejects(() => app.service.createLerobotCollection(lerobotInput()), (error) => error.code === "FOLLOWER_NOT_READY");
+  } finally {
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("主从摇操任务拒绝缺少 Leader 的工位", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-lerobot-no-leader-"));
+  const app = await createHTStation({ dataFile: join(root, "state.json"), dataRoot: join(root, "data"), recoverInterrupted: false });
+  try {
+    const registration = await app.service.registerStation({ stationId: "ST-NO-LEADER", name: "缺少主臂工位", capabilities: ["lerobot.collection"] });
+    await app.service.heartbeat("ST-NO-LEADER", {}, registration.agentToken);
+    await app.service.updateStationHardware("ST-NO-LEADER", {
+      schemaVersion: 1,
+      scannedAt: new Date().toISOString(),
+      devices: [
+        { id: "follower", kind: "robot", family: "panthera", role: "follower", connected: true, ready: true, motorCount: 6 },
+        { id: "wrist", kind: "camera", family: "realsense", connected: true, ready: true, frameVerified: true },
+      ],
+    }, registration.agentToken);
+    await assert.rejects(() => app.service.createLerobotCollection({
+      ...lerobotInput(),
+      stationId: "ST-NO-LEADER",
+      spec: { ...lerobotInput().spec, mode: "teleoperation" },
+    }), (error) => error.code === "LEADER_NOT_READY");
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });
