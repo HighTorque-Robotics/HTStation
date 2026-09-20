@@ -77,6 +77,33 @@ test("采集任务占用工位并生成轨迹", async () => withStation(async ({
   assert.equal(service.listStations().find((station) => station.id === "ST-01").status, "online");
 }));
 
+test("RoboTwin 采集会保存结构化覆盖参数并生成数据集快照元数据", async () => withStation(async ({ service }) => {
+  const job = await service.createCollection(collectionInput({
+    spec: {
+      ...collectionInput().spec,
+      collectionMode: "agent",
+      overrides: {
+        domain_randomization: { random_light: false, clean_background_rate: 0.25 },
+        camera: { collect_wrist_camera: true },
+      },
+    },
+  }));
+  const dataset = service.listDatasets({ jobId: job.id })[0];
+  assert.deepEqual(job.spec.overrides.domain_randomization, { random_light: false, clean_background_rate: 0.25 });
+  assert.deepEqual(dataset.configOverrides.camera, { collect_wrist_camera: true });
+}));
+
+test("RoboTwin 高级覆盖参数拒绝危险键和非 JSON 结构", async () => withStation(async ({ service }) => {
+  await assert.rejects(
+    () => service.createCollection(collectionInput({ spec: { ...collectionInput().spec, overrides: { constructor: "pollute" } } })),
+    (error) => error.code === "INVALID_ROBOTWIN_OVERRIDES" && error.status === 400,
+  );
+  await assert.rejects(
+    () => service.createCollection(collectionInput({ spec: { ...collectionInput().spec, overrides: { nested: { value: Number.NaN } } } })),
+    (error) => error.code === "INVALID_ROBOTWIN_OVERRIDES" && error.status === 400,
+  );
+}));
+
 test("采集任务会保存发起人的显示名称", async () => withStation(async ({ service }) => {
   const job = await service.createCollection(collectionInput({
     name: "显示名采集任务",

@@ -56,7 +56,7 @@ test("上传、校验、登记和读取完整数据集文件", async () => {
       jobId: "COL-UPLOAD-TEST",
       stationId: "ST-01",
       name: "上传测试数据集",
-      manifest,
+      manifest: { ...manifest, configOverrides: { camera: { collect_wrist_camera: false } }, effectiveConfigFile: "effective-config.yml" },
     }, "agent:ST-01");
 
     for (const file of manifest.files) {
@@ -68,6 +68,8 @@ test("上传、校验、登记和读取完整数据集文件", async () => {
     assert.equal(dataset.jobId, "COL-UPLOAD-TEST");
     assert.equal(dataset.requestedBy, "admin");
     assert.equal(dataset.requestedByName, "平台管理员");
+    assert.deepEqual(dataset.configOverrides, { camera: { collect_wrist_camera: false } });
+    assert.equal(dataset.manifest.effectiveConfigFile, "effective-config.yml");
     assert.equal(dataset.episodeCount, 1);
     assert.equal(store.snapshot().episodes[0].jobId, "COL-UPLOAD-TEST");
     assert.equal(storage.listDatasetFiles(dataset.id).length, 3);

@@ -560,6 +560,7 @@ export class DataService {
       status: "ready",
       taskName: upload.taskName,
       taskConfig: upload.taskConfig,
+      configOverrides: upload.manifest?.configOverrides || {},
       episodeCount: episodeNumbersForDataset.length,
       storage,
       manifest: upload.manifest,

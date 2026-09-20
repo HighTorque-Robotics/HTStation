@@ -22,6 +22,32 @@ const isoNow = () => new Date().toISOString();
 const createId = (prefix) => `${prefix}-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 6).toUpperCase()}`;
 const isPlainObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 const nonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
+const forbiddenOverrideKeys = new Set(["__proto__", "prototype", "constructor"]);
+const validateOverrideValue = (value, path = "overrides", depth = 0) => {
+  invariant(depth <= 8, 400, "INVALID_ROBOTWIN_OVERRIDES", `${path} 嵌套层级不能超过 8 层`);
+  if (value === null || typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+    invariant(typeof value !== "number" || Number.isFinite(value), 400, "INVALID_ROBOTWIN_OVERRIDES", `${path} 不能包含非有限数字`);
+    invariant(typeof value !== "string" || value.length <= 4096, 400, "INVALID_ROBOTWIN_OVERRIDES", `${path} 字符串不能超过 4096 个字符`);
+    return;
+  }
+  if (Array.isArray(value)) {
+    invariant(value.length <= 256, 400, "INVALID_ROBOTWIN_OVERRIDES", `${path} 数组不能超过 256 项`);
+    value.forEach((item, index) => validateOverrideValue(item, `${path}[${index}]`, depth + 1));
+    return;
+  }
+  invariant(isPlainObject(value), 400, "INVALID_ROBOTWIN_OVERRIDES", `${path} 只能包含 JSON 基本类型、数组或对象`);
+  const entries = Object.entries(value);
+  invariant(entries.length <= 128, 400, "INVALID_ROBOTWIN_OVERRIDES", `${path} 对象字段不能超过 128 个`);
+  entries.forEach(([key, item]) => {
+    invariant(!forbiddenOverrideKeys.has(key), 400, "INVALID_ROBOTWIN_OVERRIDES", `${path}.${key} 不是允许的字段名`);
+    validateOverrideValue(item, `${path}.${key}`, depth + 1);
+  });
+};
+const normalizeRobotwinOverrides = (value) => {
+  const overrides = value === undefined ? {} : value;
+  validateOverrideValue(overrides);
+  return structuredClone(overrides);
+};
 const requesterName = (draft, requestedBy, requestedByName) => (
   nonEmptyString(requestedByName)
     ? requestedByName.trim()
@@ -394,6 +420,7 @@ export class JobService {
 
   async createCollection(input, requestedBy = "operator", requestedByName = null) {
     this.#validateCollection(input);
+    const overrides = normalizeRobotwinOverrides(input.spec.overrides);
     const collectionMode = input.spec.collectionMode || (this.executionMode === "agent" ? "agent" : "manual");
     const createdAt = isoNow();
     const jobId = createId("COL");
@@ -432,7 +459,7 @@ export class JobService {
             gpuId: input.spec.gpuId,
             episodeCount: input.spec.episodeCount,
             collectionMode,
-            overrides: structuredClone(input.spec.overrides || {}),
+            overrides,
           },
           datasetId,
           createdAt,
@@ -453,6 +480,7 @@ export class JobService {
           status: "collecting",
           taskName: input.spec.taskName,
           taskConfig: input.spec.taskConfig,
+          configOverrides: structuredClone(overrides),
           episodeCount: 0,
           storage: { backend: "local", rootPath: null },
           createdAt,
@@ -892,7 +920,7 @@ export class JobService {
     invariant(catalogTask.configs.includes(input.spec.taskConfig), 400, "UNKNOWN_TASK_CONFIG", `任务配置 ${input.spec.taskConfig} 不属于 ${input.spec.taskName}`);
     invariant(Number.isInteger(input.spec.episodeCount) && input.spec.episodeCount >= 1 && input.spec.episodeCount <= 1000, 400, "INVALID_EPISODE_COUNT", "目标轨迹数必须为 1 到 1000 的整数");
     invariant(Number.isInteger(input.spec.gpuId) && input.spec.gpuId >= 0 && input.spec.gpuId <= 15, 400, "INVALID_GPU_ID", "GPU 编号必须为 0 到 15 的整数");
-    invariant(input.spec.overrides === undefined || isPlainObject(input.spec.overrides), 400, "INVALID_ROBOTWIN_OVERRIDES", "RoboTwin 高级参数必须是 JSON 对象");
+    normalizeRobotwinOverrides(input.spec.overrides);
   }
 
   #validateLerobotCollection(input) {

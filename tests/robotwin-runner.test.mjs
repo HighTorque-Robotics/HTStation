@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,6 +30,7 @@ test("真实 Runner 使用结构化参数启动 RoboTwin 并上传任务数据�
       child.stderr = new PassThrough();
       child.kill = () => true;
       spawned.push({ command, args, options });
+      writeFileSync(args[args.indexOf("--effective-config-out") + 1], "episode_num: 1\n");
       queueMicrotask(() => child.emit("close", 0, null));
       return child;
     };
@@ -77,6 +79,10 @@ test("真实 Runner 使用结构化参数启动 RoboTwin 并上传任务数据�
     assert.equal(uploads.length, 1);
     assert.equal(uploads[0].jobId, "COL-TEST");
     assert.equal(uploads[0].datasetId, "DS-TEST");
+    assert.deepEqual(uploads[0].manifestMetadata, {
+      configOverrides: { camera: { collect_wrist_camera: false } },
+      effectiveConfigFile: "effective-config.yml",
+    });
     assert.equal(reports.at(-1).event.status, "completed");
   } finally {
     await rm(root, { recursive: true, force: true });

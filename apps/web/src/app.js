@@ -76,6 +76,20 @@ const escapeHtml = (value) => String(value)
   .replaceAll('"', "&quot;")
   .replaceAll("'", "&#039;");
 
+const mergePlainObjects = (base, override) => {
+  const result = { ...base };
+  Object.entries(override || {}).forEach(([key, value]) => {
+    if (value && typeof value === "object" && !Array.isArray(value) && result[key] && typeof result[key] === "object" && !Array.isArray(result[key])) {
+      result[key] = mergePlainObjects(result[key], value);
+    } else {
+      result[key] = value;
+    }
+  });
+  return result;
+};
+
+const robotwinCameraOptions = ["D435", "D405", "L515", "Large_D435", "Large_L515"];
+
 const icon = (name) => {
   const icons = {
     activity: '<path d="M4 12h3l2-6 4 12 2-6h5"/>',
@@ -892,6 +906,8 @@ const renderApp = () => {
   const selectedStation = state.stations.find((station) => station.id === state.selectedStationId);
   const onlineStations = state.stations.filter((station) => stationStatus(station) !== "offline").length;
   const canSelectStation = state.currentUser?.role === "admin";
+  const robotwinTasks = state.catalog.collection?.tasks || [];
+  const firstRobotwinTask = robotwinTasks[0] || { taskName: "", configs: [] };
   const stationLabelText = selectedStation ? `${selectedStation.name} · ${selectedStation.id}` : "未绑定工位";
   const canOperate = ["admin", "operator"].includes(state.currentUser?.role);
   app.innerHTML = `
@@ -999,9 +1015,30 @@ const renderApp = () => {
         <form id="task-form">
           <label><span>任务名称</span><input name="name" placeholder="填写本次采集任务名称" required /></label>
           <div class="form-row"><label><span>采集方式</span><select name="collectionMode">${(state.catalog.collection?.methods || []).map((method) => `<option value="${escapeHtml(method.id)}" ${method.id === "agent" ? "selected" : ""}>${escapeHtml(method.label)}</option>`).join("")}</select><small class="field-note">人工采集不要求 Agent 在线；Agent 采集由目标工位领取任务。</small></label><label><span>执行工位</span><select name="station" ${canSelectStation ? "" : "disabled"}>${state.stations.filter((station) => canSelectStation || station.id === state.boundStationId).map((station) => `<option value="${station.id}" ${state.selectedStationId === station.id ? "selected" : ""}>${station.name} · ${station.id} · ${stationLabel(stationStatus(station))}</option>`).join("")}</select>${canSelectStation ? "" : `<input type="hidden" name="station" value="${escapeHtml(state.boundStationId)}" />`}<small class="field-note">${canSelectStation ? "管理员可调度其他工位，人工采集可使用离线工位" : `当前账户绑定：${escapeHtml(state.boundStationId || "未绑定")}`}</small></label></div>
-          <label><span>仿真场景</span><select name="scene">${(state.catalog.collection?.tasks || []).map((task) => `<option value="${escapeHtml(task.taskName)}">${escapeHtml(task.taskName)} · ${escapeHtml(task.label || "")}</option>`).join("")}</select></label>
-          <label><span>任务配置</span><select name="taskConfig">${(state.catalog.collection?.tasks || []).flatMap((task) => (task.configs || []).map((config) => `<option value="${escapeHtml(config)}">${escapeHtml(config)}</option>`)).join("")}</select></label>
+          <label><span>仿真场景</span><select name="scene" data-robotwin-scene>${robotwinTasks.map((task) => `<option value="${escapeHtml(task.taskName)}">${escapeHtml(task.taskName)} · ${escapeHtml(task.label || "")}</option>`).join("")}</select><small class="field-note">场景决定可用的 RoboTwin 任务配置。</small></label>
+          <label><span>任务配置</span><select name="taskConfig" data-robotwin-task-config>${(firstRobotwinTask.configs || []).map((config) => `<option value="${escapeHtml(config)}">${escapeHtml(config)}</option>`).join("")}</select></label>
           <div class="form-row"><label><span>目标轨迹数</span><input name="target" type="number" min="1" max="1000" value="50" /></label><label><span>GPU 编号</span><input name="gpuId" type="number" min="0" max="15" value="0" /></label></div>
+          <div class="form-row"><label><span>渲染频率</span><input name="renderFreq" type="number" min="0" max="1000" value="0" /><small class="field-note">0 表示按 RoboTwin 默认策略。</small></label><label><span>保存频率</span><input name="saveFreq" type="number" min="1" max="10000" value="15" /></label></div>
+          <div class="form-row"><label><span>清理缓存频率</span><input name="clearCacheFreq" type="number" min="0" max="10000" value="1" /></label><label><span>语言数量</span><input name="languageNum" type="number" min="1" max="1000" value="1" /></label></div>
+          <label class="safety-confirm"><input name="useSeed" type="checkbox" /><span>启用固定种子流程（use_seed）</span></label>
+          <details class="task-section" open><summary><span>领域随机化</span><small>背景、桌面、灯光和相机扰动</small></summary><div class="task-section-body">
+            <div class="form-row"><label class="safety-confirm"><input name="randomBackground" type="checkbox" checked /><span>随机背景</span></label><label class="safety-confirm"><input name="clutteredTable" type="checkbox" checked /><span>桌面杂物</span></label></div>
+            <div class="form-row"><label><span>干净背景比例</span><input name="cleanBackgroundRate" type="number" min="0" max="1" step="0.05" value="0.6" /></label><label><span>随机头部相机距离</span><input name="randomHeadCameraDis" type="number" min="0" max="10" step="0.01" value="0" /></label></div>
+            <div class="form-row"><label><span>随机桌面高度</span><input name="randomTableHeight" type="number" min="0" max="1" step="0.01" value="0" /></label><label><span>疯狂灯光比例</span><input name="crazyRandomLightRate" type="number" min="0" max="1" step="0.05" value="0" /></label></div>
+            <label class="safety-confirm"><input name="randomLight" type="checkbox" checked /><span>随机灯光</span></label>
+          </div></details>
+          <details class="task-section"><summary><span>相机与数据字段</span><small>视频、RGB、深度、点云和状态记录</small></summary><div class="task-section-body">
+            <div class="form-row"><label><span>头部相机</span><select name="headCameraType">${robotwinCameraOptions.map((camera) => `<option value="${camera}" ${camera === "D435" ? "selected" : ""}>${camera}</option>`).join("")}</select></label><label><span>腕部相机</span><select name="wristCameraType">${robotwinCameraOptions.map((camera) => `<option value="${camera}" ${camera === "D405" ? "selected" : ""}>${camera}</option>`).join("")}</select></label></div>
+            <div class="form-row"><label class="safety-confirm"><input name="collectHeadCamera" type="checkbox" checked /><span>采集头部视频</span></label><label class="safety-confirm"><input name="collectWristCamera" type="checkbox" checked /><span>采集腕部视频</span></label></div>
+            <div class="form-row"><label class="safety-confirm"><input name="rgb" type="checkbox" checked /><span>RGB</span></label><label class="safety-confirm"><input name="depth" type="checkbox" /><span>深度</span></label></div>
+            <div class="form-row"><label class="safety-confirm"><input name="thirdView" type="checkbox" /><span>第三视角</span></label><label class="safety-confirm"><input name="pointcloud" type="checkbox" /><span>点云</span></label></div>
+            <div class="form-row"><label class="safety-confirm"><input name="observer" type="checkbox" /><span>观察者数据</span></label><label class="safety-confirm"><input name="endpose" type="checkbox" checked /><span>末端位姿</span></label></div>
+            <div class="form-row"><label class="safety-confirm"><input name="qpos" type="checkbox" checked /><span>关节位置</span></label><label><span>点云下采样数</span><input name="pcdDownSampleNum" type="number" min="1" max="1000000" value="1024" /></label></div>
+            <div class="form-row"><label class="safety-confirm"><input name="meshSegmentation" type="checkbox" /><span>网格分割</span></label><label class="safety-confirm"><input name="actorSegmentation" type="checkbox" /><span>Actor 分割</span></label></div>
+            <div class="form-row"><label class="safety-confirm"><input name="pcdCrop" type="checkbox" checked /><span>裁剪点云</span></label><label class="safety-confirm"><input name="evalVideoLog" type="checkbox" checked /><span>保留评估视频日志</span></label></div>
+            <label class="safety-confirm"><input name="physicsValidation" type="checkbox" /><span>启用物理校验（physics_validation）</span></label>
+          </div></details>
+          <details class="task-section"><summary><span>高级 JSON 覆盖</span><small>覆盖尚未结构化的 RoboTwin 参数</small></summary><div class="task-section-body"><label><textarea name="advancedOverrides" rows="5" placeholder='{"domain_randomization":{"random_light":false}}'></textarea><small class="field-note">填写 JSON 对象；同名字段会覆盖上面的常用参数。</small></label></div></details>
           <label><span>备注</span><textarea name="note" rows="3" placeholder="记录本次采集参数或目的"></textarea></label>
           <div class="form-note">${icon("activity")}提交后将由所选工位的 Agent 领取并启动 RoboTwin 任务。</div>
           <footer><button type="button" class="secondary-button" data-close="task-modal">取消</button><button type="submit" class="primary-button">${icon("play")}启动仿真采集</button></footer>
@@ -1749,6 +1786,15 @@ const bindInteractions = () => {
   document.querySelector("#create-lerobot-teleop-task")?.addEventListener("click", () => openLerobotModal("teleoperation"));
   document.querySelectorAll("[data-open-task]").forEach((button) => button.addEventListener("click", openTaskForm));
 
+  const robotwinSceneSelect = document.querySelector("[data-robotwin-scene]");
+  const robotwinConfigSelect = document.querySelector("[data-robotwin-task-config]");
+  const refreshRobotwinConfigs = () => {
+    if (!robotwinSceneSelect || !robotwinConfigSelect) return;
+    const task = (state.catalog.collection?.tasks || []).find((item) => item.taskName === robotwinSceneSelect.value);
+    robotwinConfigSelect.innerHTML = (task?.configs || []).map((config) => `<option value="${escapeHtml(config)}">${escapeHtml(config)}</option>`).join("");
+  };
+  robotwinSceneSelect?.addEventListener("change", refreshRobotwinConfigs);
+
   document.querySelector("#task-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -1765,6 +1811,61 @@ const bindInteractions = () => {
     const submitButton = form.querySelector("button[type=submit]");
     submitButton.disabled = true;
     try {
+      const numberField = (name) => {
+        const value = Number(formData.get(name));
+        if (!Number.isFinite(value)) throw new Error(`${name} 必须是有限数字`);
+        return value;
+      };
+      const booleanField = (name) => form.elements[name]?.checked === true;
+      const structuredOverrides = {
+        render_freq: numberField("renderFreq"),
+        save_freq: numberField("saveFreq"),
+        use_seed: booleanField("useSeed"),
+        clear_cache_freq: numberField("clearCacheFreq"),
+        language_num: numberField("languageNum"),
+        domain_randomization: {
+          random_background: booleanField("randomBackground"),
+          cluttered_table: booleanField("clutteredTable"),
+          clean_background_rate: numberField("cleanBackgroundRate"),
+          random_head_camera_dis: numberField("randomHeadCameraDis"),
+          random_table_height: numberField("randomTableHeight"),
+          random_light: booleanField("randomLight"),
+          crazy_random_light_rate: numberField("crazyRandomLightRate"),
+        },
+        camera: {
+          head_camera_type: String(formData.get("headCameraType") || "D435"),
+          wrist_camera_type: String(formData.get("wristCameraType") || "D405"),
+          collect_head_camera: booleanField("collectHeadCamera"),
+          collect_wrist_camera: booleanField("collectWristCamera"),
+        },
+        data_type: {
+          rgb: booleanField("rgb"),
+          third_view: booleanField("thirdView"),
+          depth: booleanField("depth"),
+          pointcloud: booleanField("pointcloud"),
+          observer: booleanField("observer"),
+          endpose: booleanField("endpose"),
+          qpos: booleanField("qpos"),
+          mesh_segmentation: booleanField("meshSegmentation"),
+          actor_segmentation: booleanField("actorSegmentation"),
+        },
+        pcd_down_sample_num: numberField("pcdDownSampleNum"),
+        pcd_crop: booleanField("pcdCrop"),
+        eval_video_log: booleanField("evalVideoLog"),
+        physics_validation: booleanField("physicsValidation"),
+      };
+      const advancedText = String(formData.get("advancedOverrides") || "").trim();
+      let advancedOverrides = {};
+      if (advancedText) {
+        try {
+          advancedOverrides = JSON.parse(advancedText);
+        } catch (error) {
+          throw new Error(`高级 JSON 覆盖格式错误：${error.message}`);
+        }
+        if (!advancedOverrides || typeof advancedOverrides !== "object" || Array.isArray(advancedOverrides)) {
+          throw new Error("高级 JSON 覆盖必须是对象");
+        }
+      }
       const task = await api.createCollection({
         name: String(formData.get("name")),
         stationId,
@@ -1774,6 +1875,7 @@ const bindInteractions = () => {
           gpuId: Number(formData.get("gpuId")),
           episodeCount: Number(formData.get("target")),
           collectionMode: String(formData.get("collectionMode") || "manual"),
+          overrides: mergePlainObjects(structuredOverrides, advancedOverrides),
         },
       });
       state.selectedStationId = stationId;

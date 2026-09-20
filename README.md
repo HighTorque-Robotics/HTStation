@@ -83,7 +83,7 @@ HTSTATION_AGENT_DATA_ROOT=/path/to/HTStationData/agent-staging \
 npm run agent
 ```
 
-Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量和 GPU 编号覆盖运行参数，输出先写入工位本地暂存目录，采集完成后再扫描、校验并上传到中心服务。未配置 `HTSTATION_AGENT_RUNNER=robotwin` 时仍使用 mock runner。
+Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量、GPU 编号和页面提交的常用参数覆盖运行参数；页面没有覆盖到的 RoboTwin 字段可以通过高级 JSON 对象补充。输出先写入工位本地暂存目录，采集完成后会保存最终生效的 `effective-config.yml`，再扫描、校验并上传到中心服务。未配置 `HTSTATION_AGENT_RUNNER=robotwin` 时仍使用 mock runner。
 
 每台工位电脑第一次使用时，先在仓库根目录创建本机配置文件：
 

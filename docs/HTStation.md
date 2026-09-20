@@ -45,7 +45,7 @@ HTStation 是面向机械臂数据采集团队的内网工作台，负责账户�
 在当前工作区执行：
 
 ```text
-npm test       42/42 通过
+npm test       68/68 通过
 npm run check  通过
 git diff --check 通过
 ```
@@ -146,7 +146,7 @@ HTStation/
 
 ### 5.1 采集任务
 
-采集任务使用结构化参数，不允许从前端传任意 Shell：
+采集任务使用结构化参数，不允许从前端传任意 Shell。页面把 RoboTwin 常用参数分成采集频率、领域随机化、相机/数据模态和日志校验几组；暂未结构化的字段可在“高级 JSON 覆盖”中补充，服务端会限制为有限深度和 JSON 基本类型，并拒绝危险键：
 
 ```json
 {
@@ -158,10 +158,21 @@ HTStation/
     "taskName": "move_pillbottle_pad",
     "taskConfig": "move_pillbottle_pad_panthera_single",
     "gpuId": 0,
-    "episodeCount": 50
+    "episodeCount": 50,
+    "overrides": {
+      "domain_randomization": {
+        "random_light": false,
+        "clean_background_rate": 0.25
+      },
+      "camera": {
+        "collect_wrist_camera": true
+      }
+    }
   }
 }
 ```
+
+场景下拉框只显示该场景登记的 `taskConfig`，避免把其他场景的配置误传给 RoboTwin。Agent 会把最终生效的 YAML 保存为数据集根目录中的 `effective-config.yml`，并在上传 manifest 元数据中记录 `configOverrides`，便于复现实验参数。`episode_num`、`save_path` 和 `collect_data` 仍由 Agent 根据任务上下文控制，不接受覆盖。
 
 流程：
 

@@ -1,5 +1,5 @@
 import { createWriteStream } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { copyFile, mkdir, rm, stat } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
@@ -141,6 +141,10 @@ export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDi
       throw new Error(`RoboTwin 进程失败 ${suffix}，详见 ${logPath}`);
     }
 
+    const effectiveConfigStat = await stat(effectiveConfigPath).catch(() => null);
+    if (!effectiveConfigStat?.isFile()) throw new Error("RoboTwin 未生成有效的 effective-config.yml，已停止上传");
+    await mkdir(datasetRoot, { recursive: true });
+    await copyFile(effectiveConfigPath, join(datasetRoot, "effective-config.yml"));
     const manifest = await validateOutput(datasetRoot, target, scan);
     await reportProgress({ status: "uploading", type: "upload.started", completed: target, target, message: "RoboTwin 采集完成，开始上传文件" });
     if (stopRequested) throw Object.assign(new Error("任务已停止，保留本地未上传的采集结果"), { code: "JOB_CANCELLED" });
@@ -153,6 +157,10 @@ export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDi
       name: job.name,
       taskName,
       taskConfig,
+      manifestMetadata: {
+        configOverrides: job.spec?.overrides || {},
+        effectiveConfigFile: "effective-config.yml",
+      },
       directory: datasetRoot,
       fetchImpl: config.fetchImpl || fetch,
       statePath: join(jobRoot, "upload-state.json"),
