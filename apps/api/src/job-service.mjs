@@ -22,6 +22,41 @@ const isoNow = () => new Date().toISOString();
 const createId = (prefix) => `${prefix}-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 6).toUpperCase()}`;
 const isPlainObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 const nonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
+const isoOrNow = (value) => nonEmptyString(value) && !Number.isNaN(Date.parse(value)) ? new Date(value).toISOString() : isoNow();
+const normalizeHardwareHealth = (value) => {
+  if (!isPlainObject(value)) return {};
+  const normalized = {};
+  for (const role of ["follower", "leader"]) {
+    const source = value[role];
+    if (!isPlainObject(source)) continue;
+    const arm = isPlainObject(source.arm) ? source.arm : {};
+    normalized[role] = {
+      role: nonEmptyString(source.role) ? source.role.trim() : role,
+      status: nonEmptyString(source.status) ? source.status.trim() : "unknown",
+      arm: {
+        status: nonEmptyString(arm.status) ? arm.status.trim() : "unknown",
+        readAttempts: Number.isInteger(arm.readAttempts) ? arm.readAttempts : null,
+        successfulReads: Number.isInteger(arm.successfulReads) ? arm.successfulReads : null,
+        successRate: typeof arm.successRate === "number" && Number.isFinite(arm.successRate) ? arm.successRate : null,
+        consecutiveFailures: Number.isInteger(arm.consecutiveFailures) ? arm.consecutiveFailures : null,
+        lastReadDurationMs: typeof arm.lastReadDurationMs === "number" && Number.isFinite(arm.lastReadDurationMs) ? arm.lastReadDurationMs : null,
+        lastReadAt: nonEmptyString(arm.lastReadAt) ? arm.lastReadAt.trim() : null,
+        lastError: nonEmptyString(arm.lastError) ? arm.lastError.trim().slice(0, 512) : null,
+        motorCount: Number.isInteger(arm.motorCount) ? arm.motorCount : null,
+      },
+      cameras: Object.fromEntries(Object.entries(isPlainObject(source.cameras) ? source.cameras : {}).slice(0, 16).map(([name, camera]) => [
+        name.slice(0, 64),
+        isPlainObject(camera) ? {
+          connected: camera.connected === true,
+          recoveryAttempts: Number.isInteger(camera.recoveryAttempts) ? camera.recoveryAttempts : 0,
+          status: nonEmptyString(camera.status) ? camera.status.trim() : "unknown",
+          serialNumber: nonEmptyString(camera.serialNumber) ? camera.serialNumber.trim().slice(0, 64) : null,
+        } : { connected: false, recoveryAttempts: 0, status: "unknown", serialNumber: null },
+      ])),
+    };
+  }
+  return normalized;
+};
 const forbiddenOverrideKeys = new Set(["__proto__", "prototype", "constructor"]);
 const validateOverrideValue = (value, path = "overrides", depth = 0) => {
   invariant(depth <= 8, 400, "INVALID_ROBOTWIN_OVERRIDES", `${path} 嵌套层级不能超过 8 层`);
@@ -48,6 +83,21 @@ const normalizeRobotwinOverrides = (value) => {
   validateOverrideValue(overrides);
   return structuredClone(overrides);
 };
+const normalizeCameraMapping = (value) => {
+  if (value === undefined || value === null) return {};
+  invariant(isPlainObject(value), 400, "INVALID_CAMERA_MAPPING", "相机映射必须是 JSON 对象");
+  const allowedRoles = new Set(["left_wrist", "right_wrist", "wrist", "top", "side"]);
+  const entries = Object.entries(value);
+  invariant(entries.length <= 8, 400, "INVALID_CAMERA_MAPPING", "相机数量不能超过 8 个");
+  const result = {};
+  for (const [role, serial] of entries) {
+    invariant(allowedRoles.has(role), 400, "INVALID_CAMERA_MAPPING", `不支持的相机视角：${role}`);
+    invariant(nonEmptyString(serial) && serial.trim().length <= 128, 400, "INVALID_CAMERA_MAPPING", `相机 ${role} 缺少有效序列号`);
+    result[role] = serial.trim();
+  }
+  invariant(new Set(Object.values(result)).size === Object.values(result).length, 400, "INVALID_CAMERA_MAPPING", "同一相机不能分配给多个视角");
+  return result;
+};
 const requesterName = (draft, requestedBy, requestedByName) => (
   nonEmptyString(requestedByName)
     ? requestedByName.trim()
@@ -56,7 +106,20 @@ const requesterName = (draft, requestedBy, requestedByName) => (
 
 const publicStation = (station, { includeHardware = false } = {}) => {
   const { agentTokenHash, hardwareFingerprintHash, hardwareSnapshot, hardwareSummary, ...safeStation } = station;
-  if (includeHardware) safeStation.hardwareSummary = hardwareSummary || null;
+  if (includeHardware) {
+    safeStation.hardwareSummary = hardwareSummary || null;
+    safeStation.hardwareDevices = (hardwareSnapshot?.devices || []).map((device) => ({
+      id: device.id,
+      kind: device.kind,
+      family: device.family || null,
+      role: device.role || null,
+      model: device.model || null,
+      serialNumber: device.serialNumber || null,
+      connected: device.connected === true,
+      ready: device.ready === true,
+      frameVerified: device.frameVerified === true,
+    }));
+  }
   return safeStation;
 };
 
@@ -74,6 +137,7 @@ const validateHardwareReport = (hardware) => {
       family: nonEmptyString(device.family) ? device.family.trim() : null,
       role: nonEmptyString(device.role) ? device.role.trim() : null,
       model: nonEmptyString(device.model) ? device.model.trim() : null,
+      serialNumber: nonEmptyString(device.serialNumber) ? device.serialNumber.trim().slice(0, 128) : null,
       connected: device.connected,
       ready: device.ready,
       motorCount: Number.isInteger(device.motorCount) ? device.motorCount : null,
@@ -551,6 +615,7 @@ export class JobService {
             resetTimeS: Number(input.spec.resetTimeS),
             fps: Number(input.spec.fps),
             video: input.spec.video !== false,
+            cameraMapping: normalizeCameraMapping(input.spec.cameraMapping),
           },
           runtime: { phase: "connecting", episodeIndex: 0, cameras: [], updatedAt: createdAt },
           controls: [],
@@ -808,6 +873,32 @@ export class JobService {
           pendingControl: null,
         };
         job.updatedAt = job.runtime.updatedAt;
+      } else if (event.type === "lerobot.hardware.updated") {
+        invariant(job.kind === "lerobot.collection", 409, "INVALID_EVENT", "只有 LeRobot 任务可以上报硬件链路状态");
+        invariant(["preparing", "running"].includes(job.status), 409, "INVALID_EVENT", "LeRobot 任务当前不能更新硬件链路状态");
+        job.runtime = {
+          ...(job.runtime || {}),
+          hardwareHealth: normalizeHardwareHealth(event.health),
+          hardwareError: null,
+          hardwareHealthAt: isoOrNow(event.timestamp),
+          updatedAt: isoNow(),
+        };
+        job.updatedAt = job.runtime.updatedAt;
+      } else if (event.type === "lerobot.hardware.error") {
+        invariant(job.kind === "lerobot.collection", 409, "INVALID_EVENT", "只有 LeRobot 任务可以上报硬件链路异常");
+        invariant(["preparing", "running"].includes(job.status), 409, "INVALID_EVENT", "LeRobot 任务当前不能上报硬件链路异常");
+        job.runtime = {
+          ...(job.runtime || {}),
+          hardwareHealth: normalizeHardwareHealth(event.health),
+          hardwareError: {
+            code: nonEmptyString(event.code) ? event.code.trim().slice(0, 128) : "HARDWARE_CONNECTION_FAILED",
+            message: nonEmptyString(event.message) ? event.message.trim().slice(0, 512) : "采集硬件链路异常",
+            recovered: event.recovered === true,
+            at: isoOrNow(event.timestamp),
+          },
+          updatedAt: isoNow(),
+        };
+        job.updatedAt = job.runtime.updatedAt;
       } else if (event.type === "lerobot.episode.saved") {
         invariant(job.kind === "lerobot.collection" && job.status === "running", 409, "INVALID_EVENT", "当前任务不能登记 LeRobot Episode");
         if (job.progress.completed < job.progress.target) job.progress.completed += 1;
@@ -934,6 +1025,7 @@ export class JobService {
     invariant(Number.isFinite(Number(input.spec.episodeTimeS)) && Number(input.spec.episodeTimeS) >= 1 && Number(input.spec.episodeTimeS) <= 600, 400, "INVALID_EPISODE_TIME", "单条最长时长必须为 1 到 600 秒");
     invariant(Number.isFinite(Number(input.spec.resetTimeS)) && Number(input.spec.resetTimeS) >= 0 && Number(input.spec.resetTimeS) <= 600, 400, "INVALID_RESET_TIME", "复位等待必须为 0 到 600 秒");
     invariant(Number.isInteger(input.spec.fps) && input.spec.fps >= 1 && input.spec.fps <= 60, 400, "INVALID_FPS", "采集帧率必须为 1 到 60 的整数");
+    normalizeCameraMapping(input.spec.cameraMapping);
   }
 
   #assertStationAvailable(draft, stationId) {

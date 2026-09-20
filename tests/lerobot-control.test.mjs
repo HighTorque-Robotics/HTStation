@@ -45,6 +45,25 @@ test("LeRobot 单臂任务进入 ready 后接受顺序控制命令", async () =>
   assert.equal(app.service.listDatasets({ jobId: job.id })[0].format, "lerobot-v3");
   await app.service.acceptAgentJob(job.id, "ST-LR");
   await app.service.reportAgentEvent(job.id, "ST-LR", { type: "lerobot.phase.updated", phase: "ready", cameras: ["wrist"] });
+  await app.service.reportAgentEvent(job.id, "ST-LR", {
+    type: "lerobot.hardware.updated",
+    health: {
+      follower: {
+        status: "degraded",
+        arm: { status: "degraded", readAttempts: 4, successfulReads: 3, successRate: 0.75, consecutiveFailures: 1, lastReadDurationMs: 8.2, motorCount: 6 },
+        cameras: { wrist: { connected: true, recoveryAttempts: 1, status: "degraded", serialNumber: "D405" } },
+      },
+    },
+  });
+  assert.equal(app.service.getJob(job.id).runtime.hardwareHealth.follower.arm.successRate, 0.75);
+  assert.equal(app.service.getJob(job.id).runtime.hardwareHealth.follower.cameras.wrist.recoveryAttempts, 1);
+  await app.service.reportAgentEvent(job.id, "ST-LR", {
+    type: "lerobot.hardware.error",
+    code: "PANTHERA_CONNECTION_LOST",
+    message: "Leader CAN 连续读取失败",
+    health: { leader: { status: "failed", arm: { status: "failed", consecutiveFailures: 3 } } },
+  });
+  assert.equal(app.service.getJob(job.id).runtime.hardwareError.code, "PANTHERA_CONNECTION_LOST");
   const start = await app.service.queueLerobotControl(job.id, { command: "start_episode" }, "operator");
   assert.equal(start.sequence, 1);
   await assert.rejects(() => app.service.queueLerobotControl(job.id, { command: "start_episode" }, "operator"), (error) => error.code === "LEROBOT_CONTROL_PENDING");
@@ -173,7 +192,7 @@ test("LeRobot Runner 使用结构化参数、隔离目录并转发预览", async
       spawnImpl: (command, args, options) => { spawned.push({ command, args, options }); return child; },
       connectImpl: () => {
         queueMicrotask(() => socket.emit("connect"));
-        setTimeout(() => socket.emit("data", Buffer.from(`${JSON.stringify({ status: "ready" })}\n${JSON.stringify({ type: "preview", timestamp: 1, joints: { "joint1.pos": 0.2 }, cameras: { wrist: "jpeg" } })}\n${JSON.stringify({ status: "recording" })}\n${JSON.stringify({ status: "episode_saved" })}\n`)), 5);
+        setTimeout(() => socket.emit("data", Buffer.from(`${JSON.stringify({ status: "ready" })}\n${JSON.stringify({ type: "preview", timestamp: 1, joints: { "joint1.pos": 0.2 }, cameras: { wrist: "jpeg" } })}\n${JSON.stringify({ status: "recording" })}\n${JSON.stringify({ status: "hardware_health", health: { follower: { status: "good" } } })}\n${JSON.stringify({ status: "episode_saved" })}\n`)), 5);
         setTimeout(() => child.emit("close", 0, null), 15);
         return socket;
       },
@@ -185,6 +204,7 @@ test("LeRobot Runner 使用结构化参数、隔离目录并转发预览", async
     assert.equal(spawned[0].args.includes("--robot.type=panthera_follower"), true);
     assert.equal(spawned[0].args.some((arg) => arg.startsWith("--control_socket=")), true);
     assert.equal(previews[0].message.cameras.wrist, "jpeg");
+    assert.equal(reports.some(({ event }) => event.type === "lerobot.hardware.updated"), true);
     assert.equal(uploads[0].format, "lerobot-v3");
     assert.equal(reports.at(-1).event.status, "completed");
   } finally {

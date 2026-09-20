@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import { createReadStream, createWriteStream } from "node:fs";
 import { spawn } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, statfs } from "node:fs/promises";
 import { basename, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
 import { invariant } from "./errors.mjs";
 import { hashAgentToken } from "./auth-service.mjs";
 import { LocalStorageAdapter, S3StorageAdapter } from "./storage-adapter.mjs";
@@ -13,6 +15,7 @@ const maxUploadChunkBytes = 32 * 1024 * 1024;
 const defaultUploadTtlMs = 72 * 60 * 60 * 1000;
 const defaultRecycleTtlMs = 30 * 24 * 60 * 60 * 1000;
 const isoNow = () => new Date().toISOString();
+const execFileAsync = promisify(execFile);
 const uploadId = () => `UP-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const datasetId = () => `DS-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const safeDatasetId = (value) => {
@@ -102,6 +105,25 @@ const episodeNumbers = (files) => [...new Set(files.flatMap(({ path }) => {
   const matches = path.match(/(?:^|\/)(?:data|instructions|_traj_data|video)\/episode(\d+)(?:_|\.|\/)/);
   return matches ? [Number(matches[1])] : [];
 }))].sort((left, right) => left - right);
+
+const probeLocalVideo = async (rootPath, sequence) => {
+  if (!rootPath) return null;
+  const videoPath = join(rootPath, "video", `episode${sequence}.mp4`);
+  try {
+    const { stdout } = await execFileAsync("ffprobe", [
+      "-v", "error", "-select_streams", "v:0", "-count_frames",
+      "-show_entries", "stream=nb_read_frames,duration", "-of", "json", videoPath,
+    ], { timeout: 10000, maxBuffer: 1024 * 1024 });
+    const stream = JSON.parse(stdout).streams?.[0];
+    const frames = Number(stream?.nb_read_frames);
+    const durationSeconds = Number(stream?.duration);
+    return Number.isInteger(frames) && frames > 0
+      ? { frames, durationSeconds: Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : null }
+      : null;
+  } catch {
+    return null;
+  }
+};
 
 export const scanDatasetDirectory = async (root) => {
   const files = await walk(resolve(root));
@@ -223,7 +245,7 @@ export class DataService {
 
   async releaseJobCapacity(jobId) {
     if (!jobId) return;
-    await this.store.transaction((draft) => {
+    await this.store.transaction(async (draft) => {
       draft.quotaReservations = (draft.quotaReservations || []).filter((item) => item.jobId !== jobId);
       return null;
     });
@@ -543,6 +565,9 @@ export class DataService {
     const lerobotEpisodes = upload.manifest?.format === "lerobot-v3" && Array.isArray(upload.manifest?.metadata?.episodes)
       ? upload.manifest.metadata.episodes
       : null;
+    const episodeMetadata = new Map((Array.isArray(upload.manifest?.episodeMetadata)
+      ? upload.manifest.episodeMetadata
+      : []).map((episode) => [Number(episode.episodeIndex), episode]));
     const episodeNumbersForDataset = lerobotEpisodes
       ? lerobotEpisodes.map((episode) => Number(episode.episodeIndex)).sort((left, right) => left - right)
       : episodeNumbers(upload.manifest.files);
@@ -567,14 +592,17 @@ export class DataService {
       createdAt: upload.createdAt,
       updatedAt: completedAt,
     };
-    await this.store.transaction((draft) => {
+    await this.store.transaction(async (draft) => {
       draft.datasets ||= [];
       draft.episodes ||= [];
       draft.datasets = draft.datasets.filter((item) => item.id !== dataset.id);
       draft.datasets.push(dataset);
       draft.episodes = draft.episodes.filter((item) => item.datasetId !== dataset.id);
-      episodeNumbersForDataset.forEach((sequence) => {
+      for (const sequence of episodeNumbersForDataset) {
         const lerobotEpisode = lerobotEpisodes?.find((episode) => Number(episode.episodeIndex) === sequence);
+        const metadata = lerobotEpisode || episodeMetadata.get(sequence) || null;
+        const videoMetadata = metadata ? null : await probeLocalVideo(storage?.rootPath, sequence);
+        const resolvedMetadata = metadata || videoMetadata;
         draft.episodes.push({
           id: `${dataset.id}-EP-${String(sequence).padStart(6, "0")}`,
           datasetId: dataset.id,
@@ -582,8 +610,8 @@ export class DataService {
           stationId: dataset.stationId,
           sequence,
           task: lerobotEpisode?.tasks?.[0] || dataset.taskName,
-          frames: lerobotEpisode?.length || null,
-          durationSeconds: lerobotEpisode?.durationSeconds || null,
+          frames: Number.isInteger(Number(resolvedMetadata?.length ?? resolvedMetadata?.frames)) && Number(resolvedMetadata.length ?? resolvedMetadata.frames) > 0 ? Number(resolvedMetadata.length ?? resolvedMetadata.frames) : null,
+          durationSeconds: Number.isFinite(Number(resolvedMetadata?.durationSeconds)) && Number(resolvedMetadata.durationSeconds) > 0 ? Number(resolvedMetadata.durationSeconds) : null,
           artifacts: lerobotEpisode ? {
             format: "lerobot-v3",
             dataChunkIndex: lerobotEpisode.dataChunkIndex ?? null,
@@ -598,7 +626,7 @@ export class DataService {
           quality: "pending",
           createdAt: completedAt,
         });
-      });
+      }
       draft.uploads = (draft.uploads || []).map((item) => item.id === id ? { ...item, status: "completed", updatedAt: completedAt, error: null } : item);
       draft.quotaReservations = (draft.quotaReservations || []).filter((item) => item.uploadId !== id);
       return dataset;

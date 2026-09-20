@@ -1,12 +1,15 @@
 import { createWriteStream } from "node:fs";
 import { copyFile, mkdir, rm, stat } from "node:fs/promises";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { scanDatasetDirectory } from "../../api/src/data-service.mjs";
 import { removeUploadState, uploadDatasetDirectory } from "./uploader.mjs";
 
 const wrapperPath = fileURLToPath(new URL("./robotwin_collect.py", import.meta.url));
+const episodeScanPath = fileURLToPath(new URL("./robotwin_episode_scan.py", import.meta.url));
+const execFileAsync = promisify(execFile);
 const safePathSegment = (value, label) => {
   const segment = String(value || "");
   if (!/^[A-Za-z0-9_.-]+$/.test(segment)) throw new Error(`${label} 含有不安全字符`);
@@ -39,6 +42,19 @@ const validateOutput = async (root, target, scan) => {
     if (file.sizeBytes <= 0) throw new Error(`RoboTwin 输出文件为空：${file.path}`);
   }
   return manifest;
+};
+
+const scanEpisodeMetadata = async (root, target, python) => {
+  const files = Array.from({ length: target }, (_, index) => join(root, "data", `episode${index}.hdf5`));
+  try {
+    const { stdout } = await execFileAsync(python, ["-u", episodeScanPath, ...files], { timeout: 30000, maxBuffer: 1024 * 1024 });
+    const metadata = JSON.parse(stdout.trim());
+    return metadata.every((item) => Number.isInteger(item.length) && item.length > 0)
+      ? metadata.map((item) => ({ ...item, durationSeconds: null }))
+      : [];
+  } catch {
+    return [];
+  }
 };
 
 const reportFailure = async (report, job, error) => {
@@ -146,6 +162,7 @@ export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDi
     await mkdir(datasetRoot, { recursive: true });
     await copyFile(effectiveConfigPath, join(datasetRoot, "effective-config.yml"));
     const manifest = await validateOutput(datasetRoot, target, scan);
+    const episodeMetadata = await scanEpisodeMetadata(datasetRoot, target, python);
     await reportProgress({ status: "uploading", type: "upload.started", completed: target, target, message: "RoboTwin 采集完成，开始上传文件" });
     if (stopRequested) throw Object.assign(new Error("任务已停止，保留本地未上传的采集结果"), { code: "JOB_CANCELLED" });
     await upload({
@@ -160,6 +177,7 @@ export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDi
       manifestMetadata: {
         configOverrides: job.spec?.overrides || {},
         effectiveConfigFile: "effective-config.yml",
+        ...(episodeMetadata.length ? { episodeMetadata } : {}),
       },
       directory: datasetRoot,
       fetchImpl: config.fetchImpl || fetch,

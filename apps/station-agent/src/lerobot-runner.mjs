@@ -130,6 +130,9 @@ export const runLerobotJob = async ({
         HF_LEROBOT_HOME: join(jobRoot, "hf-home"),
         PYTHONPATH: pythonPath,
         ...(config.pantheraSdkScripts ? { PANTHERA_SDK_SCRIPTS: config.pantheraSdkScripts } : {}),
+        ...(job.spec?.cameraMapping && Object.keys(job.spec.cameraMapping).length
+          ? { HTSTATION_CAMERA_MAPPING: JSON.stringify(job.spec.cameraMapping) }
+          : {}),
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -169,6 +172,21 @@ export const runLerobotJob = async ({
           savedEpisodes += 1;
           currentPhase = savedEpisodes >= job.progress.target ? "finalizing" : "ready";
           void enqueueReport({ type: "lerobot.episode.saved", message: `已保存第 ${savedEpisodes} 条 Episode` });
+        } else if (message.status === "hardware_health") {
+          void enqueueReport({
+            type: "lerobot.hardware.updated",
+            health: message.health || {},
+            timestamp: message.timestamp,
+          });
+        } else if (message.status === "hardware_error") {
+          void enqueueReport({
+            type: "lerobot.hardware.error",
+            code: message.code || "HARDWARE_CONNECTION_FAILED",
+            message: message.message || "采集硬件链路异常",
+            recovered: message.recovered === true,
+            health: message.health || {},
+            timestamp: message.timestamp,
+          });
         }
       }
     });

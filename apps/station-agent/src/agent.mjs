@@ -122,7 +122,8 @@ export const loadConfig = (env = process.env) => {
     uploadMaxRetries: numberFromEnv(env.HTSTATION_AGENT_UPLOAD_MAX_RETRIES, 5),
     uploadRetryBaseMs: numberFromEnv(env.HTSTATION_AGENT_UPLOAD_RETRY_BASE_MS, 1000),
     hardwareProbe: env.HTSTATION_AGENT_HARDWARE_PROBE === "true",
-    hardwareProbeIntervalMs: numberFromEnv(env.HTSTATION_AGENT_HARDWARE_INTERVAL_MS, 15000),
+    hardwareProbeIntervalMs: numberFromEnv(env.HTSTATION_AGENT_HARDWARE_INTERVAL_MS, 5000),
+    hardwareProbeCacheMs: numberFromEnv(env.HTSTATION_AGENT_HARDWARE_CACHE_MS, 5000),
     lerobotPython: hardwareProbeConfig.python,
     pantheraSdkScripts: hardwareProbeConfig.sdkScripts,
     pantheraFollowerConfig: hardwareProbeConfig.followerConfig,
@@ -204,6 +205,8 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   let heartbeatTimer = null;
   let pollTimer = null;
   let hardwareTimer = null;
+  let hardwareProbeInFlight = null;
+  let lastHardwareProbe = null;
   let activeJobId = null;
   let resumeInFlight = null;
   let startedAt = null;
@@ -240,15 +243,34 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   const reportJobEvent = (jobId, event) => agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/" + encodeURIComponent(jobId) + "/events", "POST", event, runtime.token);
   const getJobControls = (jobId, after) => agentRequest(fetchImpl, runtimeConfig(), `/agent/jobs/${encodeURIComponent(jobId)}/controls?after=${encodeURIComponent(after)}`, "GET", undefined, runtime.token);
 
-  const probeHardware = async () => {
-    if (!config.hardwareProbe || activeJobId || !runtime.stationId || !runtime.token) return null;
-    try {
+  const acquireHardwareProbe = async ({ force = false } = {}) => {
+    const now = Date.now();
+    const cacheMs = Number.isFinite(Number(config.hardwareProbeCacheMs)) ? Math.max(0, Number(config.hardwareProbeCacheMs)) : 5000;
+    if (!force && lastHardwareProbe && now - lastHardwareProbe.completedAt <= cacheMs) {
+      return { hardware: lastHardwareProbe.hardware, cached: true };
+    }
+    if (hardwareProbeInFlight) return hardwareProbeInFlight;
+    hardwareProbeInFlight = (async () => {
       const hardware = await hardwareProbeImpl({
         python: config.lerobotPython,
         sdkScripts: config.pantheraSdkScripts,
         followerConfig: config.pantheraFollowerConfig,
         leaderConfig: config.pantheraLeaderConfig,
       });
+      lastHardwareProbe = { hardware, completedAt: Date.now() };
+      return { hardware, cached: false };
+    })().finally(() => {
+      hardwareProbeInFlight = null;
+    });
+    return hardwareProbeInFlight;
+  };
+
+  const probeHardware = async () => {
+    if (!config.hardwareProbe || activeJobId || !runtime.stationId || !runtime.token) return null;
+    try {
+      const result = await acquireHardwareProbe();
+      if (result.cached) return result.hardware;
+      const hardware = result.hardware;
       await agentRequest(fetchImpl, runtimeConfig(), "/stations/" + encodeURIComponent(runtime.stationId) + "/hardware", "POST", hardware, runtime.token);
       return hardware;
     } catch (error) {
@@ -304,6 +326,9 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
         getControls: getJobControls,
         publishPreview: (jobId, message) => previewHub.publish(jobId, message),
         clearPreview: (jobId) => previewHub.clear(jobId),
+        ...(job.kind === "hardware.discovery" ? {
+          probe: async () => (await acquireHardwareProbe()).hardware,
+        } : {}),
       });
     } catch (error) {
       console.error("[Station Agent] " + (runtime.stationId || "未绑定工位") + " 任务执行失败：" + error.message);

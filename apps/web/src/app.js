@@ -745,6 +745,15 @@ const lerobotPhaseLabel = (phase) => ({
   failed: "任务失败",
 }[phase] || "等待 Agent 更新");
 
+const hardwareHealthLabel = (health, error = null) => {
+  if (error?.message) return `异常：${error.message}`;
+  const statuses = Object.values(health || {}).map((item) => item?.status).filter(Boolean);
+  if (!statuses.length) return "等待链路状态";
+  if (statuses.includes("failed")) return "链路异常";
+  if (statuses.includes("degraded")) return "链路降级";
+  return "链路正常";
+};
+
 const preferredCamera = (names) => {
   const preferences = [state.captureCamera, "wrist", "right_wrist", "left_wrist", "top", "side"];
   return preferences.find((name) => names.includes(name)) || names[0] || "";
@@ -764,9 +773,10 @@ const renderCapturePage = () => {
   const controllable = ["preparing", "running"].includes(job.status);
   const controlPending = Boolean(job.runtime?.pendingControl);
   const teleoperation = job.spec?.mode === "teleoperation";
+  const hardwareHealth = hardwareHealthLabel(job.runtime?.hardwareHealth, job.runtime?.hardwareError);
   return `<div class="capture-page" data-capture-job="${escapeHtml(job.id)}">
     <div class="page-heading capture-heading"><div><span class="eyebrow">${teleoperation ? "LEROBOT TELEOPERATION" : "LEROBOT MANUAL TEACHING"}</span><h1>${escapeHtml(job.name)}</h1><p>${escapeHtml(job.spec.singleTask)} · ${escapeHtml(job.stationId)}</p></div><button class="ghost-button" data-capture-back>${icon("chevron")}返回采集中心</button></div>
-    <section class="capture-status-bar"><div><small>任务阶段</small><strong data-capture-phase>${escapeHtml(lerobotPhaseLabel(phase))}</strong></div><div><small>Episode</small><strong>${taskCompleted(job)} / ${taskTarget(job)}</strong></div><div><small>本条时间</small><strong><span data-record-elapsed>${recording ? "00:00" : "--:--"}</span> / ${job.spec.episodeTimeS} 秒</strong></div><div><small>实时连接</small><strong data-preview-status>${terminal ? "任务已结束" : "正在连接本机 Agent"}</strong></div></section>
+    <section class="capture-status-bar"><div><small>任务阶段</small><strong data-capture-phase>${escapeHtml(lerobotPhaseLabel(phase))}</strong></div><div><small>Episode</small><strong>${taskCompleted(job)} / ${taskTarget(job)}</strong></div><div><small>本条时间</small><strong><span data-record-elapsed>${recording ? "00:00" : "--:--"}</span> / ${job.spec.episodeTimeS} 秒</strong></div><div><small>实时连接</small><strong data-preview-status>${terminal ? "任务已结束" : "正在连接本机 Agent"}</strong></div><div><small>硬件链路</small><strong data-hardware-health>${escapeHtml(hardwareHealth)}</strong></div></section>
     <div class="capture-visual-grid">
       <section class="panel capture-camera-panel"><div class="panel-heading"><div><span>LeRobot 相机画面</span><small>默认优先 wrist</small></div><span class="capture-live-dot"><i></i>LIVE</span></div><div class="capture-camera-stage"><img data-capture-camera alt="LeRobot 实时相机画面" /><div class="capture-camera-empty" data-camera-empty>${icon("radio")}<strong>等待相机画面</strong><small>画面来自 LeRobot 当前 observation</small></div></div><div class="capture-camera-tabs" data-camera-tabs>${cameras.map((name) => `<button class="${name === selectedCamera ? "active" : ""}" data-camera-name="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("")}</div></section>
       <section class="panel capture-robot-panel"><div class="panel-heading"><div><span>Panthera 数字模型</span><small>鼠标旋转、缩放和平移</small></div><button class="ghost-button" data-reset-robot-view>恢复视角</button></div><div class="capture-robot-stage" data-robot-viewer><div class="capture-camera-empty">${icon("activity")}<strong>正在加载完整 URDF</strong></div></div></section>
@@ -910,6 +920,23 @@ const renderApp = () => {
   const firstRobotwinTask = robotwinTasks[0] || { taskName: "", configs: [] };
   const stationLabelText = selectedStation ? `${selectedStation.name} · ${selectedStation.id}` : "未绑定工位";
   const canOperate = ["admin", "operator"].includes(state.currentUser?.role);
+  const readyCameras = (selectedStation?.hardwareDevices || []).filter((device) => device.kind === "camera" && device.ready);
+  const cameraRoleLabels = { left_wrist: "左腕", right_wrist: "右腕", wrist: "腕部", top: "顶部" };
+  const defaultCameraRoles = readyCameras.length >= 3
+    ? ["left_wrist", "right_wrist", "top"]
+    : readyCameras.length === 2 && readyCameras.filter((camera) => /D405/i.test(camera.model || "")).length === 1 && readyCameras.some((camera) => /D435|D455/i.test(camera.model || ""))
+      ? ["wrist", "top"]
+      : readyCameras.length === 2
+        ? ["left_wrist", "right_wrist"]
+        : readyCameras.length === 1 && /D435|D455/i.test(readyCameras[0].model || "")
+          ? ["top"]
+          : ["wrist"];
+  const cameraViewOptions = ["left_wrist", "right_wrist", "wrist", "top"];
+  const cameraRoleRows = readyCameras.map((camera, index) => {
+    const defaultRole = defaultCameraRoles[index] || "wrist";
+    const cameraId = camera.serialNumber || camera.id;
+    return `<div class="form-row camera-mapping-row"><label><span>视角</span><select name="cameraView_${index}"><option value="">不启用</option>${cameraViewOptions.map((role) => `<option value="${role}" ${defaultRole === role ? "selected" : ""}>${cameraRoleLabels[role]}</option>`).join("")}</select></label><label><span>对应相机</span><select name="cameraDevice_${index}"><option value="">不启用</option>${readyCameras.map((item) => `<option value="${escapeHtml(item.serialNumber || item.id)}" ${camera.id === item.id ? "selected" : ""}>${escapeHtml(item.model || "相机")} · ${escapeHtml(item.serialNumber || item.id)}</option>`).join("")}</select></label></div>`;
+  }).join("");
   app.innerHTML = `
     <div class="app-shell">
       <aside class="sidebar" aria-label="主导航">
@@ -1055,6 +1082,7 @@ const renderApp = () => {
           <label><span>执行工位</span><select name="station" disabled>${state.stations.filter((station) => station.id === state.boundStationId).map((station) => `<option value="${escapeHtml(station.id)}">${escapeHtml(station.name)} · ${escapeHtml(station.id)}</option>`).join("")}</select><input type="hidden" name="station" value="${escapeHtml(state.boundStationId)}" /><small class="field-note">真实机械臂任务只能在当前浏览器绑定的本机工位执行。</small></label>
           <div class="form-row"><label><span>目标 Episode</span><input name="episodeCount" type="number" min="1" max="1000" value="20" required /></label><label><span>采集 FPS</span><input name="fps" type="number" min="1" max="60" value="30" required /></label></div>
           <div class="form-row"><label><span>单条最长时长</span><input name="episodeTimeS" type="number" min="1" max="600" value="30" required /><small class="field-note">手动结束为主，超时自动保存。</small></label><label><span>复位等待</span><input name="resetTimeS" type="number" min="0" max="600" value="10" required /></label></div>
+          <details class="task-section" open><summary><span>采集相机</span><small>自动推荐，启动前可调整视角</small></summary><div class="task-section-body">${cameraRoleRows || `<div class="form-note">当前没有完成首帧验证的相机，请先在工位管理中刷新硬件。</div>`}<small class="field-note">LeRobot 使用这里的序列号和稳定视角名称记录视频；未选择的相机不会主动加入本次任务。</small></div></details>
           <div class="form-note">${icon("activity")}任务启动会按照 LeRobot Panthera 接口连接 ${state.lerobotMode === "teleoperation" ? "Leader 和 Follower，并进入主从摇操" : "Follower 并进入手动示教"}。请先清空机械臂工作空间并确认急停可用。</div>
           <label class="safety-confirm"><input name="safetyConfirmed" type="checkbox" required /><span>我已确认机械臂工作空间安全，可以执行自动初始位和退出归零动作。</span></label>
           <footer><button type="button" class="secondary-button" data-close="lerobot-task-modal">取消</button><button type="submit" class="primary-button">${icon("play")}连接设备并进入采集</button></footer>
@@ -1765,7 +1793,7 @@ const bindInteractions = () => {
 
   document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
     backdrop.addEventListener("click", (event) => {
-      if (backdrop.id === "task-modal") return;
+      if (["task-modal", "lerobot-task-modal"].includes(backdrop.id)) return;
       if (event.target === backdrop) closeModal(backdrop.id);
     });
   });
@@ -1897,6 +1925,18 @@ const bindInteractions = () => {
     const form = event.currentTarget;
     const formData = new FormData(form);
     const stationId = String(formData.get("station") || "");
+    const cameraMapping = {};
+    for (let index = 0; index < 8; index += 1) {
+      const role = String(formData.get(`cameraView_${index}`) || "");
+      const serial = String(formData.get(`cameraDevice_${index}`) || "");
+      if (role && serial) {
+        if (cameraMapping[role]) {
+          showToast("相机视角不能重复，请调整视角配置");
+          return;
+        }
+        cameraMapping[role] = serial;
+      }
+    }
     const submitButton = form.querySelector("button[type=submit]");
     submitButton.disabled = true;
     try {
@@ -1911,6 +1951,7 @@ const bindInteractions = () => {
           resetTimeS: Number(formData.get("resetTimeS")),
           fps: Number(formData.get("fps")),
           video: true,
+          cameraMapping,
         },
       });
       state.selectedStationId = stationId;

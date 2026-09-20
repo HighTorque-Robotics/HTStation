@@ -2,7 +2,9 @@
 import json
 import math
 import os
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -11,21 +13,32 @@ def result_error(message, code="HARDWARE_PROBE_FAILED"):
 
 
 def probe_cameras():
-    devices = []
     try:
         import pyrealsense2 as rs
     except Exception as exc:
-        return devices, {"code": "REALSENSE_UNAVAILABLE", "message": str(exc)}
+        return [], {"code": "REALSENSE_UNAVAILABLE", "message": str(exc)}
 
     try:
         context = rs.context()
-        for device in context.query_devices():
-            serial = device.get_info(rs.camera_info.serial_number)
+        discovered = [
+            (device.get_info(rs.camera_info.serial_number), device.get_info(rs.camera_info.name))
+            for device in context.query_devices()
+        ]
+        if not discovered:
+            return [], None
+
+        try:
+            frame_timeout_ms = max(100, int(os.environ.get("HTSTATION_CAMERA_FRAME_TIMEOUT_MS", "3000")))
+        except ValueError:
+            frame_timeout_ms = 3000
+
+        def probe_camera(item):
+            serial, model = item
             camera = {
                 "id": f"realsense-{serial}",
                 "kind": "camera",
                 "family": "realsense",
-                "model": device.get_info(rs.camera_info.name),
+                "model": model,
                 "serialNumber": serial,
                 "connected": True,
                 "ready": False,
@@ -37,7 +50,7 @@ def probe_cameras():
             config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
             try:
                 pipeline.start(config)
-                frames = pipeline.wait_for_frames(3000)
+                frames = pipeline.wait_for_frames(frame_timeout_ms)
                 color = frames.get_color_frame()
                 camera["frameVerified"] = color is not None and color.get_data() is not None
                 camera["ready"] = camera["frameVerified"]
@@ -48,9 +61,13 @@ def probe_cameras():
                     pipeline.stop()
                 except Exception:
                     pass
-            devices.append(camera)
+            return camera
+
+        # 相机之间相互独立，可以并行取首帧；机械臂/CAN 探测仍保持后续串行。
+        with ThreadPoolExecutor(max_workers=min(4, len(discovered))) as executor:
+            devices = list(executor.map(probe_camera, discovered))
     except Exception as exc:
-        return devices, {"code": "CAMERA_ENUMERATION_FAILED", "message": str(exc)}
+        return [], {"code": "CAMERA_ENUMERATION_FAILED", "message": str(exc)}
     return devices, None
 
 
@@ -107,7 +124,9 @@ def probe_panthera(config_path, role="follower"):
         if not valid:
             device["error"] = {"code": "PANTHERA_MOTOR_DISCONNECTED", "message": "未读取到有效的机械臂电机状态"}
         return device, None
-    except Exception as exc:
+    # Panthera SDK/底层 CAN 驱动有时会抛出 SystemExit；机械臂断电不应
+    # 让整个探测进程退出，否则前面已经成功枚举到的相机会被一起丢弃。
+    except BaseException as exc:
         return None, {"code": "PANTHERA_PROBE_FAILED", "message": str(exc)}
     finally:
         if robot is not None:
@@ -119,18 +138,59 @@ def probe_panthera(config_path, role="follower"):
                     pass
 
 
+def probe_panthera_isolated(config_path, role):
+    """在独立进程中调用 Panthera，隔离底层 CAN 驱动的崩溃。"""
+    command = [sys.executable, str(Path(__file__).resolve()), "--arm-only", role]
+    child_env = os.environ.copy()
+    if config_path:
+        key = "HTSTATION_PANTHERA_FOLLOWER_CONFIG" if role == "follower" else "HTSTATION_PANTHERA_LEADER_CONFIG"
+        child_env[key] = str(config_path)
+    try:
+        completed = subprocess.run(
+            command,
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=max(1, int(os.environ.get("HTSTATION_ARM_PROBE_TIMEOUT_S", "12"))),
+            check=False,
+        )
+        lines = completed.stdout.strip().splitlines() if completed.stdout.strip() else []
+        for line in reversed(lines):
+            try:
+                payload = json.loads(line)
+                if isinstance(payload, dict) and ("device" in payload or "error" in payload):
+                    return payload.get("device"), payload.get("error")
+            except json.JSONDecodeError:
+                continue
+        return None, {"code": "PANTHERA_PROBE_CRASHED", "message": f"Panthera {role} 探测进程退出（代码 {completed.returncode}）"}
+    except subprocess.TimeoutExpired:
+        return None, {"code": "PANTHERA_PROBE_TIMEOUT", "message": f"Panthera {role} 探测超时"}
+    except Exception as exc:
+        return None, {"code": "PANTHERA_PROBE_SUBPROCESS_FAILED", "message": str(exc)}
+
+
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--arm-only":
+        role = sys.argv[2]
+        config_key = "HTSTATION_PANTHERA_FOLLOWER_CONFIG" if role == "follower" else "HTSTATION_PANTHERA_LEADER_CONFIG"
+        device, error = probe_panthera(os.environ.get(config_key), role)
+        print(json.dumps({"device": device, "error": error}, ensure_ascii=False))
+        return
+
     devices = []
     errors = []
     camera_devices, camera_error = probe_cameras()
     devices.extend(camera_devices)
     if camera_error:
         errors.append(camera_error)
-    follower, follower_error = probe_panthera(os.environ.get("HTSTATION_PANTHERA_FOLLOWER_CONFIG"), "follower")
     leader_config = os.environ.get("HTSTATION_PANTHERA_LEADER_CONFIG")
-    leader, leader_error = (probe_panthera(leader_config, "leader")
-                            if leader_config and Path(leader_config).is_file()
-                            else (None, None))
+    arm_jobs = [("follower", os.environ.get("HTSTATION_PANTHERA_FOLLOWER_CONFIG"))]
+    if leader_config and Path(leader_config).is_file():
+        arm_jobs.append(("leader", leader_config))
+    with ThreadPoolExecutor(max_workers=len(arm_jobs)) as executor:
+        arm_results = list(executor.map(lambda item: probe_panthera_isolated(item[1], item[0]), arm_jobs))
+    follower, follower_error = arm_results[0]
+    leader, leader_error = arm_results[1] if len(arm_results) > 1 else (None, None)
     if follower:
         devices.append(follower)
     if follower_error:

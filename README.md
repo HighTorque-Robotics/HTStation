@@ -48,13 +48,15 @@ HTSTATION_LEROBOT_PYTHON=/opt/venvs/panthera-lerobot/bin/python \
 npm run agent
 ```
 
-如目录布局不同，可显式设置 `PANTHERA_SDK_SCRIPTS`、`HTSTATION_PANTHERA_FOLLOWER_CONFIG` 和 `HTSTATION_PANTHERA_LEADER_CONFIG`。探测失败会返回结构化未就绪状态，不会让 Agent 进程退出；执行采集任务期间会暂停周期探测，避免与采集进程争用硬件。
+如目录布局不同，可显式设置 `PANTHERA_SDK_SCRIPTS`、`HTSTATION_PANTHERA_FOLLOWER_CONFIG` 和 `HTSTATION_PANTHERA_LEADER_CONFIG`。探测失败会返回结构化未就绪状态，不会让 Agent 进程退出；执行采集任务期间会暂停周期探测，避免与采集进程争用硬件。相机首帧检测会并行执行，最近 5 秒内的探测结果会被复用；Leader/Follower 的 CAN 电机读取仍保持串行。
 
 ### LeRobot 单臂手动示教
 
 工位声明 `lerobot.collection` 能力且 Panthera Follower、相机均通过硬件检查后，可以创建单臂手动示教任务。Agent 使用独立的 `HF_LEROBOT_HOME` 和任务目录启动 `lerobot-record`，连接完成后进入 `ready`，收到页面或快捷键命令才开始写入 Episode。
 
 采集页面直接显示 LeRobot observation 中的相机画面，并用同一帧中的关节位置驱动完整 Panthera URDF 模型。预览只通过工位本机 Agent 的回环 WebSocket 提供；切换页面不会结束任务，重新进入时会恢复最新状态。
+
+采集过程中会持续上报 Panthera CAN 读取成功率、连续失败次数和最近响应耗时。RealSense 连续取帧失败时，工位侧只重启对应相机的 pipeline；相机恢复后当前 Episode 会自动作废并进入重采状态，避免把缺帧数据写入数据集。机械臂 CAN 连续故障会停止当前采集进程，平台显示具体链路异常，恢复后需要重新开始 Episode，不会自动继续下发运动指令。
 
 快捷键：`Space/Enter` 开始本条、`→/N` 结束并保存、`←/R` 丢弃当前条重采、`Esc/Q` 按 LeRobot 行为结束任务。
 

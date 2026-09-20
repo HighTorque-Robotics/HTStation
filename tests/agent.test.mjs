@@ -24,6 +24,7 @@ test("Station Agent 从环境读取工位配置", () => {
     HTSTATION_AGENT_STATION_ID: "st-02",
     HTSTATION_AGENT_TOKEN: "sta_test",
     HTSTATION_AGENT_INTERVAL_MS: "1200",
+    HTSTATION_AGENT_HARDWARE_CACHE_MS: "7000",
     HTSTATION_AGENT_CAPABILITIES: "robotwin.collection, robotwin.replay",
   });
 
@@ -47,7 +48,8 @@ test("Station Agent 从环境读取工位配置", () => {
     uploadMaxRetries: 5,
     uploadRetryBaseMs: 1000,
     hardwareProbe: false,
-    hardwareProbeIntervalMs: 15000,
+    hardwareProbeIntervalMs: 5000,
+    hardwareProbeCacheMs: 7000,
     lerobotPython: "python3",
     pantheraSdkScripts: null,
     pantheraFollowerConfig: null,
@@ -66,6 +68,36 @@ test("Station Agent 无需预置工位 ID 和 Token 也能启动并等待登录�
   try {
     assert.equal(agent.getStatus().status, "unregistered");
     assert.equal(agent.getStatus().stationId, null);
+  } finally {
+    await agent.stop();
+  }
+});
+
+test("Station Agent 在缓存窗口内复用硬件探测结果", async () => {
+  let probeCalls = 0;
+  const agent = createAgent({
+    config: {
+      serverUrl: "http://server:4173",
+      stationId: "ST-CACHE",
+      token: "sta_cache",
+      intervalMs: 1000,
+      hardwareProbe: true,
+      hardwareProbeCacheMs: 5000,
+      enableJobPolling: false,
+      capabilities: ["hardware.discovery"],
+    },
+    hardwareInfo: async () => ({ host: "cache-host", ip: "127.0.0.1", gpu: null, gpuCount: 0 }),
+    hardwareProbeImpl: async () => {
+      probeCalls += 1;
+      return { schemaVersion: 1, scannedAt: new Date().toISOString(), devices: [], summary: { hardwareReady: false } };
+    },
+    fetchImpl: async () => ({ ok: true, async json() { return { data: {} }; } }),
+  });
+  await agent.start();
+  await agent.stop();
+  await agent.start();
+  try {
+    assert.equal(probeCalls, 1);
   } finally {
     await agent.stop();
   }
