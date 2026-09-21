@@ -26,6 +26,8 @@ export const createPantheraViewer = async (container) => {
   controls.target.set(0, 0, 0.25);
 
   let robot = null;
+  let trajectoryLine = null;
+  let trajectoryMarker = null;
   let animationFrame = null;
   const resize = () => {
     const width = Math.max(1, container.clientWidth);
@@ -56,6 +58,11 @@ export const createPantheraViewer = async (container) => {
     }
   });
   scene.add(robot);
+  const trajectoryMaterial = new THREE.LineBasicMaterial({ color: 0x57e5ae, transparent: true, opacity: 0.9 });
+  const markerMaterial = new THREE.MeshBasicMaterial({ color: 0xffc857 });
+  trajectoryMarker = new THREE.Mesh(new THREE.SphereGeometry(0.018, 16, 10), markerMaterial);
+  trajectoryMarker.visible = false;
+  scene.add(trajectoryMarker);
   const bounds = new THREE.Box3().setFromObject(robot);
   const center = bounds.getCenter(new THREE.Vector3());
   const size = bounds.getSize(new THREE.Vector3());
@@ -82,7 +89,32 @@ export const createPantheraViewer = async (container) => {
         if (Number.isFinite(Number(value))) robot.setJointValue(`joint${index}`, Number(value));
       }
       const gripper = joints["gripper.pos"] ?? joints["joint7.pos"];
-      if (Number.isFinite(Number(gripper))) robot.setJointValue("gripper_L_joint", gripperPosition(gripper));
+      if (Number.isFinite(Number(gripper))) {
+        const position = gripperPosition(gripper);
+        robot.setJointValue("gripper_L_joint", position);
+        robot.setJointValue("gripper_R_joint", -position);
+      }
+    },
+    setTrajectory(points = []) {
+      trajectoryLine?.geometry?.dispose?.();
+      if (trajectoryLine) scene.remove(trajectoryLine);
+      const vectors = points.map((point) => new THREE.Vector3(Number(point.x) || 0, Number(point.y) || 0, Number(point.z) || 0)).filter((point) => point.length() > 0);
+      if (vectors.length < 2) {
+        trajectoryLine = null;
+        trajectoryMarker.visible = false;
+        return;
+      }
+      trajectoryLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints(vectors), trajectoryMaterial);
+      scene.add(trajectoryLine);
+      trajectoryMarker.visible = true;
+      trajectoryMarker.position.copy(vectors[0]);
+    },
+    setFrame(frame = 0) {
+      if (!trajectoryLine?.geometry?.attributes?.position) return;
+      const positions = trajectoryLine.geometry.attributes.position;
+      const index = Math.max(0, Math.min(positions.count - 1, Number(frame) || 0));
+      trajectoryMarker.visible = true;
+      trajectoryMarker.position.set(positions.getX(index), positions.getY(index), positions.getZ(index));
     },
     resetView() {
       camera.position.set(center.x + radius * 1.45, center.y + radius * 0.85, center.z + radius * 1.45);
@@ -94,6 +126,9 @@ export const createPantheraViewer = async (container) => {
       if (animationFrame) cancelAnimationFrame(animationFrame);
       controls.dispose();
       renderer.dispose();
+      trajectoryLine?.geometry?.dispose?.();
+      trajectoryMaterial.dispose();
+      markerMaterial.dispose();
       container.replaceChildren();
     },
   };

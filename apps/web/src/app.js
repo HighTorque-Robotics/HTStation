@@ -11,11 +11,17 @@ let captureSocket = null;
 let captureViewer = null;
 let captureRuntimeJobId = null;
 let captureClockTimer = null;
+let trajectoryViewer = null;
+let trajectoryPlayTimer = null;
+let trajectorySyncFrame = null;
+let trajectorySyncVideo = null;
+let trajectoryLastUiUpdate = 0;
 
 const activeJobStatuses = new Set(["queued", "preparing", "running", "uploading", "stopping"]);
 
 const initialView = window.location.hash.replace(/^#/, "");
 const initialCaptureJobId = initialView.startsWith("capture/") ? initialView.slice("capture/".length) : "";
+const initialTrajectoryId = initialView.startsWith("trajectory/") ? decodeURIComponent(initialView.slice("trajectory/".length)) : "";
 
 const state = {
   stations: [],
@@ -24,8 +30,11 @@ const state = {
   catalog: { collection: { tasks: [] } },
   system: { storage: null, resources: null },
   selectedStationId: sessionStorage.getItem("htstation.station") || "",
-  currentView: initialCaptureJobId ? "capture" : ["overview", "stations", "datasets", "collection", "catalog", "accounts"].includes(initialView) ? initialView : "overview",
+  currentView: initialCaptureJobId ? "capture" : initialTrajectoryId ? "trajectory" : ["overview", "stations", "datasets", "collection", "catalog", "accounts"].includes(initialView) ? initialView : "overview",
   captureJobId: initialCaptureJobId,
+  trajectoryId: initialTrajectoryId,
+  trajectoryInspection: null,
+  trajectoryVideoIndex: 0,
   captureCamera: sessionStorage.getItem("htstation.captureCamera") || "wrist",
   lerobotMode: "manual_teaching",
   stationDetailId: sessionStorage.getItem("htstation.station") || "",
@@ -712,8 +721,6 @@ const renderAssetManagementPage = () => {
           <div class="asset-detail-grid"><div><small>采集人</small><strong>${escapeHtml(selectedOwner)}</strong></div><div><small>采集工位</small><strong>${escapeHtml(selected.stationId || "--")}</strong></div><div><small>所属任务</small><strong>${escapeHtml(selected.jobId || "--")}</strong></div><div><small>采集场景</small><strong>${escapeHtml(selected.taskName || "--")}</strong></div><div><small>任务配置</small><strong>${escapeHtml(selected.taskConfig || "--")}</strong></div><div><small>轨迹数量</small><strong>${selected.episodeCount || selectedEpisodes.length}</strong></div><div><small>存储后端</small><strong>${escapeHtml(selected.storage?.backend || "local")}</strong></div><div><small>数据大小</small><strong>${formatBytes(selectedSize)}</strong></div></div>
           <div class="asset-files-heading"><span>数据文件</span><small>${selectedFiles.length ? `${selectedFiles.length} 个文件` : "暂无文件"}</small></div>
           ${selectedFiles.length ? `<div class="asset-download-card"><span class="asset-download-icon">${icon("archive")}</span><div class="asset-download-copy"><strong>完整数据集</strong><span>${selectedFiles.length} 个文件 · ${formatBytes(selectedSize)}</span><small>包含完整目录结构，已自动排除 .cache 缓存文件</small></div><a class="asset-download-button" href="${api.getDatasetArchiveUrl(selected.id)}" download aria-label="下载完整数据集 ZIP">${icon("download")}<span>下载 ZIP</span></a></div>` : `<div class="asset-file-empty">该数据集暂无可下载文件。</div>`}
-          <div class="asset-episodes-heading"><span>包含轨迹</span><small>${selectedEpisodes.length} 条${state.assetEpisodes?.total > selectedEpisodes.length ? `（当前显示 ${selectedEpisodes.length} 条）` : ""}</small></div>
-          <div class="asset-episodes">${selectedEpisodes.length ? selectedEpisodes.slice(0, 8).map((episode) => `<div class="asset-episode-row"><span>${icon("layers")}</span><div><strong>${escapeHtml(episode.id)}</strong><small>${episode.frames || 0} 帧 · ${formatDuration(episode.durationSeconds)} · ${formatBytes(episode.sizeBytes)}</small></div><span class="quality ${episode.quality === "passed" ? "passed" : "pending"}">${episode.quality === "passed" ? "通过" : "待检查"}</span></div>`).join("") : `<div class="asset-episode-empty">当前数据集还没有登记轨迹。</div>`}</div>
           <div class="asset-detail-note">${icon("activity")}Agent 已支持真实 RoboTwin 任务的输出扫描、校验、上传和 Episode 登记；浏览器上传支持分片、自动重试和刷新后的断点恢复。</div>
         </div>` : `<div class="asset-empty"><span>${icon("database")}</span><h2>暂无数据集</h2><p>完成一次采集后，数据集会显示在这里。</p></div>`}
       </section>
@@ -729,9 +736,59 @@ const renderTrajectories = () => state.episodes.length ? state.episodes.map((tra
     <td>${formatDuration(trajectory.durationSeconds)}</td>
     <td>${formatBytes(trajectory.sizeBytes)}</td>
     <td><span class="quality ${trajectory.quality === "passed" || trajectory.quality === "通过" ? "passed" : "pending"}">${trajectory.quality === "passed" || trajectory.quality === "通过" ? "通过" : "待检查"}</span></td>
-    <td><button class="table-action" data-preview="${escapeHtml(trajectory.id)}">${icon("play")}预览</button></td>
+    <td><button class="table-action" data-trajectory="${escapeHtml(trajectory.id)}">${icon("play")}检查</button></td>
   </tr>
 `).join("") : `<tr><td colspan="8"><div class="table-empty"><span>${icon("layers")}</span><strong>暂无采集轨迹</strong><small>完成采集任务并通过校验后，轨迹会显示在这里。</small></div></td></tr>`;
+
+const trajectorySourceLabel = (episode) => episode?.artifacts?.simulated || episode?.source === "simulation" ? "仿真" : "真实采集";
+const trajectoryStatus = (available, label) => `<span class="trajectory-data-status ${available ? "available" : "missing"}"><i></i>${label}</span>`;
+const episodeVideoFiles = (episode) => {
+  const dataset = state.datasets.find((item) => item.id === episode?.datasetId);
+  const token = `episode${episode?.sequence}`;
+  return (dataset?.manifest?.files || []).filter((file) => /\.mp4$/i.test(file.path || "") && String(file.path).toLowerCase().includes(token));
+};
+const episodeVideoEntries = (episode, videoFiles, cameras, roleLabels) => cameras.length
+  ? cameras.map(({ role, serial }, index) => ({ label: roleLabels[role] || role, serial, file: videoFiles[index] || videoFiles[0] }))
+  : videoFiles.map((file) => ({ label: "仿真视角", serial: file.path, file }));
+const renderTrajectoryPage = () => {
+  const episode = state.episodes.find((item) => item.id === state.trajectoryId);
+  if (!episode) {
+    const groups = new Map();
+    state.episodes.forEach((item) => {
+      const dataset = state.datasets.find((candidate) => candidate.id === item.datasetId);
+      const key = item.datasetId || "unknown";
+      if (!groups.has(key)) groups.set(key, { dataset, episodes: [] });
+      groups.get(key).episodes.push(item);
+    });
+    const groupedContent = [...groups.values()].map(({ dataset, episodes }) => `<section class="trajectory-dataset-group"><div class="trajectory-dataset-heading"><div><span class="eyebrow">DATASET</span><h2>${escapeHtml(dataset?.name || dataset?.id || "未命名数据集")}</h2><p>${escapeHtml(dataset?.taskName || "未指定任务")} · ${escapeHtml(dataset?.stationId || "未知工位")} · ${episodes.length} 条轨迹</p></div><span class="trajectory-group-source">${escapeHtml(dataset?.provider || "local")}</span></div><div class="trajectory-picker-list">${episodes.map((item) => `<button class="trajectory-picker-row" data-trajectory="${escapeHtml(item.id)}"><span>${icon("layers")}</span><span><strong>${escapeHtml(item.id)}</strong><small>${escapeHtml(item.task || item.taskName || dataset?.taskName || "未命名任务")} · ${item.frames || 0} 帧 · ${formatDuration(item.durationSeconds)} · ${trajectorySourceLabel(item)}</small></span>${icon("chevron")}</button>`).join("")}</div></section>`).join("");
+    return `<div class="trajectory-inspection-page trajectory-picker-page"><div class="page-heading"><div><span class="eyebrow">TRAJECTORY INSPECTION</span><h1>轨迹检查</h1><p>按数据集查看可检查的 Episode，并进入三维轨迹、相机视频和电机位置波形。</p></div></div><section class="trajectory-picker-summary"><div><small>数据集</small><strong>${groups.size}</strong></div><div><small>可检查轨迹</small><strong>${state.episodes.length}</strong></div><div><small>当前来源</small><strong>仿真 / 真实采集</strong></div></section>${groupedContent || `<section class="panel trajectory-picker-panel"><div class="table-empty"><span>${icon("layers")}</span><strong>暂无采集轨迹</strong><small>完成采集或上传数据集后，Episode 会显示在这里。</small></div></section>`}</div>`;
+  }
+  const job = state.jobs.find((item) => item.id === episode.jobId);
+  const dataset = state.datasets.find((item) => item.id === episode.datasetId);
+  const videoFiles = episodeVideoFiles(episode);
+  const mapping = job?.spec?.cameraMapping || {};
+  const cameras = Object.entries(mapping).map(([role, serial]) => ({ role, serial }));
+  const roleLabels = { wrist: "腕部相机", left_wrist: "左腕相机", right_wrist: "右腕相机", top: "顶部相机" };
+  const videoEntries = episodeVideoEntries(episode, videoFiles, cameras, roleLabels);
+  const selectedVideo = videoEntries[state.trajectoryVideoIndex % Math.max(videoEntries.length, 1)] || null;
+  const frameCount = Number(episode.frames) || 0;
+  const duration = Number(episode.durationSeconds) || 0;
+  const hasTrajectory = Boolean(episode.artifacts?.trajectoryPath || episode.artifacts?.hdf5Path);
+  const hasVideo = videoFiles.length > 0 || Boolean((episode.artifacts?.videos || []).length || episode.artifacts?.videoPath);
+  const hasMotor = Boolean(episode.artifacts?.motor || episode.artifacts?.motorPath);
+  return `<div class="trajectory-inspection-page" data-trajectory-page="${escapeHtml(episode.id)}">
+    <div class="page-heading"><div><span class="eyebrow">TRAJECTORY INSPECTION</span><h1>${escapeHtml(episode.id)}</h1><p>${escapeHtml(dataset?.name || episode.datasetId || "未命名数据集")} · ${escapeHtml(episode.taskName || episode.task || "未命名任务")} · ${escapeHtml(episode.stationId || "未知工位")} · ${trajectorySourceLabel(episode)}</p></div><button class="ghost-button" data-trajectory-back>${icon("chevron")}返回轨迹检查</button></div>
+    <section class="trajectory-summary-bar"><div><small>Episode</small><strong>${escapeHtml(String(episode.sequence ?? "--"))}</strong></div><div><small>数据来源</small><strong>${trajectorySourceLabel(episode)}</strong></div><div><small>帧数</small><strong data-inspection-frame-count>${frameCount || "--"}</strong></div><div><small>时长</small><strong>${formatDuration(duration)}</strong></div><div><small>采集帧率</small><strong>${frameCount && duration ? `${(frameCount / duration).toFixed(1)} FPS` : "--"}</strong></div><div><small>相机</small><strong>${videoFiles.length} 路</strong></div></section>
+    <div class="trajectory-inspection-grid">
+      <section class="panel inspection-plot-panel"><div class="panel-heading"><div><span>三维轨迹</span><small>与底部时间轴联动</small></div>${trajectoryStatus(hasTrajectory, hasTrajectory ? "轨迹数据已登记" : "三维轨迹未扫描")}</div><div class="inspection-3d-stage" data-inspection-viewer><div class="capture-camera-empty">${icon("activity")}<strong>${hasTrajectory ? "正在加载三维轨迹" : "三维轨迹数据不可用"}</strong><small>${hasTrajectory ? "当前帧位置将随时间轴更新" : "不影响其他数据区域继续展示"}</small></div></div></section>
+      <div class="trajectory-side-column">
+        <section class="panel inspection-video-panel"><div class="panel-heading"><div><span>相机图像 / 视频</span><small data-inspection-video-label>${selectedVideo ? `${escapeHtml(selectedVideo.label)} · ${escapeHtml(selectedVideo.serial)}` : "没有可用视频"}</small></div><div class="inspection-video-actions">${videoEntries.length > 1 ? `<button class="ghost-button" data-video-switch>切换视频</button>` : ""}${trajectoryStatus(hasVideo, hasVideo ? `${videoEntries.length} 路视频` : "视频未找到")}</div></div><div class="inspection-camera-grid">${selectedVideo?.file ? `<video class="inspection-video" data-inspection-video controls playsinline muted preload="auto" src="${datasetFileUrl(episode.datasetId, selectedVideo.file.path)}"></video>` : `<div class="inspection-video-empty large">${icon("monitor")}<strong>视频未找到</strong><span>数据集清单中没有对应 Episode 视频</span></div>`}</div></section>
+        <section class="panel inspection-wave-panel"><div class="panel-heading"><div><span>电机位置波形</span><small>Expected / Actual · 仅展示证据</small></div><span data-inspection-wave-status>${trajectoryStatus(hasMotor, hasMotor ? "电机数据已登记" : "正在扫描电机数据")}</span></div><div class="inspection-wave-grid">${Array.from({ length: 6 }, (_, index) => `<div class="inspection-wave-card"><div><strong>Joint ${index + 1}</strong><small><span class="wave-key expected"></span>Expected <span class="wave-key actual"></span>Actual</small></div><div class="inspection-wave-plot" data-wave-index="${index}"><div class="inspection-wave-empty">${icon("activity")}<span>正在扫描</span></div></div></div>`).join("")}</div></section>
+      </div>
+    </div>
+    <section class="panel inspection-timeline-panel"><div class="inspection-timeline-meta"><span><strong data-inspection-frame>第 0 帧</strong> / ${frameCount || "--"}</span><span><strong data-inspection-time>00:00.0</strong> / ${formatDuration(duration)}</span><span>轨迹：${trajectoryStatus(hasTrajectory, hasTrajectory ? "可用" : "缺失")} · 视频：${trajectoryStatus(hasVideo, hasVideo ? "可用" : "缺失")} · 电机：${trajectoryStatus(hasMotor, hasMotor ? "可用" : "缺失")}</span></div><input class="inspection-range" data-inspection-range type="range" min="0" max="${Math.max(frameCount - 1, 0)}" value="0" ${frameCount ? "" : "disabled"} /><div class="inspection-controls"><button class="ghost-button" data-inspection-step="-1">${icon("chevron")}后退</button><button class="primary-button" data-inspection-play>${icon("play")}播放</button><button class="ghost-button" data-inspection-step="1">前进${icon("chevron")}</button><span>当前帧变化时，三维视图、视频窗口和波形游标同步更新。</span></div></section>
+  </div>`;
+};
 
 const lerobotPhaseLabel = (phase) => ({
   connecting: "正在连接设备",
@@ -793,6 +850,171 @@ const cleanupCaptureRuntime = () => {
   captureRuntimeJobId = null;
   if (captureClockTimer) window.clearInterval(captureClockTimer);
   captureClockTimer = null;
+};
+
+const cleanupTrajectoryRuntime = () => {
+  trajectoryViewer?.dispose?.();
+  trajectoryViewer = null;
+  if (trajectoryPlayTimer) window.clearInterval(trajectoryPlayTimer);
+  trajectoryPlayTimer = null;
+  cancelTrajectoryVideoSync();
+};
+
+const updateInspectionFrame = (frame, { syncVideo = true, updateUi = true } = {}) => {
+  const range = document.querySelector("[data-inspection-range]");
+  const max = Number(range?.max || 0);
+  const next = Math.max(0, Math.min(max, Number(frame) || 0));
+  if (updateUi && range) range.value = String(Math.round(next));
+  const episode = state.episodes.find((item) => item.id === state.trajectoryId);
+  const duration = Number(episode?.durationSeconds) || 0;
+  const frames = Number(episode?.frames) || 0;
+  const seconds = frames > 1 ? (next / (frames - 1)) * duration : 0;
+  const frameLabel = document.querySelector("[data-inspection-frame]");
+  const timeLabel = document.querySelector("[data-inspection-time]");
+  if (updateUi && frameLabel) frameLabel.textContent = `第 ${Math.round(next)} 帧`;
+  if (updateUi && timeLabel) timeLabel.textContent = `${Math.floor(seconds / 60).toString().padStart(2, "0")}:${(seconds % 60).toFixed(1).padStart(4, "0")}`;
+  if (syncVideo) document.querySelectorAll("[data-inspection-video]").forEach((video) => {
+    video.dataset.pendingTime = String(seconds);
+    if (Number.isFinite(video.duration) && video.duration > 0) {
+      const target = Math.min(video.duration, seconds);
+      if (Math.abs(video.currentTime - target) > 0.08 || video.paused) video.currentTime = target;
+    }
+  });
+  const inspection = state.trajectoryInspection;
+  const source = inspection?.actual?.length ? inspection.actual : inspection?.expected;
+  if (source?.length) {
+    const sample = frames > 1 ? (next / (frames - 1)) * (source.length - 1) : 0;
+    const lowerIndex = Math.max(0, Math.min(source.length - 1, Math.floor(sample)));
+    const upperIndex = Math.max(0, Math.min(source.length - 1, lowerIndex + 1));
+    const blend = sample - lowerIndex;
+    const lower = source[lowerIndex] || [];
+    const upper = source[upperIndex] || lower;
+    const joints = Object.fromEntries(lower.slice(0, 7).map((value, index) => {
+      const a = Number(value);
+      const b = Number(upper[index]);
+      const interpolated = Number.isFinite(a) && Number.isFinite(b) ? a + (b - a) * blend : a;
+      return [`${index < 6 ? `joint${index + 1}` : "gripper"}.pos`, interpolated];
+    }).filter(([, value]) => Number.isFinite(value)));
+    trajectoryViewer?.setJoints?.(joints);
+  }
+  trajectoryViewer?.setFrame?.(next);
+};
+
+const syncTrajectoryToVideo = (video) => {
+  if (!video || video.paused || !Number.isFinite(video.duration) || video.duration <= 0) {
+    trajectorySyncFrame = null;
+    trajectorySyncVideo = null;
+    return;
+  }
+  const episode = state.episodes.find((item) => item.id === state.trajectoryId);
+  const frames = Number(episode?.frames) || 0;
+  const duration = Number(episode?.durationSeconds) || video.duration;
+  if (frames > 1 && duration > 0) updateInspectionFrame((video.currentTime / duration) * (frames - 1), { syncVideo: false, updateUi: false });
+  trajectorySyncVideo = video;
+  if (typeof video.requestVideoFrameCallback === "function") {
+    trajectorySyncFrame = video.requestVideoFrameCallback(() => syncTrajectoryToVideo(video));
+  } else {
+    trajectorySyncFrame = window.requestAnimationFrame(() => syncTrajectoryToVideo(video));
+  }
+};
+
+const cancelTrajectoryVideoSync = () => {
+  if (!trajectorySyncFrame) return;
+  if (trajectorySyncVideo?.cancelVideoFrameCallback && typeof trajectorySyncVideo.requestVideoFrameCallback === "function") {
+    trajectorySyncVideo.cancelVideoFrameCallback(trajectorySyncFrame);
+  } else {
+    window.cancelAnimationFrame(trajectorySyncFrame);
+  }
+  trajectorySyncFrame = null;
+  trajectorySyncVideo = null;
+  trajectoryLastUiUpdate = 0;
+};
+
+const startTrajectoryVideoSync = (video) => {
+  cancelTrajectoryVideoSync();
+  trajectorySyncVideo = video;
+  trajectorySyncFrame = typeof video.requestVideoFrameCallback === "function"
+    ? video.requestVideoFrameCallback(() => syncTrajectoryToVideo(video))
+    : window.requestAnimationFrame(() => syncTrajectoryToVideo(video));
+};
+
+const renderInspectionWave = (expected = [], actual = [], jointIndex = 0) => {
+  const series = (values) => values.map((row) => Number(row?.[jointIndex])).filter(Number.isFinite);
+  const expectedValues = series(expected);
+  const actualValues = series(actual);
+  const all = [...expectedValues, ...actualValues];
+  if (!all.length) return `<div class="inspection-wave-empty">${icon("activity")}<span>波形数据不可用</span></div>`;
+  const width = 260;
+  const height = 72;
+  const min = Math.min(...all);
+  const max = Math.max(...all);
+  const range = max - min || 1;
+  const line = (values, color) => {
+    if (values.length < 2) return "";
+    const points = values.map((value, index) => `${(index / (values.length - 1)) * width},${height - ((value - min) / range) * (height - 6) - 3}`).join(" ");
+    return `<polyline fill="none" stroke="${color}" stroke-width="1.6" points="${points}" />`;
+  };
+  return `<svg class="inspection-wave-svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" aria-label="Joint ${jointIndex + 1} Expected Actual 波形"><path d="M0 ${height - 1}H${width}" stroke="rgba(255,255,255,.12)" /><path d="M0 ${height / 2}H${width}" stroke="rgba(255,255,255,.06)" />${line(expectedValues, "#6da8ff")}${line(actualValues, "#e58a5d")}</svg>`;
+};
+
+const applyInspectionData = (inspection) => {
+  state.trajectoryInspection = inspection;
+  document.querySelectorAll("[data-wave-index]").forEach((plot) => {
+    plot.innerHTML = renderInspectionWave(inspection?.expected, inspection?.actual, Number(plot.dataset.waveIndex));
+  });
+  const status = document.querySelector("[data-inspection-wave-status]");
+  if (status) {
+    const expectedReady = Boolean(inspection?.expected?.length);
+    const actualReady = Boolean(inspection?.actual?.length);
+    status.innerHTML = trajectoryStatus(expectedReady, actualReady ? "Expected / Actual 已加载" : expectedReady ? "Expected 已加载 · Actual 缺失" : (inspection?.reason || "电机反馈数据不可用"));
+  }
+};
+
+const startTrajectoryRuntime = async () => {
+  cleanupTrajectoryRuntime();
+  const container = document.querySelector("[data-inspection-viewer]");
+  if (container) {
+    import("./robot-viewer.js").then(async ({ createPantheraViewer }) => {
+      trajectoryViewer = await createPantheraViewer(container);
+      updateInspectionFrame(0);
+    }).catch((error) => {
+      container.innerHTML = `<div class="capture-camera-empty">${icon("activity")}<strong>3D 模型加载失败</strong><small>${escapeHtml(error.message)}</small></div>`;
+    });
+  }
+  updateInspectionFrame(0);
+  const episodeId = state.trajectoryId;
+  document.querySelector("[data-inspection-video]")?.addEventListener("loadedmetadata", (event) => {
+    const pending = Number(event.currentTarget.dataset.pendingTime || 0);
+    if (Number.isFinite(pending)) event.currentTarget.currentTime = Math.min(event.currentTarget.duration || pending, pending);
+  });
+  document.querySelector("[data-inspection-video]")?.addEventListener("timeupdate", (event) => {
+    const episode = state.episodes.find((item) => item.id === state.trajectoryId);
+    const frames = Number(episode?.frames) || 0;
+    const duration = Number(episode?.durationSeconds) || 0;
+    if (frames > 1 && duration > 0) {
+      const now = performance.now();
+      const updateUi = now - trajectoryLastUiUpdate >= 100;
+      updateInspectionFrame((event.currentTarget.currentTime / duration) * (frames - 1), { syncVideo: false, updateUi });
+      if (updateUi) trajectoryLastUiUpdate = now;
+    }
+  });
+  document.querySelector("[data-inspection-video]")?.addEventListener("ended", () => {
+    if (trajectoryPlayTimer) window.clearInterval(trajectoryPlayTimer);
+    trajectoryPlayTimer = null;
+    cancelTrajectoryVideoSync();
+    const range = document.querySelector("[data-inspection-range]");
+    if (range) updateInspectionFrame(Number(range.max || 0), { syncVideo: false });
+    const playButton = document.querySelector("[data-inspection-play]");
+    if (playButton) playButton.innerHTML = `${icon("play")}播放`;
+  });
+  if (episodeId) {
+    try {
+      applyInspectionData(await api.getEpisodeInspection(episodeId));
+    } catch (error) {
+      applyInspectionData({ available: false, reason: error.message });
+    }
+    updateInspectionFrame(0);
+  }
 };
 
 const updateCameraTabs = (names) => {
@@ -946,7 +1168,7 @@ const renderApp = () => {
           <a class="${state.currentView === "overview" ? "active" : ""}" href="#overview">${icon("grid")}<span>总览</span></a>
           <a class="${["collection", "capture"].includes(state.currentView) ? "active" : ""}" href="#collection">${icon("radio")}<span>采集中心</span></a>
           <a class="${state.currentView === "datasets" ? "active" : ""}" href="#datasets">${icon("database")}<span>数据资产</span></a>
-          <a href="#playback">${icon("play")}<span>轨迹回放</span></a>
+          <a class="${state.currentView === "trajectory" ? "active" : ""}" href="#trajectory">${icon("activity")}<span>轨迹检查</span></a>
         </nav>
         <div class="scope-label secondary">系统</div>
         <nav>
@@ -962,7 +1184,7 @@ const renderApp = () => {
 
       <main class="workspace">
         <header class="topbar">
-          <div class="breadcrumb"><span>${state.currentView === "overview" ? "数据平台" : ["stations", "catalog", "accounts"].includes(state.currentView) ? "系统" : state.currentView === "datasets" ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "overview" ? "总览" : state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : state.currentView === "catalog" ? "采集配置" : state.currentView === "accounts" ? "账户管理" : state.currentView === "capture" ? "单臂手动示教" : "采集任务"}</strong></div>
+          <div class="breadcrumb"><span>${state.currentView === "overview" ? "数据平台" : ["stations", "catalog", "accounts"].includes(state.currentView) ? "系统" : ["datasets", "trajectory"].includes(state.currentView) ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "overview" ? "总览" : state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : state.currentView === "trajectory" ? "轨迹检查" : state.currentView === "catalog" ? "采集配置" : state.currentView === "accounts" ? "账户管理" : state.currentView === "capture" ? "单臂手动示教" : "采集任务"}</strong></div>
           <div class="top-actions">
             <span class="network-state">${icon("wifi")}${state.apiOnline ? "服务端在线" : "服务端未连接"}</span>
             <button class="station-switch ${canSelectStation ? "" : "locked"}" id="station-switch" ${canSelectStation ? "" : "disabled title=\"普通操作员使用绑定工位\""}>${icon("monitor")}<span>${stationLabelText}</span>${canSelectStation ? icon("chevron") : icon("archive")}</button>
@@ -1216,6 +1438,7 @@ const applyCurrentView = () => {
   if (state.currentView === "overview") page.innerHTML = renderOverviewPage();
   if (state.currentView === "stations") page.innerHTML = renderStationManagementPage();
   if (state.currentView === "datasets") page.innerHTML = renderAssetManagementPage();
+  if (state.currentView === "trajectory") page.innerHTML = renderTrajectoryPage();
   if (state.currentView === "catalog") page.innerHTML = renderCatalogSettingsPage();
   if (state.currentView === "accounts") page.innerHTML = renderAccountManagementPage();
   if (state.currentView === "capture") page.innerHTML = renderCapturePage();
@@ -1223,10 +1446,12 @@ const applyCurrentView = () => {
 
 const renderAndBind = () => {
   cleanupCaptureRuntime();
+  cleanupTrajectoryRuntime();
   renderApp();
   applyCurrentView();
   bindInteractions();
   if (state.currentView === "capture") void startCaptureRuntime();
+  if (state.currentView === "trajectory") void startTrajectoryRuntime();
   if (state.currentUser) stopAgentStatusPolling();
   else startAgentStatusPolling();
 };
@@ -1310,7 +1535,7 @@ const refreshData = async ({ silent = false } = {}) => {
     }
     // 轮询期间不要重绘正在编辑的表单，否则会丢失用户名、工位和任务草稿。
     // 没有数据变化时不重绘；用户选中文字、复制或编辑表单时绝不替换 DOM。
-    if (dataChanged && (state.currentView !== "capture" || captureJobChanged) && !isModalOpen() && !isUserContextMenuOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
+    if (dataChanged && (state.currentView !== "capture" || captureJobChanged) && state.currentView !== "trajectory" && !isModalOpen() && !isUserContextMenuOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
   } catch (error) {
     state.apiOnline = false;
     if (error instanceof ApiError && error.code === "AUTH_REQUIRED") {
@@ -2030,6 +2255,86 @@ const bindInteractions = () => {
     });
   });
 
+  document.querySelectorAll("[data-trajectory]").forEach((button) => button.addEventListener("click", () => {
+    state.trajectoryId = button.dataset.trajectory;
+    state.currentView = "trajectory";
+    window.history.replaceState(null, "", `#trajectory/${encodeURIComponent(state.trajectoryId)}`);
+    renderAndBind();
+  }));
+  document.querySelector("[data-trajectory-back]")?.addEventListener("click", () => {
+    state.trajectoryId = "";
+    state.currentView = "trajectory";
+    window.history.replaceState(null, "", "#trajectory");
+    renderAndBind();
+  });
+  document.querySelector("[data-inspection-range]")?.addEventListener("input", (event) => updateInspectionFrame(event.currentTarget.value));
+  document.querySelector("[data-video-switch]")?.addEventListener("click", () => {
+    const episode = state.episodes.find((item) => item.id === state.trajectoryId);
+    if (!episode) return;
+    const roleLabels = { wrist: "腕部相机", left_wrist: "左腕相机", right_wrist: "右腕相机", top: "顶部相机" };
+    const entries = episodeVideoEntries(episode, episodeVideoFiles(episode), Object.entries(state.jobs.find((item) => item.id === episode.jobId)?.spec?.cameraMapping || {}).map(([role, serial]) => ({ role, serial })), roleLabels);
+    if (entries.length < 2) return;
+    state.trajectoryVideoIndex = (state.trajectoryVideoIndex + 1) % entries.length;
+    const selected = entries[state.trajectoryVideoIndex];
+    const video = document.querySelector("[data-inspection-video]");
+    const label = document.querySelector("[data-inspection-video-label]");
+    if (video && selected.file) {
+      video.pause();
+      video.src = datasetFileUrl(episode.datasetId, selected.file.path);
+      video.load();
+      updateInspectionFrame(document.querySelector("[data-inspection-range]")?.value || 0);
+    }
+    if (label) label.textContent = `${selected.label} · ${selected.serial}`;
+  });
+  document.querySelectorAll("[data-inspection-step]").forEach((button) => button.addEventListener("click", () => {
+    const range = document.querySelector("[data-inspection-range]");
+    updateInspectionFrame(Number(range?.value || 0) + Number(button.dataset.inspectionStep || 0));
+  }));
+  document.querySelector("[data-inspection-play]")?.addEventListener("click", (event) => {
+    const video = document.querySelector("[data-inspection-video]");
+    if (video) {
+      if (!video.paused) {
+        video.pause();
+        cancelTrajectoryVideoSync();
+        event.currentTarget.innerHTML = `${icon("play")}暂停`;
+        return;
+      }
+      video.muted = true;
+      const episode = state.episodes.find((item) => item.id === state.trajectoryId);
+      const frames = Number(episode?.frames) || 0;
+      const duration = Number(episode?.durationSeconds) || video.duration || 0;
+      if (frames > 1 && duration > 0 && Number.isFinite(video.currentTime)) {
+        updateInspectionFrame((video.currentTime / duration) * (frames - 1), { syncVideo: false });
+      }
+      video.play().then(() => {
+        event.currentTarget.innerHTML = "暂停";
+        startTrajectoryVideoSync(video);
+      }).catch(() => {
+        event.currentTarget.innerHTML = `${icon("play")}播放`;
+      });
+      return;
+    }
+    if (trajectoryPlayTimer) {
+      window.clearInterval(trajectoryPlayTimer);
+      trajectoryPlayTimer = null;
+      event.currentTarget.innerHTML = `${icon("play")}暂停`;
+      return;
+    }
+    event.currentTarget.innerHTML = "暂停";
+    trajectoryPlayTimer = window.setInterval(() => {
+      const range = document.querySelector("[data-inspection-range]");
+      const next = Number(range?.value || 0) + 1;
+      if (!range || next > Number(range.max || 0)) {
+        window.clearInterval(trajectoryPlayTimer);
+        trajectoryPlayTimer = null;
+        if (range) updateInspectionFrame(Number(range.max || 0), { syncVideo: false });
+        event.currentTarget.innerHTML = `${icon("play")}播放`;
+        return;
+      }
+      updateInspectionFrame(next);
+    }, 1000 / 15);
+  });
+
   document.querySelector(".preview-play")?.addEventListener("click", async () => {
     const stage = document.querySelector(".preview-stage");
     stage.classList.remove("playing");
@@ -2054,7 +2359,7 @@ const bindInteractions = () => {
   document.querySelectorAll(".sidebar a").forEach((link) => {
     link.addEventListener("click", (event) => {
       const view = link.getAttribute("href")?.replace(/^#/, "");
-      if (["overview", "collection", "stations", "datasets", "catalog", "accounts"].includes(view)) {
+      if (["overview", "collection", "stations", "datasets", "trajectory", "catalog", "accounts"].includes(view)) {
         event.preventDefault();
         state.currentView = view;
         if (state.captureJobId && state.jobs.find((job) => job.id === state.captureJobId)?.runtime?.phase === "recording") showToast("当前 Episode 仍在录制，离开页面不会中断采集");

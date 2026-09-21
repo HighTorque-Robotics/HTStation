@@ -6,6 +6,7 @@ import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, statfs
 import { basename, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { invariant } from "./errors.mjs";
 import { hashAgentToken } from "./auth-service.mjs";
 import { LocalStorageAdapter, S3StorageAdapter } from "./storage-adapter.mjs";
@@ -16,6 +17,7 @@ const defaultUploadTtlMs = 72 * 60 * 60 * 1000;
 const defaultRecycleTtlMs = 30 * 24 * 60 * 60 * 1000;
 const isoNow = () => new Date().toISOString();
 const execFileAsync = promisify(execFile);
+const episodeInspectScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/robotwin_episode_inspect.py");
 const uploadId = () => `UP-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const datasetId = () => `DS-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const safeDatasetId = (value) => {
@@ -636,6 +638,31 @@ export class DataService {
 
   listUploadFiles(id) {
     return this.getUpload(id).manifest.files;
+  }
+
+  async inspectEpisode(episodeId, { python = process.env.HTSTATION_ROBOTWIN_PYTHON || process.env.PYTHON || "python3" } = {}) {
+    const snapshot = this.store.snapshot();
+    const episode = snapshot.episodes?.find((item) => item.id === episodeId);
+    invariant(episode, 404, "EPISODE_NOT_FOUND", `轨迹 ${episodeId} 不存在`);
+    const dataset = snapshot.datasets?.find((item) => item.id === episode.datasetId);
+    const unavailable = { episodeId, expected: [], actual: [], expectedFrames: 0, actualFrames: 0, available: false, reason: "电机数据不可用" };
+    if (!dataset || dataset.storage?.backend !== "local") return unavailable;
+    const root = resolve(dataset.storage.rootPath || join(this.datasetRoot, dataset.id));
+    const relativePath = episode.artifacts?.hdf5Path || `data/episode${episode.sequence}.hdf5`;
+    const hdf5Path = join(root, safeRelativePath(relativePath));
+    const candidates = [python, "/home/sunteng/.conda/envs/RoboTwinData/bin/python3.11", "/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/.robotwin-runtime/envs/RoboTwinData/bin/python3.11"]
+      .filter((item, index, all) => item && all.indexOf(item) === index);
+    let lastError = null;
+    for (const candidate of candidates) {
+      try {
+        const { stdout } = await execFileAsync(candidate, ["-u", episodeInspectScript, hdf5Path], { timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+        const result = JSON.parse(stdout);
+        return { episodeId, ...result, available: Boolean(result.expected?.length || result.actual?.length) };
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    return { ...unavailable, reason: lastError?.message || unavailable.reason };
   }
 
   async cleanupExpired({ now = Date.now(), uploadTtlMs = this.uploadTtlMs, recycleTtlMs = this.recycleTtlMs, dryRun = false, actorId = "system" } = {}) {

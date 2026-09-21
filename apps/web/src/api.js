@@ -97,6 +97,7 @@ export const api = {
     const query = new URLSearchParams(params).toString();
     return request(`/episodes${query ? `?${query}` : ""}`);
   },
+  getEpisodeInspection: (episodeId) => request(`/episodes/${encodeURIComponent(episodeId)}/inspection`),
   deleteDataset: (datasetId) => request(`/datasets/${encodeURIComponent(datasetId)}`, { method: "DELETE" }),
   deleteEpisode: (episodeId) => request(`/episodes/${encodeURIComponent(episodeId)}`, { method: "DELETE" }),
   getDatasetFiles: (datasetId, params = {}) => {

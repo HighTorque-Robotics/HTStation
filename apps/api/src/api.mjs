@@ -574,6 +574,11 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       return true;
     }
 
+    if (request.method === "GET" && resource === "episodes" && segments[4] === "inspection" && segments.length === 5) {
+      sendJson(response, 200, { data: await storage.inspectEpisode(segments[3]) });
+      return true;
+    }
+
     if (request.method === "POST" && resource === "replays" && segments.length === 3) {
       auth.requireRole(user, ["admin", "operator"]);
       const body = await readJson(request);
