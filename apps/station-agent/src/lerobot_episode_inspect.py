@@ -7,7 +7,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 
-def compact(rows, limit=1200, width=7):
+def compact(rows, limit=1200, width=32):
     step = max(1, (len(rows) + limit - 1) // limit)
     result = []
     for row in rows[::step]:

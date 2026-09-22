@@ -889,7 +889,11 @@ const updateInspectionFrame = (frame, { syncVideo = true, updateUi = true } = {}
     }
   });
   const inspection = state.trajectoryInspection;
-  const source = inspection?.actual?.length ? inspection.actual : inspection?.expected;
+  const expectedSource = inspection?.expected || [];
+  const actualSource = inspection?.actual || [];
+  const expectedWidth = expectedSource[0]?.length || 0;
+  const actualWidth = actualSource[0]?.length || 0;
+  const source = actualSource.length && actualWidth >= expectedWidth ? actualSource : expectedSource;
   if (source?.length) {
     const sample = frames > 1 ? (next / (frames - 1)) * (source.length - 1) : 0;
     const lowerIndex = Math.max(0, Math.min(source.length - 1, Math.floor(sample)));
@@ -897,13 +901,19 @@ const updateInspectionFrame = (frame, { syncVideo = true, updateUi = true } = {}
     const blend = sample - lowerIndex;
     const lower = source[lowerIndex] || [];
     const upper = source[upperIndex] || lower;
-    const joints = Object.fromEntries(lower.slice(0, 7).map((value, index) => {
+    const values = lower.length > 7 ? lower.slice(0, 14) : lower.slice(0, 7);
+    const upperValues = upper.length > 7 ? upper.slice(0, 14) : upper.slice(0, 7);
+    const joints = Object.fromEntries(values.map((value, index) => {
       const a = Number(value);
-      const b = Number(upper[index]);
+      const b = Number(upperValues[index]);
       const interpolated = Number.isFinite(a) && Number.isFinite(b) ? a + (b - a) * blend : a;
-      return [`${index < 6 ? `joint${index + 1}` : "gripper"}.pos`, interpolated];
+      const dualArm = values.length > 7;
+      const arm = dualArm ? (index < 7 ? "left" : "right") : "";
+      const localIndex = dualArm ? index % 7 : index;
+      const joint = localIndex < 6 ? `joint${localIndex + 1}` : "gripper";
+      return [`${arm ? `${arm}.` : ""}${joint}.pos`, interpolated];
     }).filter(([, value]) => Number.isFinite(value)));
-    trajectoryViewer?.setJoints?.(joints, { smooth: true });
+    trajectoryViewer?.setJoints?.(joints, { smooth: next !== 0 });
   }
   trajectoryViewer?.setFrame?.(next);
 };

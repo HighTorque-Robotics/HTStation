@@ -41,7 +41,9 @@ export const createPantheraViewer = async (container) => {
   controls.enableDamping = true;
   controls.target.set(0, 0, 0.25);
 
-  let robot = null;
+  let leftRobot = null;
+  let rightRobot = null;
+  const robotGroup = new THREE.Group();
   let trajectoryLine = null;
   let trajectoryMarker = null;
   let animationFrame = null;
@@ -56,30 +58,37 @@ export const createPantheraViewer = async (container) => {
     renderer.setSize(width, height, false);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
-    if (robot) fitView();
+    if (leftRobot) fitView();
   };
   const observer = new ResizeObserver(resize);
   observer.observe(container);
   resize();
 
   const loader = new URDFLoader();
-  robot = await new Promise((resolveRobot, rejectRobot) => {
+  const loadRobot = () => new Promise((resolveRobot, rejectRobot) => {
     loader.load("/models/panthera-6dof/panthera_6dof.urdf", resolveRobot, undefined, rejectRobot);
   });
-  robot.rotation.x = -Math.PI / 2;
-  robot.traverse((object) => {
-    if (object.isMesh) {
-      object.castShadow = false;
-      object.receiveShadow = false;
-      object.material = object.material?.clone?.() || object.material;
-      if (object.material) {
-        object.material.color.setHex(0x687277);
-        object.material.roughness = 0.62;
-        object.material.metalness = 0.14;
+  [leftRobot, rightRobot] = await Promise.all([loadRobot(), loadRobot()]);
+  for (const robot of [leftRobot, rightRobot]) {
+    // Match RoboTwin's world convention: the exported URDF is z-up, while
+    // the viewer is y-up; the RobotTwin root pose adds a 90 degree z rotation.
+    robot.rotation.set(-Math.PI / 2, 0, Math.PI / 2);
+    robot.traverse((object) => {
+      if (object.isMesh) {
+        object.castShadow = false;
+        object.receiveShadow = false;
+        object.material = object.material?.clone?.() || object.material;
+        if (object.material) {
+          object.material.color.setHex(0x687277);
+          object.material.roughness = 0.62;
+          object.material.metalness = 0.14;
+        }
       }
-    }
-  });
-  scene.add(robot);
+    });
+    robotGroup.add(robot);
+  }
+  rightRobot.visible = false;
+  scene.add(robotGroup);
   const trajectoryMaterial = new THREE.LineBasicMaterial({ color: 0x57e5ae, transparent: true, opacity: 0.9 });
   const markerMaterial = new THREE.MeshBasicMaterial({ color: 0xffc857 });
   trajectoryMarker = new THREE.Mesh(new THREE.SphereGeometry(0.018, 16, 10), markerMaterial);
@@ -91,7 +100,7 @@ export const createPantheraViewer = async (container) => {
   const viewDirection = new THREE.Vector3(1, 0.62, 1).normalize();
   let fitDistance = 1;
   const fitView = () => {
-    bounds.setFromObject(robot);
+    bounds.setFromObject(rightRobot?.visible ? robotGroup : leftRobot);
     bounds.getCenter(center);
     bounds.getSize(size);
     const sphere = bounds.getBoundingSphere(new THREE.Sphere());
@@ -114,26 +123,46 @@ export const createPantheraViewer = async (container) => {
   };
   fitView();
 
-  const applyJointValues = (joints) => {
+  const applyArmJointValues = (robot, joints, prefix = "") => {
+    if (!robot) return;
     for (let index = 1; index <= 6; index += 1) {
-      const value = joints[`joint${index}`];
+      const value = joints[`${prefix}joint${index}`];
       if (Number.isFinite(value)) robot.setJointValue(`joint${index}`, value);
     }
-    if (Number.isFinite(joints.gripper)) {
-      const position = gripperPosition(joints.gripper);
+    const gripper = joints[`${prefix}gripper`];
+    if (Number.isFinite(gripper)) {
+      const position = gripperPosition(gripper);
       robot.setJointValue("gripper_L_joint", position);
       robot.setJointValue("gripper_R_joint", -position);
     }
   };
 
+  const applyJointValues = (joints) => {
+    applyArmJointValues(leftRobot, joints, "left.");
+    applyArmJointValues(rightRobot, joints, "right.");
+    applyArmJointValues(leftRobot, joints);
+  };
+
   const normalizeJointValues = (joints = {}) => {
     const values = {};
+    for (const arm of ["left", "right"]) {
+      for (let index = 1; index <= 6; index += 1) {
+        const value = Number(joints[`${arm}.joint${index}.pos`]);
+        if (Number.isFinite(value)) values[`${arm}.joint${index}`] = value;
+      }
+      const gripper = Number(joints[`${arm}.gripper.pos`] ?? joints[`${arm}.joint7.pos`]);
+      if (Number.isFinite(gripper)) values[`${arm}.gripper`] = gripper;
+    }
     for (let index = 1; index <= 6; index += 1) {
       const value = Number(joints[`joint${index}.pos`]);
       if (Number.isFinite(value)) values[`joint${index}`] = value;
     }
     const gripper = Number(joints["gripper.pos"] ?? joints["joint7.pos"]);
     if (Number.isFinite(gripper)) values.gripper = gripper;
+    if (Object.keys(values).some((name) => name.startsWith("right."))) rightRobot.visible = true;
+    const dual = rightRobot.visible;
+    leftRobot.position.x = dual ? -0.30 : 0;
+    rightRobot.position.x = dual ? 0.30 : 0;
     return values;
   };
 
@@ -159,7 +188,7 @@ export const createPantheraViewer = async (container) => {
 
   return {
     setJoints(joints = {}, { smooth = false } = {}) {
-      if (!robot) return;
+      if (!leftRobot) return;
       const values = normalizeJointValues(joints);
       if (smooth) {
         targetJointValues = { ...targetJointValues, ...values };
@@ -174,7 +203,7 @@ export const createPantheraViewer = async (container) => {
       }
       if (poseFitPending && Object.keys(values).length) {
         poseFitPending = false;
-        robot.updateMatrixWorld(true);
+        robotGroup.updateMatrixWorld(true);
         fitView();
       }
     },
@@ -208,6 +237,8 @@ export const createPantheraViewer = async (container) => {
       if (animationFrame) cancelAnimationFrame(animationFrame);
       controls.dispose();
       renderer.dispose();
+      leftRobot = null;
+      rightRobot = null;
       trajectoryLine?.geometry?.dispose?.();
       trajectoryMaterial.dispose();
       markerMaterial.dispose();

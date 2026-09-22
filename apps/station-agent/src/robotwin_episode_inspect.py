@@ -23,7 +23,7 @@ def find_dataset(handle, names):
     return sorted(candidates, key=lambda item: item[0])[0][2] if candidates else None
 
 
-def compact(dataset, limit=1200, width=7):
+def compact(dataset, limit=1200, width=32):
     values = np.asarray(dataset[()])
     if values.ndim == 1:
         values = values[:, None]
@@ -42,8 +42,8 @@ def main():
         expected = find_dataset(handle, ["joint_action/vector", "action", "joint_action"])
         actual = find_dataset(handle, ["qpos"])
         result = {
-            "expected": compact(expected, width=7) if expected is not None else [],
-            "actual": compact(actual, width=7) if actual is not None else [],
+            "expected": compact(expected, width=32) if expected is not None else [],
+            "actual": compact(actual, width=32) if actual is not None else [],
             "expectedFrames": int(expected.shape[0]) if expected is not None else 0,
             "actualFrames": int(actual.shape[0]) if actual is not None else 0,
         }
