@@ -11,6 +11,7 @@ let captureSocket = null;
 let captureViewer = null;
 let captureRuntimeJobId = null;
 let captureClockTimer = null;
+let captureFrameSequence = 0;
 let trajectoryViewer = null;
 let trajectoryPlayTimer = null;
 let trajectorySyncFrame = null;
@@ -109,6 +110,7 @@ const icon = (name) => {
     layers: '<path d="m12 3-9 5 9 5 9-5-9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/>',
     logout: '<path d="M10 17l5-5-5-5M15 12H3"/><path d="M14 4h5a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-5"/>',
     monitor: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>',
+    pause: '<path d="M7 5v14M17 5v14"/>',
     play: '<path d="m8 5 11 7-11 7V5Z"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     radio: '<circle cx="12" cy="12" r="2"/><path d="M5.6 18.4a9 9 0 0 1 0-12.8M18.4 5.6a9 9 0 0 1 0 12.8M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7"/>',
@@ -744,6 +746,11 @@ const trajectorySourceLabel = (episode) => episode?.artifacts?.simulated || epis
 const trajectoryStatus = (available, label) => `<span class="trajectory-data-status ${available ? "available" : "missing"}"><i></i>${label}</span>`;
 const episodeVideoFiles = (episode) => {
   const dataset = state.datasets.find((item) => item.id === episode?.datasetId);
+  if (episode?.artifacts?.format === "lerobot-v3") {
+    const chunk = `chunk-${String(episode.artifacts.dataChunkIndex ?? 0).padStart(3, "0")}`;
+    const file = `file-${String(episode.artifacts.dataFileIndex ?? 0).padStart(3, "0")}.mp4`;
+    return (dataset?.manifest?.files || []).filter((entry) => /.mp4$/i.test(entry.path || "") && String(entry.path).includes(`/${chunk}/${file}`));
+  }
   const token = `episode${episode?.sequence}`;
   return (dataset?.manifest?.files || []).filter((file) => /\.mp4$/i.test(file.path || "") && String(file.path).toLowerCase().includes(token));
 };
@@ -773,7 +780,7 @@ const renderTrajectoryPage = () => {
   const selectedVideo = videoEntries[state.trajectoryVideoIndex % Math.max(videoEntries.length, 1)] || null;
   const frameCount = Number(episode.frames) || 0;
   const duration = Number(episode.durationSeconds) || 0;
-  const hasTrajectory = Boolean(episode.artifacts?.trajectoryPath || episode.artifacts?.hdf5Path);
+  const hasTrajectory = Boolean(episode.artifacts?.trajectoryPath || episode.artifacts?.hdf5Path || episode.artifacts?.format === "lerobot-v3");
   const hasVideo = videoFiles.length > 0 || Boolean((episode.artifacts?.videos || []).length || episode.artifacts?.videoPath);
   const hasMotor = Boolean(episode.artifacts?.motor || episode.artifacts?.motorPath);
   return `<div class="trajectory-inspection-page" data-trajectory-page="${escapeHtml(episode.id)}">
@@ -835,7 +842,7 @@ const renderCapturePage = () => {
     <div class="page-heading capture-heading"><div><span class="eyebrow">${teleoperation ? "LEROBOT TELEOPERATION" : "LEROBOT MANUAL TEACHING"}</span><h1>${escapeHtml(job.name)}</h1><p>${escapeHtml(job.spec.singleTask)} · ${escapeHtml(job.stationId)}</p></div><button class="ghost-button" data-capture-back>${icon("chevron")}返回采集中心</button></div>
     <section class="capture-status-bar"><div><small>任务阶段</small><strong data-capture-phase>${escapeHtml(lerobotPhaseLabel(phase))}</strong></div><div><small>Episode</small><strong>${taskCompleted(job)} / ${taskTarget(job)}</strong></div><div><small>本条时间</small><strong><span data-record-elapsed>${recording ? "00:00" : "--:--"}</span> / ${job.spec.episodeTimeS} 秒</strong></div><div><small>实时连接</small><strong data-preview-status>${terminal ? "任务已结束" : "正在连接本机 Agent"}</strong></div><div><small>硬件链路</small><strong data-hardware-health>${escapeHtml(hardwareHealth)}</strong></div></section>
     <div class="capture-visual-grid">
-      <section class="panel capture-camera-panel"><div class="panel-heading"><div><span>LeRobot 相机画面</span><small>默认优先 wrist</small></div><span class="capture-live-dot"><i></i>LIVE</span></div><div class="capture-camera-stage"><img data-capture-camera alt="LeRobot 实时相机画面" /><div class="capture-camera-empty" data-camera-empty>${icon("radio")}<strong>等待相机画面</strong><small>画面来自 LeRobot 当前 observation</small></div></div><div class="capture-camera-tabs" data-camera-tabs>${cameras.map((name) => `<button class="${name === selectedCamera ? "active" : ""}" data-camera-name="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("")}</div></section>
+      <section class="panel capture-camera-panel"><div class="panel-heading"><div><span>LeRobot 相机画面</span><small>默认优先 wrist</small></div><span class="capture-live-dot"><i></i>LIVE</span></div><div class="capture-camera-stage"><canvas data-capture-camera aria-label="LeRobot 实时相机画面"></canvas><div class="capture-camera-empty" data-camera-empty>${icon("radio")}<strong>等待相机画面</strong><small>画面来自 LeRobot 当前 observation</small></div></div><div class="capture-camera-tabs" data-camera-tabs>${cameras.map((name) => `<button class="${name === selectedCamera ? "active" : ""}" data-camera-name="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("")}</div></section>
       <section class="panel capture-robot-panel"><div class="panel-heading"><div><span>Panthera 数字模型</span><small>鼠标旋转、缩放和平移</small></div><button class="ghost-button" data-reset-robot-view>恢复视角</button></div><div class="capture-robot-stage" data-robot-viewer><div class="capture-camera-empty">${icon("activity")}<strong>正在加载完整 URDF</strong></div></div></section>
     </div>
     <section class="panel capture-controls"><div class="capture-control-copy"><span class="status-pill ${recording ? "busy" : ready || job.status === "completed" ? "online" : "offline"}"><i></i>${escapeHtml(lerobotPhaseLabel(phase))}</span><small>${job.status === "failed" ? escapeHtml(job.error?.message || "LeRobot 任务执行失败") : terminal ? escapeHtml(job.lastEvent?.message || lerobotPhaseLabel(phase)) : controlPending ? "控制命令处理中…" : recording ? "离开页面不会中断当前 Episode" : "点击开始后才会写入数据集"}</small></div><div class="capture-control-buttons"><button class="primary-button" data-lerobot-control="start_episode" ${ready && !controlPending ? "" : "disabled"}>${icon("play")}开始本条</button><button class="secondary-button" data-lerobot-control="end_episode" ${recording && !controlPending ? "" : "disabled"}>结束本条</button><button class="secondary-button" data-lerobot-control="rerecord_episode" ${recording && !controlPending ? "" : "disabled"}>重采本条</button><button class="danger-button" data-lerobot-control="stop_recording" ${controllable && !controlPending ? "" : "disabled"}>结束任务</button></div><div class="capture-shortcuts"><span>Space / Enter 开始</span><span>→ / N 结束本条</span><span>← / R 重采</span><span>Esc / Q 结束任务</span></div></section>
@@ -848,6 +855,7 @@ const cleanupCaptureRuntime = () => {
   captureViewer?.dispose?.();
   captureViewer = null;
   captureRuntimeJobId = null;
+  captureFrameSequence += 1;
   if (captureClockTimer) window.clearInterval(captureClockTimer);
   captureClockTimer = null;
 };
@@ -895,7 +903,7 @@ const updateInspectionFrame = (frame, { syncVideo = true, updateUi = true } = {}
       const interpolated = Number.isFinite(a) && Number.isFinite(b) ? a + (b - a) * blend : a;
       return [`${index < 6 ? `joint${index + 1}` : "gripper"}.pos`, interpolated];
     }).filter(([, value]) => Number.isFinite(value)));
-    trajectoryViewer?.setJoints?.(joints);
+    trajectoryViewer?.setJoints?.(joints, { smooth: true });
   }
   trajectoryViewer?.setFrame?.(next);
 };
@@ -928,6 +936,12 @@ const cancelTrajectoryVideoSync = () => {
   trajectorySyncFrame = null;
   trajectorySyncVideo = null;
   trajectoryLastUiUpdate = 0;
+};
+
+const setInspectionPlayButton = (playing) => {
+  const button = document.querySelector("[data-inspection-play]");
+  if (!button) return;
+  button.innerHTML = playing ? `${icon("pause")}暂停` : `${icon("play")}播放`;
 };
 
 const startTrajectoryVideoSync = (video) => {
@@ -987,6 +1001,14 @@ const startTrajectoryRuntime = async () => {
     const pending = Number(event.currentTarget.dataset.pendingTime || 0);
     if (Number.isFinite(pending)) event.currentTarget.currentTime = Math.min(event.currentTarget.duration || pending, pending);
   });
+  document.querySelector("[data-inspection-video]")?.addEventListener("play", (event) => {
+    setInspectionPlayButton(true);
+    startTrajectoryVideoSync(event.currentTarget);
+  });
+  document.querySelector("[data-inspection-video]")?.addEventListener("pause", () => {
+    cancelTrajectoryVideoSync();
+    setInspectionPlayButton(false);
+  });
   document.querySelector("[data-inspection-video]")?.addEventListener("timeupdate", (event) => {
     const episode = state.episodes.find((item) => item.id === state.trajectoryId);
     const frames = Number(episode?.frames) || 0;
@@ -1004,8 +1026,7 @@ const startTrajectoryRuntime = async () => {
     cancelTrajectoryVideoSync();
     const range = document.querySelector("[data-inspection-range]");
     if (range) updateInspectionFrame(Number(range.max || 0), { syncVideo: false });
-    const playButton = document.querySelector("[data-inspection-play]");
-    if (playButton) playButton.innerHTML = `${icon("play")}播放`;
+    setInspectionPlayButton(false);
   });
   if (episodeId) {
     try {
@@ -1028,13 +1049,21 @@ const applyCapturePreview = (message) => {
   const cameras = message.cameras || {};
   const names = Object.keys(cameras);
   updateCameraTabs(names);
-  const image = document.querySelector("[data-capture-camera]");
+  const canvas = document.querySelector("[data-capture-camera]");
   const empty = document.querySelector("[data-camera-empty]");
   const frame = cameras[state.captureCamera] || cameras[preferredCamera(names)];
-  if (image && frame) {
+  if (canvas && frame) {
+    const sequence = ++captureFrameSequence;
+    const image = new Image();
+    image.onload = () => {
+      if (sequence !== captureFrameSequence) return;
+      canvas.width = image.naturalWidth || image.width;
+      canvas.height = image.naturalHeight || image.height;
+      canvas.getContext("2d")?.drawImage(image, 0, 0, canvas.width, canvas.height);
+      canvas.classList.add("visible");
+      empty?.classList.add("hidden");
+    };
     image.src = `data:image/jpeg;base64,${frame}`;
-    image.classList.add("visible");
-    empty?.classList.add("hidden");
   }
   captureViewer?.setJoints?.(message.joints || {});
   const status = document.querySelector("[data-preview-status]");
@@ -1469,9 +1498,9 @@ const hasActiveTextSelection = () => {
 
 const sameJson = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
-const refreshData = async ({ silent = false } = {}) => {
-  if (!state.currentUser) return;
-  if (isModalOpen()) return;
+const refreshData = async ({ silent = false, forceRender = false } = {}) => {
+  if (!state.currentUser) return { ok: false, skipped: "unauthenticated" };
+  if (isModalOpen()) return { ok: false, skipped: "modal" };
   try {
     const previousCaptureJob = state.jobs.find((job) => job.id === state.captureJobId) || null;
     const [stations, jobs, datasets, episodes, catalog, storage, resources] = await Promise.all([
@@ -1535,7 +1564,8 @@ const refreshData = async ({ silent = false } = {}) => {
     }
     // 轮询期间不要重绘正在编辑的表单，否则会丢失用户名、工位和任务草稿。
     // 没有数据变化时不重绘；用户选中文字、复制或编辑表单时绝不替换 DOM。
-    if (dataChanged && (state.currentView !== "capture" || captureJobChanged) && state.currentView !== "trajectory" && !isModalOpen() && !isUserContextMenuOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
+    if ((dataChanged || forceRender) && (state.currentView !== "capture" || captureJobChanged) && state.currentView !== "trajectory" && !isModalOpen() && !isUserContextMenuOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
+    return { ok: true, changed: dataChanged };
   } catch (error) {
     state.apiOnline = false;
     if (error instanceof ApiError && error.code === "AUTH_REQUIRED") {
@@ -1548,11 +1578,12 @@ const refreshData = async ({ silent = false } = {}) => {
       sessionStorage.removeItem("htstation.station");
       renderAndBind();
       if (!silent) showToast("登录会话已失效，请重新登录");
-      return;
+      return { ok: false, skipped: "auth" };
     }
     if (!silent && !(error instanceof ApiError && error.code === "STATION_NOT_FOUND")) {
       showToast(`服务端暂不可用，列表保持为空：${error.message}`);
     }
+    return { ok: false, error };
   }
 };
 
@@ -1714,10 +1745,14 @@ const bindInteractions = () => {
   });
 
   document.querySelector("#refresh-overview")?.addEventListener("click", async (event) => {
-    event.currentTarget.disabled = true;
-    await refreshData({ silent: true });
-    event.currentTarget.disabled = false;
-    showToast("总览数据已刷新");
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const result = await refreshData({ forceRender: true });
+      if (result?.ok) showToast("总览数据已刷新");
+    } finally {
+      button.disabled = false;
+    }
   });
 
   document.querySelectorAll("[data-overview-route]").forEach((element) => {
@@ -2280,6 +2315,7 @@ const bindInteractions = () => {
     const label = document.querySelector("[data-inspection-video-label]");
     if (video && selected.file) {
       video.pause();
+      setInspectionPlayButton(false);
       video.src = datasetFileUrl(episode.datasetId, selected.file.path);
       video.load();
       updateInspectionFrame(document.querySelector("[data-inspection-range]")?.value || 0);
@@ -2290,13 +2326,12 @@ const bindInteractions = () => {
     const range = document.querySelector("[data-inspection-range]");
     updateInspectionFrame(Number(range?.value || 0) + Number(button.dataset.inspectionStep || 0));
   }));
-  document.querySelector("[data-inspection-play]")?.addEventListener("click", (event) => {
+  document.querySelector("[data-inspection-play]")?.addEventListener("click", () => {
     const video = document.querySelector("[data-inspection-video]");
     if (video) {
       if (!video.paused) {
         video.pause();
-        cancelTrajectoryVideoSync();
-        event.currentTarget.innerHTML = `${icon("play")}暂停`;
+        setInspectionPlayButton(false);
         return;
       }
       video.muted = true;
@@ -2307,20 +2342,19 @@ const bindInteractions = () => {
         updateInspectionFrame((video.currentTime / duration) * (frames - 1), { syncVideo: false });
       }
       video.play().then(() => {
-        event.currentTarget.innerHTML = "暂停";
-        startTrajectoryVideoSync(video);
+        setInspectionPlayButton(true);
       }).catch(() => {
-        event.currentTarget.innerHTML = `${icon("play")}播放`;
+        setInspectionPlayButton(false);
       });
       return;
     }
     if (trajectoryPlayTimer) {
       window.clearInterval(trajectoryPlayTimer);
       trajectoryPlayTimer = null;
-      event.currentTarget.innerHTML = `${icon("play")}暂停`;
+      setInspectionPlayButton(false);
       return;
     }
-    event.currentTarget.innerHTML = "暂停";
+    setInspectionPlayButton(true);
     trajectoryPlayTimer = window.setInterval(() => {
       const range = document.querySelector("[data-inspection-range]");
       const next = Number(range?.value || 0) + 1;
@@ -2328,7 +2362,7 @@ const bindInteractions = () => {
         window.clearInterval(trajectoryPlayTimer);
         trajectoryPlayTimer = null;
         if (range) updateInspectionFrame(Number(range.max || 0), { syncVideo: false });
-        event.currentTarget.innerHTML = `${icon("play")}播放`;
+        setInspectionPlayButton(false);
         return;
       }
       updateInspectionFrame(next);

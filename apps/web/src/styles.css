@@ -1645,9 +1645,9 @@ td:first-child small {
 .capture-camera-panel,
 .capture-robot-panel { min-width: 0; overflow: hidden; }
 .capture-camera-stage,
-.capture-robot-stage { position: relative; height: min(52vh, 520px); min-height: 360px; background: #050a08; }
-.capture-camera-stage img { width: 100%; height: 100%; object-fit: contain; display: none; }
-.capture-camera-stage img.visible { display: block; }
+.capture-robot-stage { position: relative; height: min(52vh, 520px); min-height: 360px; background: linear-gradient(180deg, #d7dbde 0%, #b7bec3 100%); }
+.capture-camera-stage canvas { width: 100%; height: 100%; object-fit: contain; display: none; }
+.capture-camera-stage canvas.visible { display: block; }
 .capture-camera-empty { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 9px; color: var(--text-muted); text-align: center; padding: 24px; }
 .capture-camera-empty.hidden { display: none; }
 .capture-camera-empty svg { width: 28px; height: 28px; color: var(--green); }
@@ -1700,9 +1700,9 @@ td:first-child small {
 .inspection-video-panel, .inspection-wave-panel { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; }
 .inspection-video-actions { display: inline-flex; align-items: center; gap: 8px; }
 .inspection-video-actions .ghost-button { min-height: 28px; padding: 0 9px; font-size: 11px; }
-.inspection-3d-stage { position: relative; height: 100%; min-height: 0; background: #050a08; }
+.inspection-3d-stage { position: relative; height: 100%; min-height: 0; background: linear-gradient(180deg, #d7dbde 0%, #b7bec3 100%); }
 .inspection-3d-stage canvas { display: block; width: 100%; height: 100%; }
-.inspection-camera-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 14px; max-height: 100%; overflow: auto; }
+.inspection-camera-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px; max-height: 100%; overflow: auto; }
 .inspection-camera-card { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: rgba(255,255,255,.018); }
 .inspection-camera-head { display: flex; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 .inspection-camera-head strong { color: var(--text-primary); font-size: 12px; }

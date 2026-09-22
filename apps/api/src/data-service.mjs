@@ -18,6 +18,7 @@ const defaultRecycleTtlMs = 30 * 24 * 60 * 60 * 1000;
 const isoNow = () => new Date().toISOString();
 const execFileAsync = promisify(execFile);
 const episodeInspectScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/robotwin_episode_inspect.py");
+const lerobotEpisodeInspectScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/lerobot_episode_inspect.py");
 const uploadId = () => `UP-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const datasetId = () => `DS-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const safeDatasetId = (value) => {
@@ -648,10 +649,23 @@ export class DataService {
     const unavailable = { episodeId, expected: [], actual: [], expectedFrames: 0, actualFrames: 0, available: false, reason: "电机数据不可用" };
     if (!dataset || dataset.storage?.backend !== "local") return unavailable;
     const root = resolve(dataset.storage.rootPath || join(this.datasetRoot, dataset.id));
-    const relativePath = episode.artifacts?.hdf5Path || `data/episode${episode.sequence}.hdf5`;
-    const hdf5Path = join(root, safeRelativePath(relativePath));
     const candidates = [python, "/home/sunteng/.conda/envs/RoboTwinData/bin/python3.11", "/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/.robotwin-runtime/envs/RoboTwinData/bin/python3.11"]
       .filter((item, index, all) => item && all.indexOf(item) === index);
+    if (episode.artifacts?.format === "lerobot-v3") {
+      let lastError = null;
+      for (const candidate of candidates) {
+        try {
+          const { stdout } = await execFileAsync(candidate, ["-u", lerobotEpisodeInspectScript, root, String(episode.sequence)], { timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+          const result = JSON.parse(stdout);
+          return { episodeId, ...result, available: Boolean(result.expected?.length || result.actual?.length) };
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      return { ...unavailable, reason: lastError?.message || unavailable.reason };
+    }
+    const relativePath = episode.artifacts?.hdf5Path || `data/episode${episode.sequence}.hdf5`;
+    const hdf5Path = join(root, safeRelativePath(relativePath));
     let lastError = null;
     for (const candidate of candidates) {
       try {

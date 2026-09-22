@@ -4,21 +4,37 @@ import URDFLoader from "urdf-loader";
 
 const gripperPosition = (value) => Math.max(0, Math.min(0.04, Number(value) * 0.02));
 
+const createViewerBackground = () => {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1;
+  canvas.height = 256;
+  const context = canvas.getContext("2d");
+  const gradient = context.createLinearGradient(0, 0, 0, canvas.height);
+  gradient.addColorStop(0, "#e0e3e5");
+  gradient.addColorStop(1, "#aeb6bb");
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+};
+
 export const createPantheraViewer = async (container) => {
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x07100d);
+  const backgroundTexture = createViewerBackground();
+  scene.background = backgroundTexture;
   const camera = new THREE.PerspectiveCamera(42, 1, 0.01, 20);
   camera.position.set(0.75, 0.55, 0.55);
-  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   container.replaceChildren(renderer.domElement);
 
-  scene.add(new THREE.HemisphereLight(0xd8fff1, 0x142019, 2.2));
-  const keyLight = new THREE.DirectionalLight(0xffffff, 2.4);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x737b80, 1.8));
+  const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
   keyLight.position.set(2, 2, 3);
   scene.add(keyLight);
-  const grid = new THREE.GridHelper(1.6, 24, 0x2a6b56, 0x16382d);
+  const grid = new THREE.GridHelper(1.6, 24, 0x7d878c, 0xaeb4b8);
   scene.add(grid);
 
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -29,12 +45,18 @@ export const createPantheraViewer = async (container) => {
   let trajectoryLine = null;
   let trajectoryMarker = null;
   let animationFrame = null;
+  let lastAnimationAt = performance.now();
+  let currentJointValues = {};
+  let targetJointValues = {};
+  let smoothJoints = false;
+  let poseFitPending = true;
   const resize = () => {
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
     renderer.setSize(width, height, false);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
+    if (robot) fitView();
   };
   const observer = new ResizeObserver(resize);
   observer.observe(container);
@@ -51,9 +73,9 @@ export const createPantheraViewer = async (container) => {
       object.receiveShadow = false;
       object.material = object.material?.clone?.() || object.material;
       if (object.material) {
-        object.material.color.setHex(0x87938f);
-        object.material.roughness = 0.58;
-        object.material.metalness = 0.22;
+        object.material.color.setHex(0x687277);
+        object.material.roughness = 0.62;
+        object.material.metalness = 0.14;
       }
     }
   });
@@ -63,18 +85,72 @@ export const createPantheraViewer = async (container) => {
   trajectoryMarker = new THREE.Mesh(new THREE.SphereGeometry(0.018, 16, 10), markerMaterial);
   trajectoryMarker.visible = false;
   scene.add(trajectoryMarker);
-  const bounds = new THREE.Box3().setFromObject(robot);
-  const center = bounds.getCenter(new THREE.Vector3());
-  const size = bounds.getSize(new THREE.Vector3());
-  const radius = Math.max(size.x, size.y, size.z, 0.5);
-  grid.position.y = bounds.min.y - 0.002;
-  controls.target.copy(center);
-  camera.position.set(center.x + radius * 1.45, center.y + radius * 0.85, center.z + radius * 1.45);
-  camera.near = Math.max(0.005, radius / 100);
-  camera.far = radius * 20;
-  camera.updateProjectionMatrix();
+  const bounds = new THREE.Box3();
+  const center = new THREE.Vector3();
+  const size = new THREE.Vector3();
+  const viewDirection = new THREE.Vector3(1, 0.62, 1).normalize();
+  let fitDistance = 1;
+  const fitView = () => {
+    bounds.setFromObject(robot);
+    bounds.getCenter(center);
+    bounds.getSize(size);
+    const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+    const verticalFov = THREE.MathUtils.degToRad(camera.fov);
+    const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * Math.max(camera.aspect, 0.1));
+    fitDistance = Math.max(
+      sphere.radius / Math.tan(verticalFov / 2),
+      sphere.radius / Math.tan(horizontalFov / 2),
+      0.5,
+    ) * 1.5;
+    grid.position.y = bounds.min.y - 0.002;
+    const gridSpan = Math.max(size.x, size.z, 1.6) * 1.5;
+    grid.scale.setScalar(gridSpan / 1.6);
+    controls.target.copy(center);
+    camera.position.copy(center).addScaledVector(viewDirection, fitDistance);
+    camera.near = Math.max(0.005, fitDistance / 100);
+    camera.far = Math.max(20, fitDistance * 20);
+    camera.updateProjectionMatrix();
+    controls.update();
+  };
+  fitView();
+
+  const applyJointValues = (joints) => {
+    for (let index = 1; index <= 6; index += 1) {
+      const value = joints[`joint${index}`];
+      if (Number.isFinite(value)) robot.setJointValue(`joint${index}`, value);
+    }
+    if (Number.isFinite(joints.gripper)) {
+      const position = gripperPosition(joints.gripper);
+      robot.setJointValue("gripper_L_joint", position);
+      robot.setJointValue("gripper_R_joint", -position);
+    }
+  };
+
+  const normalizeJointValues = (joints = {}) => {
+    const values = {};
+    for (let index = 1; index <= 6; index += 1) {
+      const value = Number(joints[`joint${index}.pos`]);
+      if (Number.isFinite(value)) values[`joint${index}`] = value;
+    }
+    const gripper = Number(joints["gripper.pos"] ?? joints["joint7.pos"]);
+    if (Number.isFinite(gripper)) values.gripper = gripper;
+    return values;
+  };
 
   const animate = () => {
+    const now = performance.now();
+    const deltaSeconds = Math.min(0.1, Math.max(0, (now - lastAnimationAt) / 1000));
+    lastAnimationAt = now;
+    if (smoothJoints && Object.keys(targetJointValues).length) {
+      const alpha = 1 - Math.exp(-18 * deltaSeconds);
+      const next = { ...currentJointValues };
+      for (const [name, target] of Object.entries(targetJointValues)) {
+        const current = Number.isFinite(next[name]) ? next[name] : target;
+        next[name] = current + (target - current) * alpha;
+      }
+      currentJointValues = next;
+      applyJointValues(next);
+    }
     controls.update();
     renderer.render(scene, camera);
     animationFrame = requestAnimationFrame(animate);
@@ -82,17 +158,24 @@ export const createPantheraViewer = async (container) => {
   animate();
 
   return {
-    setJoints(joints = {}) {
+    setJoints(joints = {}, { smooth = false } = {}) {
       if (!robot) return;
-      for (let index = 1; index <= 6; index += 1) {
-        const value = joints[`joint${index}.pos`];
-        if (Number.isFinite(Number(value))) robot.setJointValue(`joint${index}`, Number(value));
+      const values = normalizeJointValues(joints);
+      if (smooth) {
+        targetJointValues = { ...targetJointValues, ...values };
+        if (!Object.keys(currentJointValues).length) currentJointValues = { ...targetJointValues };
+        if (poseFitPending) applyJointValues(currentJointValues);
+        smoothJoints = true;
+      } else {
+        currentJointValues = { ...currentJointValues, ...values };
+        targetJointValues = { ...targetJointValues, ...values };
+        smoothJoints = false;
+        applyJointValues(currentJointValues);
       }
-      const gripper = joints["gripper.pos"] ?? joints["joint7.pos"];
-      if (Number.isFinite(Number(gripper))) {
-        const position = gripperPosition(gripper);
-        robot.setJointValue("gripper_L_joint", position);
-        robot.setJointValue("gripper_R_joint", -position);
+      if (poseFitPending && Object.keys(values).length) {
+        poseFitPending = false;
+        robot.updateMatrixWorld(true);
+        fitView();
       }
     },
     setTrajectory(points = []) {
@@ -117,9 +200,8 @@ export const createPantheraViewer = async (container) => {
       trajectoryMarker.position.set(positions.getX(index), positions.getY(index), positions.getZ(index));
     },
     resetView() {
-      camera.position.set(center.x + radius * 1.45, center.y + radius * 0.85, center.z + radius * 1.45);
-      controls.target.copy(center);
-      controls.update();
+      poseFitPending = false;
+      fitView();
     },
     dispose() {
       observer.disconnect();
@@ -129,6 +211,7 @@ export const createPantheraViewer = async (container) => {
       trajectoryLine?.geometry?.dispose?.();
       trajectoryMaterial.dispose();
       markerMaterial.dispose();
+      backgroundTexture.dispose();
       container.replaceChildren();
     },
   };
