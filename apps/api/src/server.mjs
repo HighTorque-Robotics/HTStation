@@ -35,6 +35,20 @@ export const createHTStation = async ({
   const store = databaseUrl
     ? await new PostgresStore(databaseUrl, createInitialState, { importStateFile }).init()
     : await new JsonStore(resolvedDataFile, createInitialState).init();
+  const storedCatalog = store.snapshot().catalog;
+  const builtinTasks = robotwinCatalog.collection.tasks;
+  const existingTasks = storedCatalog?.collection?.tasks || [];
+  const builtinNames = new Set(builtinTasks.map((task) => task.taskName));
+  const mergedTasks = [...builtinTasks, ...existingTasks.filter((task) => !builtinNames.has(task.taskName))];
+  if (storedCatalog && JSON.stringify(existingTasks) !== JSON.stringify(mergedTasks)) {
+    await store.transaction((draft) => {
+      draft.catalog = {
+        ...draft.catalog,
+        provider: "robotwin",
+        collection: { ...draft.catalog.collection, tasks: mergedTasks },
+      };
+    });
+  }
   const auth = new AuthService({ store });
   await auth.ensureDefaults();
   const adapter = new MockRoboTwinAdapter(adapterOptions);

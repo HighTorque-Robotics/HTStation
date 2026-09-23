@@ -744,6 +744,9 @@ const renderTrajectories = () => state.episodes.length ? state.episodes.map((tra
 
 const trajectorySourceLabel = (episode) => episode?.artifacts?.simulated || episode?.source === "simulation" ? "仿真" : "真实采集";
 const trajectoryStatus = (available, label) => `<span class="trajectory-data-status ${available ? "available" : "missing"}"><i></i>${label}</span>`;
+const robotwinTaskLabel = (task) => task?.label && task.label !== task.taskName
+  ? task.label
+  : String(task?.taskName || "").replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 const episodeVideoFiles = (episode) => {
   const dataset = state.datasets.find((item) => item.id === episode?.datasetId);
   if (episode?.artifacts?.format === "lerobot-v3") {
@@ -1303,7 +1306,7 @@ const renderApp = () => {
         <form id="task-form">
           <label><span>任务名称</span><input name="name" placeholder="填写本次采集任务名称" required /></label>
           <div class="form-row"><label><span>采集方式</span><select name="collectionMode">${(state.catalog.collection?.methods || []).map((method) => `<option value="${escapeHtml(method.id)}" ${method.id === "agent" ? "selected" : ""}>${escapeHtml(method.label)}</option>`).join("")}</select><small class="field-note">人工采集不要求 Agent 在线；Agent 采集由目标工位领取任务。</small></label><label><span>执行工位</span><select name="station" ${canSelectStation ? "" : "disabled"}>${state.stations.filter((station) => canSelectStation || station.id === state.boundStationId).map((station) => `<option value="${station.id}" ${state.selectedStationId === station.id ? "selected" : ""}>${station.name} · ${station.id} · ${stationLabel(stationStatus(station))}</option>`).join("")}</select>${canSelectStation ? "" : `<input type="hidden" name="station" value="${escapeHtml(state.boundStationId)}" />`}<small class="field-note">${canSelectStation ? "管理员可调度其他工位，人工采集可使用离线工位" : `当前账户绑定：${escapeHtml(state.boundStationId || "未绑定")}`}</small></label></div>
-          <label><span>仿真场景</span><select name="scene" data-robotwin-scene>${robotwinTasks.map((task) => `<option value="${escapeHtml(task.taskName)}">${escapeHtml(task.taskName)} · ${escapeHtml(task.label || "")}</option>`).join("")}</select><small class="field-note">场景决定可用的 RoboTwin 任务配置。</small></label>
+          <label><span>仿真场景</span><input data-robotwin-task-search placeholder="搜索场景名称或任务关键词" autocomplete="off" /><select name="scene" data-robotwin-scene>${robotwinTasks.map((task) => `<option value="${escapeHtml(task.taskName)}">${escapeHtml(robotwinTaskLabel(task))}</option>`).join("")}</select><small class="field-note">共 ${robotwinTasks.length} 个场景；输入关键词可快速筛选。</small></label>
           <label><span>任务配置</span><select name="taskConfig" data-robotwin-task-config>${(firstRobotwinTask.configs || []).map((config) => `<option value="${escapeHtml(config)}">${escapeHtml(config)}</option>`).join("")}</select></label>
           <div class="form-row"><label><span>目标轨迹数</span><input name="target" type="number" min="1" max="1000" value="50" /></label><label><span>GPU 编号</span><input name="gpuId" type="number" min="0" max="15" value="0" /></label></div>
           <div class="form-row"><label><span>渲染频率</span><input name="renderFreq" type="number" min="0" max="1000" value="0" /><small class="field-note">0 表示按 RoboTwin 默认策略。</small></label><label><span>保存频率</span><input name="saveFreq" type="number" min="1" max="10000" value="15" /></label></div>
@@ -2086,12 +2089,23 @@ const bindInteractions = () => {
 
   const robotwinSceneSelect = document.querySelector("[data-robotwin-scene]");
   const robotwinConfigSelect = document.querySelector("[data-robotwin-task-config]");
+  const robotwinTaskSearch = document.querySelector("[data-robotwin-task-search]");
+  const renderRobotwinSceneOptions = (query = "") => {
+    if (!robotwinSceneSelect) return;
+    const normalizedQuery = query.trim().toLowerCase();
+    const tasks = (state.catalog.collection?.tasks || []).filter((task) => `${task.taskName} ${robotwinTaskLabel(task)}`.toLowerCase().includes(normalizedQuery));
+    const previous = robotwinSceneSelect.value;
+    robotwinSceneSelect.innerHTML = tasks.map((task) => `<option value="${escapeHtml(task.taskName)}">${escapeHtml(robotwinTaskLabel(task))}</option>`).join("");
+    if (tasks.some((task) => task.taskName === previous)) robotwinSceneSelect.value = previous;
+    refreshRobotwinConfigs();
+  };
   const refreshRobotwinConfigs = () => {
     if (!robotwinSceneSelect || !robotwinConfigSelect) return;
     const task = (state.catalog.collection?.tasks || []).find((item) => item.taskName === robotwinSceneSelect.value);
     robotwinConfigSelect.innerHTML = (task?.configs || []).map((config) => `<option value="${escapeHtml(config)}">${escapeHtml(config)}</option>`).join("");
   };
   robotwinSceneSelect?.addEventListener("change", refreshRobotwinConfigs);
+  robotwinTaskSearch?.addEventListener("input", (event) => renderRobotwinSceneOptions(event.currentTarget.value));
 
   document.querySelector("#task-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
