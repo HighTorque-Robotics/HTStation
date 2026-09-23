@@ -796,7 +796,7 @@ const renderTrajectoryPage = () => {
         <section class="panel inspection-wave-panel"><div class="panel-heading"><div><span>电机位置波形</span><small>Expected / Actual · 仅展示证据</small></div><span data-inspection-wave-status>${trajectoryStatus(hasMotor, hasMotor ? "电机数据已登记" : "正在扫描电机数据")}</span></div><div class="inspection-wave-grid">${Array.from({ length: 6 }, (_, index) => `<div class="inspection-wave-card"><div><strong>Joint ${index + 1}</strong><small><span class="wave-key expected"></span>Expected <span class="wave-key actual"></span>Actual</small></div><div class="inspection-wave-plot" data-wave-index="${index}"><div class="inspection-wave-empty">${icon("activity")}<span>正在扫描</span></div></div></div>`).join("")}</div></section>
       </div>
     </div>
-    <section class="panel inspection-timeline-panel"><div class="inspection-timeline-meta"><span><strong data-inspection-frame>第 0 帧</strong> / ${frameCount || "--"}</span><span><strong data-inspection-time>00:00.0</strong> / ${formatDuration(duration)}</span><span>轨迹：${trajectoryStatus(hasTrajectory, hasTrajectory ? "可用" : "缺失")} · 视频：${trajectoryStatus(hasVideo, hasVideo ? "可用" : "缺失")} · 电机：${trajectoryStatus(hasMotor, hasMotor ? "可用" : "缺失")}</span></div><input class="inspection-range" data-inspection-range type="range" min="0" max="${Math.max(frameCount - 1, 0)}" value="0" ${frameCount ? "" : "disabled"} /><div class="inspection-controls"><button class="ghost-button" data-inspection-step="-1">${icon("chevron")}后退</button><button class="primary-button" data-inspection-play>${icon("play")}播放</button><button class="ghost-button" data-inspection-step="1">前进${icon("chevron")}</button><span>当前帧变化时，三维视图、视频窗口和波形游标同步更新。</span></div></section>
+    <section class="panel inspection-timeline-panel"><div class="inspection-timeline-meta"><span><strong data-inspection-frame>第 0 帧</strong> / ${frameCount || "--"}</span><span><strong data-inspection-time>00:00.0</strong> / ${formatDuration(duration)}</span><span>轨迹：${trajectoryStatus(hasTrajectory, hasTrajectory ? "可用" : "缺失")} · 视频：${trajectoryStatus(hasVideo, hasVideo ? "可用" : "缺失")} · 电机：${trajectoryStatus(hasMotor, hasMotor ? "可用" : "缺失")}</span></div><input class="inspection-range" data-inspection-range type="range" min="0" max="${Math.max(frameCount - 1, 0)}" value="0" ${frameCount ? "" : "disabled"} /><div class="inspection-controls"><button class="primary-button" data-inspection-play>${icon("play")}播放</button><span>当前帧变化时，三维视图、视频窗口和波形游标同步更新。</span></div></section>
   </div>`;
 };
 
@@ -2346,10 +2346,6 @@ const bindInteractions = () => {
     }
     if (label) label.textContent = `${selected.label} · ${selected.serial}`;
   });
-  document.querySelectorAll("[data-inspection-step]").forEach((button) => button.addEventListener("click", () => {
-    const range = document.querySelector("[data-inspection-range]");
-    updateInspectionFrame(Number(range?.value || 0) + Number(button.dataset.inspectionStep || 0));
-  }));
   document.querySelector("[data-inspection-play]")?.addEventListener("click", () => {
     const video = document.querySelector("[data-inspection-video]");
     if (video) {
