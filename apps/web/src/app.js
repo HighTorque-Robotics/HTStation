@@ -22,7 +22,12 @@ const activeJobStatuses = new Set(["queued", "preparing", "running", "uploading"
 
 const initialView = window.location.hash.replace(/^#/, "");
 const initialCaptureJobId = initialView.startsWith("capture/") ? initialView.slice("capture/".length) : "";
-const initialTrajectoryId = initialView.startsWith("trajectory/") ? decodeURIComponent(initialView.slice("trajectory/".length)) : "";
+const initialTrajectoryDatasetId = initialView.startsWith("trajectory/dataset/") ? decodeURIComponent(initialView.slice("trajectory/dataset/".length)) : "";
+const initialTrajectoryId = initialView.startsWith("trajectory/episode/")
+  ? decodeURIComponent(initialView.slice("trajectory/episode/".length))
+  : initialView.startsWith("trajectory/") && !initialTrajectoryDatasetId
+    ? decodeURIComponent(initialView.slice("trajectory/".length))
+    : "";
 
 const state = {
   stations: [],
@@ -31,9 +36,10 @@ const state = {
   catalog: { collection: { tasks: [] } },
   system: { storage: null, resources: null },
   selectedStationId: sessionStorage.getItem("htstation.station") || "",
-  currentView: initialCaptureJobId ? "capture" : initialTrajectoryId ? "trajectory" : ["overview", "stations", "datasets", "collection", "catalog", "accounts"].includes(initialView) ? initialView : "overview",
+  currentView: initialCaptureJobId ? "capture" : (initialTrajectoryId || initialTrajectoryDatasetId || initialView === "trajectory") ? "trajectory" : ["overview", "stations", "datasets", "collection", "catalog", "accounts"].includes(initialView) ? initialView : "overview",
   captureJobId: initialCaptureJobId,
   trajectoryId: initialTrajectoryId,
+  trajectoryDatasetId: initialTrajectoryDatasetId,
   trajectoryInspection: null,
   trajectoryVideoIndex: 0,
   captureCamera: sessionStorage.getItem("htstation.captureCamera") || "wrist",
@@ -770,8 +776,12 @@ const renderTrajectoryPage = () => {
       if (!groups.has(key)) groups.set(key, { dataset, episodes: [] });
       groups.get(key).episodes.push(item);
     });
-    const groupedContent = [...groups.values()].map(({ dataset, episodes }) => `<section class="trajectory-dataset-group"><div class="trajectory-dataset-heading"><div><span class="eyebrow">DATASET</span><h2>${escapeHtml(dataset?.name || dataset?.id || "未命名数据集")}</h2><p>${escapeHtml(dataset?.taskName || "未指定任务")} · ${escapeHtml(dataset?.stationId || "未知工位")} · ${episodes.length} 条轨迹</p></div><span class="trajectory-group-source">${escapeHtml(dataset?.provider || "local")}</span></div><div class="trajectory-picker-list">${episodes.map((item) => `<button class="trajectory-picker-row" data-trajectory="${escapeHtml(item.id)}"><span>${icon("layers")}</span><span><strong>${escapeHtml(item.id)}</strong><small>${escapeHtml(item.task || item.taskName || dataset?.taskName || "未命名任务")} · ${item.frames || 0} 帧 · ${formatDuration(item.durationSeconds)} · ${trajectorySourceLabel(item)}</small></span>${icon("chevron")}</button>`).join("")}</div></section>`).join("");
-    return `<div class="trajectory-inspection-page trajectory-picker-page"><div class="page-heading"><div><span class="eyebrow">TRAJECTORY INSPECTION</span><h1>轨迹检查</h1><p>按数据集查看可检查的 Episode，并进入三维轨迹、相机视频和电机位置波形。</p></div></div><section class="trajectory-picker-summary"><div><small>数据集</small><strong>${groups.size}</strong></div><div><small>可检查轨迹</small><strong>${state.episodes.length}</strong></div><div><small>当前来源</small><strong>仿真 / 真实采集</strong></div></section>${groupedContent || `<section class="panel trajectory-picker-panel"><div class="table-empty"><span>${icon("layers")}</span><strong>暂无采集轨迹</strong><small>完成采集或上传数据集后，Episode 会显示在这里。</small></div></section>`}</div>`;
+    const selectedGroup = state.trajectoryDatasetId ? groups.get(state.trajectoryDatasetId) : null;
+    const datasetContent = [...groups.entries()].map(([datasetId, { dataset, episodes }]) => `<button class="trajectory-dataset-row" data-trajectory-dataset="${escapeHtml(datasetId)}"><span>${icon("database")}</span><span><strong>${escapeHtml(dataset?.name || datasetId || "未命名数据集")}</strong><small>${escapeHtml(dataset?.taskName || "未指定任务")} · ${escapeHtml(dataset?.stationId || "未知工位")} · ${episodes.length} 条轨迹</small></span><span class="trajectory-group-source">${escapeHtml(dataset?.provider || "local")}</span>${icon("chevron")}</button>`).join("");
+    const episodeContent = selectedGroup ? `<section class="trajectory-dataset-group"><div class="trajectory-dataset-heading"><div><span class="eyebrow">DATASET</span><h2>${escapeHtml(selectedGroup.dataset?.name || state.trajectoryDatasetId)}</h2><p>${escapeHtml(selectedGroup.dataset?.taskName || "未指定任务")} · ${escapeHtml(selectedGroup.dataset?.stationId || "未知工位")} · ${selectedGroup.episodes.length} 条轨迹</p></div><span class="trajectory-group-source">${escapeHtml(selectedGroup.dataset?.provider || "local")}</span></div><div class="trajectory-picker-list">${selectedGroup.episodes.map((item) => `<button class="trajectory-picker-row" data-trajectory="${escapeHtml(item.id)}"><span>${icon("layers")}</span><span><strong>${escapeHtml(item.id)}</strong><small>${escapeHtml(item.task || item.taskName || selectedGroup.dataset?.taskName || "未命名任务")} · ${item.frames || 0} 帧 · ${formatDuration(item.durationSeconds)} · ${trajectorySourceLabel(item)}</small></span>${icon("chevron")}</button>`).join("")}</div></section>` : datasetContent;
+    const title = selectedGroup ? "选择轨迹" : "选择数据集";
+    const back = selectedGroup ? `<button class="ghost-button" data-trajectory-picker-back>${icon("chevron")}返回数据集</button>` : "";
+    return `<div class="trajectory-inspection-page trajectory-picker-page"><div class="page-heading"><div><span class="eyebrow">TRAJECTORY INSPECTION</span><h1>${title}</h1><p>${selectedGroup ? "选择一个 Episode 进入轨迹回放。" : "先选择数据集，再查看其中的 Episode。"}</p></div>${back}</div>${selectedGroup ? "" : `<section class="trajectory-picker-summary"><div><small>数据集</small><strong>${groups.size}</strong></div><div><small>可检查轨迹</small><strong>${state.episodes.length}</strong></div><div><small>当前来源</small><strong>仿真 / 真实采集</strong></div></section>`}<div class="trajectory-picker-scroll">${episodeContent || `<section class="panel trajectory-picker-panel"><div class="table-empty"><span>${icon("layers")}</span><strong>暂无采集轨迹</strong><small>完成采集或上传数据集后，Episode 会显示在这里。</small></div></section>`}</div></div>`;
   }
   const job = state.jobs.find((item) => item.id === episode.jobId);
   const dataset = state.datasets.find((item) => item.id === episode.datasetId);
@@ -785,7 +795,6 @@ const renderTrajectoryPage = () => {
   const duration = Number(episode.durationSeconds) || 0;
   const hasTrajectory = Boolean(episode.artifacts?.trajectoryPath || episode.artifacts?.hdf5Path || episode.artifacts?.format === "lerobot-v3");
   const hasVideo = videoFiles.length > 0 || Boolean((episode.artifacts?.videos || []).length || episode.artifacts?.videoPath);
-  const hasMotor = Boolean(episode.artifacts?.motor || episode.artifacts?.motorPath);
   return `<div class="trajectory-inspection-page" data-trajectory-page="${escapeHtml(episode.id)}">
     <div class="page-heading"><div><span class="eyebrow">TRAJECTORY INSPECTION</span><h1>${escapeHtml(episode.id)}</h1><p>${escapeHtml(dataset?.name || episode.datasetId || "未命名数据集")} · ${escapeHtml(episode.taskName || episode.task || "未命名任务")} · ${escapeHtml(episode.stationId || "未知工位")} · ${trajectorySourceLabel(episode)}</p></div><button class="ghost-button" data-trajectory-back>${icon("chevron")}返回轨迹检查</button></div>
     <section class="trajectory-summary-bar"><div><small>Episode</small><strong>${escapeHtml(String(episode.sequence ?? "--"))}</strong></div><div><small>数据来源</small><strong>${trajectorySourceLabel(episode)}</strong></div><div><small>帧数</small><strong data-inspection-frame-count>${frameCount || "--"}</strong></div><div><small>时长</small><strong>${formatDuration(duration)}</strong></div><div><small>采集帧率</small><strong>${frameCount && duration ? `${(frameCount / duration).toFixed(1)} FPS` : "--"}</strong></div><div><small>相机</small><strong>${videoFiles.length} 路</strong></div></section>
@@ -793,10 +802,10 @@ const renderTrajectoryPage = () => {
       <section class="panel inspection-plot-panel"><div class="panel-heading"><div><span>三维轨迹</span><small>与底部时间轴联动</small></div>${trajectoryStatus(hasTrajectory, hasTrajectory ? "轨迹数据已登记" : "三维轨迹未扫描")}</div><div class="inspection-3d-stage" data-inspection-viewer><div class="capture-camera-empty">${icon("activity")}<strong>${hasTrajectory ? "正在加载三维轨迹" : "三维轨迹数据不可用"}</strong><small>${hasTrajectory ? "当前帧位置将随时间轴更新" : "不影响其他数据区域继续展示"}</small></div></div></section>
       <div class="trajectory-side-column">
         <section class="panel inspection-video-panel"><div class="panel-heading"><div><span>相机图像 / 视频</span><small data-inspection-video-label>${selectedVideo ? `${escapeHtml(selectedVideo.label)} · ${escapeHtml(selectedVideo.serial)}` : "没有可用视频"}</small></div><div class="inspection-video-actions">${videoEntries.length > 1 ? `<button class="ghost-button" data-video-switch>切换视频</button>` : ""}${trajectoryStatus(hasVideo, hasVideo ? `${videoEntries.length} 路视频` : "视频未找到")}</div></div><div class="inspection-camera-grid">${selectedVideo?.file ? `<video class="inspection-video" data-inspection-video controls playsinline muted preload="auto" src="${datasetFileUrl(episode.datasetId, selectedVideo.file.path)}"></video>` : `<div class="inspection-video-empty large">${icon("monitor")}<strong>视频未找到</strong><span>数据集清单中没有对应 Episode 视频</span></div>`}</div></section>
-        <section class="panel inspection-wave-panel"><div class="panel-heading"><div><span>电机位置波形</span><small>Expected / Actual · 仅展示证据</small></div><span data-inspection-wave-status>${trajectoryStatus(hasMotor, hasMotor ? "电机数据已登记" : "正在扫描电机数据")}</span></div><div class="inspection-wave-grid">${Array.from({ length: 6 }, (_, index) => `<div class="inspection-wave-card"><div><strong>Joint ${index + 1}</strong><small><span class="wave-key expected"></span>Expected <span class="wave-key actual"></span>Actual</small></div><div class="inspection-wave-plot" data-wave-index="${index}"><div class="inspection-wave-empty">${icon("activity")}<span>正在扫描</span></div></div></div>`).join("")}</div></section>
+        <section class="panel inspection-quality-panel"><div class="panel-heading"><div><span>数据完整性</span><small>采集数据检查简报</small></div><span class="status-chip ok">检查</span></div><div class="inspection-quality-grid" data-inspection-quality><div class="inspection-quality-empty">正在计算数据完整性</div></div></section>
       </div>
     </div>
-    <section class="panel inspection-timeline-panel"><div class="inspection-timeline-meta"><span><strong data-inspection-frame>第 0 帧</strong> / ${frameCount || "--"}</span><span><strong data-inspection-time>00:00.0</strong> / ${formatDuration(duration)}</span><span>轨迹：${trajectoryStatus(hasTrajectory, hasTrajectory ? "可用" : "缺失")} · 视频：${trajectoryStatus(hasVideo, hasVideo ? "可用" : "缺失")} · 电机：${trajectoryStatus(hasMotor, hasMotor ? "可用" : "缺失")}</span></div><input class="inspection-range" data-inspection-range type="range" min="0" max="${Math.max(frameCount - 1, 0)}" value="0" ${frameCount ? "" : "disabled"} /><div class="inspection-controls"><button class="primary-button" data-inspection-play>${icon("play")}播放</button><span>当前帧变化时，三维视图、视频窗口和波形游标同步更新。</span></div></section>
+    <section class="panel inspection-timeline-panel"><div class="inspection-timeline-meta"><span><strong data-inspection-frame>第 0 帧</strong> / ${frameCount || "--"}</span><span><strong data-inspection-time>00:00.0</strong> / ${formatDuration(duration)}</span><span>轨迹：${trajectoryStatus(hasTrajectory, hasTrajectory ? "可用" : "缺失")} · 视频：${trajectoryStatus(hasVideo, hasVideo ? "可用" : "缺失")}</span></div><input class="inspection-range" data-inspection-range type="range" min="0" max="${Math.max(frameCount - 1, 0)}" value="0" ${frameCount ? "" : "disabled"} /><div class="inspection-controls"><button class="primary-button" data-inspection-play>${icon("play")}播放</button><span>当前帧变化时，三维视图和视频窗口同步更新。</span></div></section>
   </div>`;
 };
 
@@ -965,36 +974,27 @@ const startTrajectoryVideoSync = (video) => {
     : window.requestAnimationFrame(() => syncTrajectoryToVideo(video));
 };
 
-const renderInspectionWave = (expected = [], actual = [], jointIndex = 0) => {
-  const series = (values) => values.map((row) => Number(row?.[jointIndex])).filter(Number.isFinite);
-  const expectedValues = series(expected);
-  const actualValues = series(actual);
-  const all = [...expectedValues, ...actualValues];
-  if (!all.length) return `<div class="inspection-wave-empty">${icon("activity")}<span>波形数据不可用</span></div>`;
-  const width = 260;
-  const height = 72;
-  const min = Math.min(...all);
-  const max = Math.max(...all);
-  const range = max - min || 1;
-  const line = (values, color) => {
-    if (values.length < 2) return "";
-    const points = values.map((value, index) => `${(index / (values.length - 1)) * width},${height - ((value - min) / range) * (height - 6) - 3}`).join(" ");
-    return `<polyline fill="none" stroke="${color}" stroke-width="1.6" points="${points}" />`;
-  };
-  return `<svg class="inspection-wave-svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" aria-label="Joint ${jointIndex + 1} Expected Actual 波形"><path d="M0 ${height - 1}H${width}" stroke="rgba(255,255,255,.12)" /><path d="M0 ${height / 2}H${width}" stroke="rgba(255,255,255,.06)" />${line(expectedValues, "#6da8ff")}${line(actualValues, "#e58a5d")}</svg>`;
+const renderInspectionQuality = (quality = {}, expectedFrames = 0, actualFrames = 0) => {
+  if (!quality || (!expectedFrames && !actualFrames)) return `<div class="inspection-quality-empty">暂无足够的 Expected / Actual 数据，无法计算质检摘要</div>`;
+  const actualReady = expectedFrames > 0 && actualFrames > 0;
+  const invalid = Number(quality.invalidValueCount || 0);
+  const status = quality.status || (actualReady ? (invalid === 0 ? "ok" : "invalid") : "missing_actual");
+  const healthy = status === "ok" || status === "not_applicable" || Boolean(quality.dataComplete && !actualReady);
+  const item = (label, value, detail, ok = true) => `<div class="inspection-quality-item ${ok ? "ok" : "warn"}"><small>${label}</small><strong>${value}</strong><span>${detail}</span></div>`;
+  const [value, detail] = status === "not_applicable"
+    ? ["轨迹完整", `${expectedFrames} 帧目标动作；仿真未提供独立 Actual`]
+    : status === "ok"
+      ? ["检查通过", `${quality.alignedFrames || Math.min(expectedFrames, actualFrames)} 帧 Expected / Actual 完整对齐`]
+      : status === "invalid"
+        ? ["需要检查", invalid ? `${invalid} 个无效值或帧数不一致` : "Expected / Actual 数据未完整对齐"]
+        : ["需要检查", "缺少可用于完整性核对的 Actual 状态数据"];
+  return item("数据完整性", value, detail, healthy) + `<span class="inspection-quality-summary ${healthy ? "ok" : "warn"}">${healthy ? "数据完整性正常" : "数据完整性需要检查"}</span>`;
 };
 
 const applyInspectionData = (inspection) => {
   state.trajectoryInspection = inspection;
-  document.querySelectorAll("[data-wave-index]").forEach((plot) => {
-    plot.innerHTML = renderInspectionWave(inspection?.expected, inspection?.actual, Number(plot.dataset.waveIndex));
-  });
-  const status = document.querySelector("[data-inspection-wave-status]");
-  if (status) {
-    const expectedReady = Boolean(inspection?.expected?.length);
-    const actualReady = Boolean(inspection?.actual?.length);
-    status.innerHTML = trajectoryStatus(expectedReady, actualReady ? "Expected / Actual 已加载" : expectedReady ? "Expected 已加载 · Actual 缺失" : (inspection?.reason || "电机反馈数据不可用"));
-  }
+  const quality = document.querySelector("[data-inspection-quality]");
+  if (quality) quality.innerHTML = renderInspectionQuality(inspection?.quality, inspection?.expectedFrames || 0, inspection?.actualFrames || 0);
 };
 
 const startTrajectoryRuntime = async () => {
@@ -2314,16 +2314,32 @@ const bindInteractions = () => {
     });
   });
 
-  document.querySelectorAll("[data-trajectory]").forEach((button) => button.addEventListener("click", () => {
-    state.trajectoryId = button.dataset.trajectory;
-    state.currentView = "trajectory";
-    window.history.replaceState(null, "", `#trajectory/${encodeURIComponent(state.trajectoryId)}`);
-    renderAndBind();
-  }));
-  document.querySelector("[data-trajectory-back]")?.addEventListener("click", () => {
+  document.querySelectorAll("[data-trajectory-dataset]").forEach((button) => button.addEventListener("click", () => {
+    state.trajectoryDatasetId = button.dataset.trajectoryDataset;
     state.trajectoryId = "";
     state.currentView = "trajectory";
+    window.history.replaceState(null, "", `#trajectory/dataset/${encodeURIComponent(state.trajectoryDatasetId)}`);
+    renderAndBind();
+  }));
+  document.querySelectorAll("[data-trajectory]").forEach((button) => button.addEventListener("click", () => {
+    state.trajectoryId = button.dataset.trajectory;
+    state.trajectoryDatasetId = state.episodes.find((item) => item.id === state.trajectoryId)?.datasetId || state.trajectoryDatasetId;
+    state.currentView = "trajectory";
+    window.history.replaceState(null, "", `#trajectory/episode/${encodeURIComponent(state.trajectoryId)}`);
+    renderAndBind();
+  }));
+  document.querySelector("[data-trajectory-picker-back]")?.addEventListener("click", () => {
+    state.trajectoryDatasetId = "";
+    state.trajectoryId = "";
     window.history.replaceState(null, "", "#trajectory");
+    renderAndBind();
+  });
+  document.querySelector("[data-trajectory-back]")?.addEventListener("click", () => {
+    const datasetId = state.trajectoryDatasetId || state.episodes.find((item) => item.id === state.trajectoryId)?.datasetId || "";
+    state.trajectoryId = "";
+    state.trajectoryDatasetId = datasetId;
+    state.currentView = "trajectory";
+    window.history.replaceState(null, "", datasetId ? `#trajectory/dataset/${encodeURIComponent(datasetId)}` : "#trajectory");
     renderAndBind();
   });
   document.querySelector("[data-inspection-range]")?.addEventListener("input", (event) => updateInspectionFrame(event.currentTarget.value));
@@ -2416,6 +2432,10 @@ const bindInteractions = () => {
       if (["overview", "collection", "stations", "datasets", "trajectory", "catalog", "accounts"].includes(view)) {
         event.preventDefault();
         state.currentView = view;
+        if (view === "trajectory") {
+          state.trajectoryId = "";
+          state.trajectoryDatasetId = "";
+        }
         if (state.captureJobId && state.jobs.find((job) => job.id === state.captureJobId)?.runtime?.phase === "recording") showToast("当前 Episode 仍在录制，离开页面不会中断采集");
         if (view === "stations" && !state.stationDetailId) {
           state.stationDetailId = state.selectedStationId || state.stations[0]?.id || "";

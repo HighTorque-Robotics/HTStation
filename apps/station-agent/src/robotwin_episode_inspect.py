@@ -7,6 +7,43 @@ import h5py
 import numpy as np
 
 
+def quality(expected, actual):
+    if expected is None or actual is None:
+        return {
+            "status": "not_applicable" if expected is not None else "unavailable",
+            "dataComplete": expected is not None and expected.shape[0] > 0,
+            "frameCountMatch": False,
+            "frameIndexGapCount": 0,
+            "invalidValueCount": 0,
+            "alignedFrames": 0,
+            "dimension": 0,
+            "mae": None,
+            "rmse": None,
+            "maxError": None,
+        }
+    left = np.asarray(expected[()]).reshape(expected.shape[0], -1)
+    right = np.asarray(actual[()]).reshape(actual.shape[0], -1)
+    invalid = int((~np.isfinite(left)).sum() + (~np.isfinite(right)).sum())
+    rows = min(left.shape[0], right.shape[0])
+    width = min(left.shape[1], right.shape[1]) if rows else 0
+    if not rows or not width:
+        return {"status": "invalid", "dataComplete": False, "frameCountMatch": left.shape[0] == right.shape[0], "frameIndexGapCount": 0, "invalidValueCount": invalid, "alignedFrames": rows, "dimension": max(left.shape[1], right.shape[1]), "mae": None, "rmse": None, "maxError": None}
+    delta = np.abs(left[:rows, :width] - right[:rows, :width])
+    delta = delta[np.isfinite(delta)]
+    return {
+        "status": "ok" if invalid == 0 and left.shape[0] == right.shape[0] else "invalid",
+        "dataComplete": invalid == 0 and left.shape[0] == right.shape[0],
+        "frameCountMatch": left.shape[0] == right.shape[0],
+        "frameIndexGapCount": 0,
+        "invalidValueCount": invalid,
+        "alignedFrames": rows,
+        "dimension": max(left.shape[1], right.shape[1]),
+        "mae": float(delta.mean()) if delta.size else None,
+        "rmse": float(np.sqrt(np.mean(delta * delta))) if delta.size else None,
+        "maxError": float(delta.max()) if delta.size else None,
+    }
+
+
 def find_dataset(handle, names):
     candidates = []
 
@@ -46,6 +83,7 @@ def main():
             "actual": compact(actual, width=32) if actual is not None else [],
             "expectedFrames": int(expected.shape[0]) if expected is not None else 0,
             "actualFrames": int(actual.shape[0]) if actual is not None else 0,
+            "quality": quality(expected, actual),
         }
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 
