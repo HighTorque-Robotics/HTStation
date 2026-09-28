@@ -87,6 +87,7 @@ const state = {
 let refreshTimer;
 let agentStatusTimer = null;
 let agentStatusRequestId = 0;
+let lastRenderedView = null;
 
 const accountInitials = (user) => {
   if (!user) return "--";
@@ -1359,14 +1360,14 @@ const renderApp = () => {
             <div class="page-heading-actions"><button class="secondary-button" id="create-lerobot-task" ${canOperate && state.boundStationId ? "" : "disabled title=\"需要在已绑定 Agent 的本机工位创建\""}>${icon("radio")}单臂手动示教</button><button class="secondary-button" id="create-lerobot-teleop-task" ${canOperate && state.boundStationId ? "" : "disabled title=\"需要在已绑定 Agent 的本机工位创建\""}>${icon("radio")}主从摇操采集</button><button class="primary-button" id="create-task" ${canOperate ? "" : "disabled title=\"只读账户不能创建任务\""}>${icon("plus")}新建仿真采集</button></div>
           </div>
 
-          <div class="content-grid">
-          <section class="panel task-panel" id="active-task-panel">${renderActiveTasks(state.jobs.filter((job) => activeJobStatuses.has(job.status)))}</section>
+          <div class="content-grid collection-content-grid">
+          <section class="panel task-panel collection-task-panel" id="active-task-panel">${renderActiveTasks(state.jobs.filter((job) => activeJobStatuses.has(job.status)))}</section>
 
-            <section class="panel health-panel">
+            <section class="panel health-panel collection-station-health">
               <div class="panel-heading"><div><span>工位运行状态</span></div><button class="icon-button" id="open-stations">${icon("grid")}</button></div>
               <div class="health-list">${renderStationHealth()}</div>
             </section>
-            ${selectedStation?.hardwareSummary ? `<section class="panel health-panel"><div class="panel-heading"><div><span>当前工位硬件</span><small>${escapeHtml(selectedStation.name || selectedStation.id)}</small></div></div><div class="station-hardware-inline"><div><small>机械臂</small><strong>${selectedStation.hardwareSummary.connectedArmCount || 0} 台 · ${hardwareStatusLabel(selectedStation.hardwareSummary.armConnectionStatus)}</strong></div><div><small>相机</small><strong>${selectedStation.hardwareSummary.readyCameraCount || 0}/${selectedStation.hardwareSummary.cameraCount || 0} 台就绪</strong></div></div></section>` : ""}
+            ${selectedStation?.hardwareSummary ? `<section class="panel health-panel collection-hardware-panel"><div class="panel-heading"><div><span>当前工位硬件</span><small>${escapeHtml(selectedStation.name || selectedStation.id)}</small></div></div><div class="station-hardware-inline"><div><small>机械臂</small><strong>${selectedStation.hardwareSummary.connectedArmCount || 0} 台 · ${hardwareStatusLabel(selectedStation.hardwareSummary.armConnectionStatus)}</strong></div><div><small>相机</small><strong>${selectedStation.hardwareSummary.readyCameraCount || 0}/${selectedStation.hardwareSummary.cameraCount || 0} 台就绪</strong></div></div></section>` : ""}
           </div>
 
           <section class="panel trajectory-panel">
@@ -1644,12 +1645,28 @@ const restoreTrainingScrollPositions = (positions) => {
 
 const renderAndBind = () => {
   const trainingScrollPositions = captureTrainingScrollPositions();
+  const viewChanged = lastRenderedView !== null && lastRenderedView !== state.currentView;
   cleanupCaptureRuntime();
   cleanupTrajectoryRuntime();
-  renderApp();
-  applyCurrentView();
-  bindInteractions();
-  restoreTrainingScrollPositions(trainingScrollPositions);
+  const renderView = () => {
+    renderApp();
+    applyCurrentView();
+    if (viewChanged && typeof document.startViewTransition !== "function") {
+      document.querySelector("#page-content")?.classList.add("page-view-enter");
+    }
+    bindInteractions();
+    restoreTrainingScrollPositions(trainingScrollPositions);
+  };
+  if (viewChanged && typeof document.startViewTransition === "function") {
+    try {
+      document.startViewTransition(renderView);
+    } catch {
+      renderView();
+    }
+  } else {
+    renderView();
+  }
+  lastRenderedView = state.currentView;
   if (state.currentView === "capture") void startCaptureRuntime();
   if (state.currentView === "trajectory") void startTrajectoryRuntime();
   if (state.currentUser) stopAgentStatusPolling();
