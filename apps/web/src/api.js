@@ -87,8 +87,17 @@ export const api = {
   getStations: () => request("/stations"),
   scanHardware: (stationId, body = {}) => request(`/stations/${encodeURIComponent(stationId)}/hardware-discovery`, json("POST", body)),
   getCatalog: () => request("/catalog/robotwin"),
+  getLerobotPolicies: () => request("/policies/lerobot"),
+  getTrainingJobs: (params = {}) => {
+    const query = new URLSearchParams(params).toString();
+    return request(`/training${query ? `?${query}` : ""}`);
+  },
+  getTrainingJob: (jobId) => request(`/training/${encodeURIComponent(jobId)}`),
+  getTrainingEvents: (jobId) => request(`/training/${encodeURIComponent(jobId)}/events`),
+  createTraining: (body) => request("/training", json("POST", body)),
   updateCatalog: (body) => request("/catalog/robotwin", json("PUT", body)),
   getJobs: () => request("/jobs"),
+  getJob: (jobId) => request(`/jobs/${encodeURIComponent(jobId)}`),
   getDatasets: (params = {}) => {
     const query = new URLSearchParams(params).toString();
     return request(`/datasets${query ? `?${query}` : ""}`);
@@ -99,6 +108,12 @@ export const api = {
   },
   getEpisodeInspection: (episodeId) => request(`/episodes/${encodeURIComponent(episodeId)}/inspection`),
   deleteDataset: (datasetId) => request(`/datasets/${encodeURIComponent(datasetId)}`, { method: "DELETE" }),
+  inspectDatasetForPolicy: (datasetId, strategy, { fps = null } = {}) => {
+    const params = new URLSearchParams({ strategy });
+    if (fps !== null && fps !== undefined && fps !== "") params.set("fps", String(fps));
+    return request(`/datasets/${encodeURIComponent(datasetId)}/conversion-preflight?${params}`);
+  },
+  createDatasetConversion: (datasetId, body) => request(`/datasets/${encodeURIComponent(datasetId)}/conversions`, json("POST", body)),
   deleteEpisode: (episodeId) => request(`/episodes/${encodeURIComponent(episodeId)}`, { method: "DELETE" }),
   getDatasetFiles: (datasetId, params = {}) => {
     const query = new URLSearchParams(params).toString();

@@ -1,4 +1,5 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { createAppServer } from "./app.mjs";
@@ -15,6 +16,23 @@ const moduleRoot = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(moduleRoot, "../../..");
 const defaultDataRoot = join(repositoryRoot, "HTStationData");
 
+const loadDotEnv = (filePath) => {
+  if (!existsSync(filePath)) return;
+  for (const rawLine of readFileSync(filePath, "utf8").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const separator = line.indexOf("=");
+    if (separator <= 0) continue;
+    const key = line.slice(0, separator).trim();
+    let value = line.slice(separator + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+    if (process.env[key] === undefined) process.env[key] = value;
+  }
+};
+
+// 本地开发和直接运行 server.mjs 时也读取仓库根目录配置；显式环境变量优先。
+loadDotEnv(join(repositoryRoot, ".env"));
+
 export const createHTStation = async ({
   root = join(repositoryRoot, "apps", "web"),
   dataFile = null,
@@ -28,6 +46,8 @@ export const createHTStation = async ({
   minFreeBytes = process.env.HTSTATION_STORAGE_MIN_FREE_BYTES || 0,
   lifecycleIntervalMs = Number(process.env.HTSTATION_LIFECYCLE_INTERVAL_MS || 6 * 60 * 60 * 1000),
   storageBackend = process.env.HTSTATION_STORAGE_BACKEND || "local",
+  robotwinPython = process.env.HTSTATION_ROBOTWIN_PYTHON || process.env.PYTHON || "python3",
+  lerobotPython = process.env.HTSTATION_LEROBOT_PYTHON || process.env.HTSTATION_ROBOTWIN_PYTHON || process.env.PYTHON || "python3",
   s3 = {},
 } = {}) => {
   const resolvedDataFile = dataFile || process.env.HTSTATION_STATE_FILE || join(dataRoot, "state.json");
@@ -61,6 +81,8 @@ export const createHTStation = async ({
     uploadTtlMs: Number(process.env.HTSTATION_UPLOAD_TTL_MS || 72 * 60 * 60 * 1000),
     recycleTtlMs: Number(process.env.HTSTATION_RECYCLE_TTL_MS || 30 * 24 * 60 * 60 * 1000),
     storageBackend,
+    robotwinPython,
+    lerobotPython,
     s3: {
       ...s3,
       bucket: s3.bucket || process.env.HTSTATION_S3_BUCKET,
@@ -79,6 +101,9 @@ export const createHTStation = async ({
     storage,
     estimatedEpisodeBytes: Number(process.env.HTSTATION_ESTIMATED_EPISODE_BYTES || 0),
     executionMode,
+    dataRoot,
+    lerobotPython: process.env.HTSTATION_LEROBOT_PYTHON || null,
+    lerobotRoot: process.env.HTSTATION_LEROBOT_ROOT || null,
   });
   const lifecycleTimer = lifecycleIntervalMs > 0
     ? setInterval(() => storage.cleanupExpired().catch(() => undefined), lifecycleIntervalMs)

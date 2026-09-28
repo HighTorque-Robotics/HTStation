@@ -1,0 +1,2 @@
+# RoboTwin HDF5 inspection and LeRobot v0.6.1 conversion
+h5py>=3.10

@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { access, mkdir } from "node:fs/promises";
+import { join, resolve, sep } from "node:path";
 import { invariant } from "./errors.mjs";
 import { createAgentToken, hashAgentToken } from "./auth-service.mjs";
+import { getPolicy, listPolicies } from "./policy-catalog.mjs";
 
 export const activeJobStatuses = new Set(["queued", "preparing", "running", "uploading", "stopping"]);
 const stoppableJobStatuses = new Set(["queued", "preparing", "running", "stopping"]);
@@ -22,6 +26,7 @@ const isoNow = () => new Date().toISOString();
 const createId = (prefix) => `${prefix}-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 6).toUpperCase()}`;
 const isPlainObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 const nonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
+const isPathWithin = (path, root) => path === root || path.startsWith(`${root}${sep}`);
 const isoOrNow = (value) => nonEmptyString(value) && !Number.isNaN(Date.parse(value)) ? new Date(value).toISOString() : isoNow();
 const normalizeHardwareHealth = (value) => {
   if (!isPlainObject(value)) return {};
@@ -103,6 +108,41 @@ const requesterName = (draft, requestedBy, requestedByName) => (
     ? requestedByName.trim()
     : draft.users?.find((user) => user.username === requestedBy)?.displayName || null
 );
+
+const dataKindLabel = {
+  real: "真机采集",
+  simulation: "仿真采集",
+  converted: "转换数据",
+  uploaded: "上传数据",
+};
+
+const datasetKind = (dataset, jobsById, datasetsById, seen = new Set()) => {
+  if (!dataset) return "uploaded";
+  if (dataset.sourceDatasetId || dataset.storage?.class === "derived" || dataset.conversionId || dataset.manifest?.conversion?.sourceDatasetId) return "converted";
+  const job = dataset.jobId ? jobsById.get(dataset.jobId) : null;
+  if (job?.kind === "robotwin.collection" || dataset.provider === "robotwin") return "simulation";
+  if (job?.kind === "lerobot.collection" || dataset.provider === "lerobot") return "real";
+  if (dataset.format === "lerobot-v3") return "real";
+  if (dataset.provider === "local" && dataset.format !== "lerobot-v3") return "simulation";
+  if (dataset.sourceDatasetId && !seen.has(dataset.sourceDatasetId)) return datasetKind(datasetsById.get(dataset.sourceDatasetId), jobsById, datasetsById, new Set([...seen, dataset.id]));
+  return "uploaded";
+};
+
+const decorateDataset = (dataset, jobsById, datasetsById) => {
+  const kind = datasetKind(dataset, jobsById, datasetsById);
+  const sourceDatasetId = dataset.sourceDatasetId || dataset.manifest?.conversion?.sourceDatasetId || null;
+  const source = sourceDatasetId ? datasetsById.get(sourceDatasetId) : null;
+  return {
+    ...dataset,
+    dataKind: kind,
+    dataKindLabel: dataKindLabel[kind],
+    sourceDatasetId,
+    sourceDatasetName: source?.name || null,
+    sourceDataKind: source ? datasetKind(source, jobsById, datasetsById) : null,
+    sourceDataKindLabel: source ? dataKindLabel[datasetKind(source, jobsById, datasetsById)] : null,
+    conversionPolicy: dataset.strategy || dataset.manifest?.conversion?.strategy || null,
+  };
+};
 
 const publicStation = (station, { includeHardware = false } = {}) => {
   const { agentTokenHash, hardwareFingerprintHash, hardwareSnapshot, hardwareSummary, ...safeStation } = station;
@@ -214,7 +254,7 @@ const setJobStatus = (job, status) => {
 };
 
 export class JobService {
-  constructor({ store, adapter, catalog, systemInfo, storage = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000 }) {
+  constructor({ store, adapter, catalog, systemInfo, storage = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData"), lerobotPython = null, lerobotRoot = null }) {
     this.store = store;
     this.adapter = adapter;
     this.catalog = catalog;
@@ -223,10 +263,15 @@ export class JobService {
     this.estimatedEpisodeBytes = Number.isSafeInteger(Number(estimatedEpisodeBytes)) ? Number(estimatedEpisodeBytes) : 0;
     this.executionMode = executionMode;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
+    this.dataRoot = resolve(dataRoot);
+    this.trainingRoot = join(this.dataRoot, "training-runs");
+    this.lerobotPython = lerobotPython;
+    this.lerobotRoot = lerobotRoot;
+    this.trainingRuntimes = new Map();
   }
 
   async recoverInterruptedJobs() {
-    return this.store.transaction((draft) => {
+    const recovered = await this.store.transaction((draft) => {
       const recovered = [];
       draft.jobs.forEach((job) => {
         // 尚未被 Agent 领取的 queued 任务可以在服务重启后继续排队。
@@ -245,6 +290,11 @@ export class JobService {
       });
       return recovered;
     });
+    if (this.lerobotPython) {
+      const queuedTrainingJobs = this.store.snapshot().jobs.filter((job) => job.kind === "model.training" && job.status === "queued");
+      for (const job of queuedTrainingJobs) void this.#runModelTraining(job);
+    }
+    return recovered;
   }
 
   getHealth() {
@@ -260,6 +310,10 @@ export class JobService {
 
   getCatalog() {
     return structuredClone(this.store.snapshot().catalog || this.catalog);
+  }
+
+  getPolicyCatalog() {
+    return { version: "lerobot-0.6.1", policies: listPolicies() };
   }
 
   async updateCatalog(input, updatedBy = "admin") {
@@ -439,6 +493,15 @@ export class JobService {
     return jobs.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   }
 
+  listTrainingJobs(filters = {}) {
+    return this.listJobs({ ...filters, kind: "model.training" });
+  }
+
+  listJobEvents(jobId) {
+    this.getJob(jobId);
+    return this.store.snapshot().events.filter((event) => event.jobId === jobId).sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+  }
+
   getJob(jobId) {
     const job = this.store.snapshot().jobs.find((item) => item.id === jobId);
     invariant(job, 404, "JOB_NOT_FOUND", `任务 ${jobId} 不存在`);
@@ -446,7 +509,10 @@ export class JobService {
   }
 
   listDatasets(filters = {}) {
-    let datasets = this.store.snapshot().datasets;
+    const snapshot = this.store.snapshot();
+    const jobsById = new Map((snapshot.jobs || []).map((job) => [job.id, job]));
+    const datasetsById = new Map((snapshot.datasets || []).map((dataset) => [dataset.id, dataset]));
+    let datasets = snapshot.datasets.map((dataset) => decorateDataset(dataset, jobsById, datasetsById));
     if (filters.stationId) datasets = datasets.filter((dataset) => dataset.stationId === filters.stationId);
     if (filters.status) datasets = datasets.filter((dataset) => dataset.status === filters.status);
     if (filters.q) {
@@ -470,7 +536,24 @@ export class JobService {
   }
 
   listEpisodes(filters = {}) {
-    let episodes = this.store.snapshot().episodes;
+    const snapshot = this.store.snapshot();
+    const jobsById = new Map((snapshot.jobs || []).map((job) => [job.id, job]));
+    const datasetsById = new Map((snapshot.datasets || []).map((dataset) => [dataset.id, dataset]));
+    let episodes = snapshot.episodes.map((episode) => {
+      const dataset = datasetsById.get(episode.datasetId);
+      const decorated = decorateDataset(dataset, jobsById, datasetsById);
+      return {
+        ...episode,
+        datasetName: dataset?.name || null,
+        dataKind: decorated.dataKind,
+        dataKindLabel: decorated.dataKindLabel,
+        sourceDatasetId: decorated.sourceDatasetId || null,
+        sourceDatasetName: decorated.sourceDatasetName,
+        sourceDataKind: decorated.sourceDataKind,
+        sourceDataKindLabel: decorated.sourceDataKindLabel,
+        conversionPolicy: decorated.conversionPolicy,
+      };
+    });
     if (filters.datasetId) episodes = episodes.filter((episode) => episode.datasetId === filters.datasetId);
     if (filters.jobId) episodes = episodes.filter((episode) => episode.jobId === filters.jobId);
     if (filters.stationId) episodes = episodes.filter((episode) => episode.stationId === filters.stationId);
@@ -776,6 +859,239 @@ export class JobService {
     return job;
   }
 
+  async inspectDatasetForPolicy(datasetId, policyId, options = {}) {
+    return this.storage.inspectDatasetForPolicy(datasetId, policyId, options);
+  }
+
+  async createDatasetConversion(input, requestedBy = "operator", requestedByName = null) {
+    invariant(isPlainObject(input), 400, "INVALID_BODY", "数据转换请求必须是 JSON 对象");
+    invariant(nonEmptyString(input.datasetId), 400, "DATASET_REQUIRED", "必须选择源数据集");
+    invariant(nonEmptyString(input.strategy), 400, "POLICY_REQUIRED", "必须选择训练策略");
+    const policy = getPolicy(input.strategy);
+    invariant(policy, 400, "POLICY_NOT_SUPPORTED", `当前版本未登记策略：${input.strategy}`);
+    const fps = input.fps === undefined || input.fps === null || input.fps === "" ? null : Number(input.fps);
+    invariant(fps === null || (Number.isInteger(fps) && fps > 0 && fps <= 240), 400, "INVALID_FPS", "fps 必须是 1 到 240 之间的整数");
+    const preflight = await this.storage.inspectDatasetForPolicy(input.datasetId.trim(), policy.id, { fps });
+    invariant(preflight.status === "compatible", 422, preflight.code || "DATASET_NOT_CONVERTIBLE", preflight.message, {
+      sourceDatasetId: input.datasetId,
+      strategy: policy.id,
+      missing: preflight.missing,
+      warnings: preflight.warnings,
+    });
+    const createdAt = isoNow();
+    const effectiveFps = preflight.fps || fps;
+    const jobId = createId("CON");
+    const conversionId = jobId;
+    const outputDatasetId = createId("DS");
+    const job = await this.store.transaction((draft) => {
+      const source = draft.datasets.find((item) => item.id === input.datasetId);
+      invariant(source, 404, "DATASET_NOT_FOUND", `数据集 ${input.datasetId} 不存在`);
+      invariant(source.status === "ready", 409, "DATASET_NOT_READY", "只有已就绪数据集可以转换");
+      const nextJob = {
+        id: jobId,
+        kind: "dataset.conversion",
+        stationId: null,
+        name: nonEmptyString(input.name) ? input.name.trim() : `${source.name || source.id} → ${policy.label}`,
+        requestedBy,
+        requestedByName: requesterName(draft, requestedBy, requestedByName),
+        status: "queued",
+        progress: { completed: 0, target: 1, percent: 0 },
+        spec: {
+          sourceDatasetId: source.id,
+          outputDatasetId,
+          conversionId,
+          strategy: policy.id,
+          fps: effectiveFps,
+          lerobotPolicy: policy.lerobotPolicy,
+          preflight,
+        },
+        datasetId: null,
+        createdAt,
+        updatedAt: createdAt,
+        startedAt: null,
+        endedAt: null,
+        error: null,
+      };
+      draft.jobs.push(nextJob);
+      appendEvent(draft, nextJob, { type: "job.created", message: `已通过 ${policy.label} 数据契约检查，等待转换` });
+      return nextJob;
+    });
+    void this.#runDatasetConversion(job);
+    return { ...job, preflight };
+  }
+
+  async createModelTraining(input, requestedBy = "operator", requestedByName = null) {
+    invariant(isPlainObject(input), 400, "INVALID_BODY", "模型训练请求必须是 JSON 对象");
+    invariant(nonEmptyString(input.name), 400, "NAME_REQUIRED", "必须填写训练名称");
+    invariant(nonEmptyString(input.datasetId), 400, "DATASET_REQUIRED", "必须选择训练数据集");
+    invariant(nonEmptyString(input.strategy), 400, "POLICY_REQUIRED", "必须选择训练策略");
+    const policy = getPolicy(input.strategy);
+    invariant(policy, 400, "POLICY_NOT_SUPPORTED", `当前版本未登记策略：${input.strategy}`);
+    const snapshot = this.store.snapshot();
+    const dataset = snapshot.datasets.find((item) => item.id === input.datasetId.trim());
+    invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${input.datasetId} 不存在`);
+    invariant(dataset.status === "ready", 409, "DATASET_NOT_READY", "只有已就绪数据集可以训练");
+    const converted = Boolean(dataset.sourceDatasetId || dataset.storage?.class === "derived" || dataset.conversionId || dataset.manifest?.conversion?.sourceDatasetId);
+    invariant(converted, 422, "DATASET_NOT_CONVERTED", "训练必须使用已转换的独立 LeRobot 数据，请先完成数据转换");
+    const datasetPolicy = dataset.strategy || dataset.manifest?.conversion?.strategy || null;
+    invariant(datasetPolicy === policy.id, 422, "POLICY_DATASET_MISMATCH", `当前数据集已转换为 ${datasetPolicy || "未知策略"}，不能直接用于 ${policy.label} 训练`);
+    const params = isPlainObject(input.params) ? structuredClone(input.params) : {};
+    const createdAt = isoNow();
+    const jobId = createId("TRN");
+    const job = await this.store.transaction((draft) => {
+      const nextJob = {
+        id: jobId,
+        kind: "model.training",
+        stationId: null,
+        name: input.name.trim(),
+        requestedBy,
+        requestedByName: requesterName(draft, requestedBy, requestedByName),
+        status: "queued",
+        progress: { completed: 0, target: 1, percent: 0 },
+        spec: {
+          datasetId: dataset.id,
+          sourceDatasetId: dataset.sourceDatasetId || dataset.manifest?.conversion?.sourceDatasetId || null,
+          strategy: policy.id,
+          lerobotPolicy: policy.lerobotPolicy,
+          params,
+          executor: "lerobot-v0.6.1",
+        },
+        datasetId: dataset.id,
+        runtime: { executorStatus: this.lerobotPython ? "queued" : "not_configured", logs: [] },
+        createdAt,
+        updatedAt: createdAt,
+        startedAt: null,
+        endedAt: null,
+        error: null,
+      };
+      draft.jobs.push(nextJob);
+      appendEvent(draft, nextJob, { type: "training.created", message: this.lerobotPython ? "训练任务已登记，等待 LeRobot 执行器启动" : "训练任务已登记，等待 LeRobot 训练执行器" });
+      return nextJob;
+    });
+    if (this.lerobotPython) void this.#runModelTraining(job);
+    return job;
+  }
+
+  async #runDatasetConversion(job) {
+    try {
+      await this.reportJobEvent(job.id, { status: "running", message: "正在复制并登记独立的 LeRobot 转换产物" });
+      const dataset = await this.storage.convertDataset({
+        sourceDatasetId: job.spec.sourceDatasetId,
+        outputDatasetId: job.spec.outputDatasetId,
+        conversionId: job.spec.conversionId,
+        policyId: job.spec.strategy,
+        fps: job.spec.fps,
+        jobId: job.id,
+        requestedBy: job.requestedBy,
+        requestedByName: job.requestedByName,
+      });
+      await this.store.transaction((draft) => {
+        const current = draft.jobs.find((item) => item.id === job.id);
+        if (current) current.datasetId = dataset.id;
+        return current;
+      });
+      await this.reportJobEvent(job.id, { status: "completed", message: `转换完成，产物已写入独立目录 ${dataset.id}` });
+    } catch (error) {
+      await this.reportJobEvent(job.id, {
+        status: "failed",
+        code: error.code || "DATASET_CONVERSION_FAILED",
+        message: error.message || String(error),
+      }).catch(() => undefined);
+    }
+  }
+
+  async #runModelTraining(job) {
+    const runtime = {
+      child: null,
+      stopRequested: false,
+      reportQueue: Promise.resolve(),
+      outputDir: join(this.trainingRoot, job.id),
+      lineBuffer: "",
+    };
+    this.trainingRuntimes.set(job.id, runtime);
+    const report = (event) => {
+      runtime.reportQueue = runtime.reportQueue.then(() => this.reportJobEvent(job.id, event)).catch(() => undefined);
+      return runtime.reportQueue;
+    };
+    const reportLog = (line) => {
+      const message = String(line || "").trimEnd();
+      if (!message) return;
+      void report({ type: "training.log", message: message.slice(0, 2000) });
+    };
+    const consumeChunk = (chunk) => {
+      runtime.lineBuffer += String(chunk);
+      const lines = runtime.lineBuffer.split(/\r?\n/);
+      runtime.lineBuffer = lines.pop() || "";
+      lines.forEach(reportLog);
+    };
+    try {
+      const current = this.getJob(job.id);
+      if (current.status !== "queued") {
+        if (current.status === "stopping") await report({ status: "cancelled", runtime: { executorStatus: "stopped" }, message: "训练任务尚未启动，已取消" });
+        return;
+      }
+      const dataset = this.store.snapshot().datasets.find((item) => item.id === job.spec?.datasetId);
+      invariant(dataset, 404, "DATASET_NOT_FOUND", `训练数据集 ${job.spec?.datasetId || ""} 不存在`);
+      invariant(dataset.storage?.backend !== "s3", 422, "REMOTE_DATASET_UNSUPPORTED", "当前训练执行器需要本地数据集");
+      const datasetRoot = resolve(dataset.storage?.rootPath || join(this.dataRoot, "datasets", dataset.id));
+      invariant(isPathWithin(datasetRoot, this.dataRoot), 422, "DATASET_PATH_UNSAFE", "训练数据集路径不在平台数据目录内");
+      await access(datasetRoot);
+      await mkdir(this.trainingRoot, { recursive: true });
+      await report({ status: "preparing", type: "training.executor", runtime: { executorStatus: "preparing", outputDir: runtime.outputDir }, message: "正在准备 LeRobot 训练环境" });
+      if (this.getJob(job.id).status !== "preparing") return;
+
+      const params = isPlainObject(job.spec?.params) ? job.spec.params : {};
+      const args = [
+        "-u",
+        "-m",
+        "lerobot.scripts.lerobot_train",
+        `--dataset.repo_id=local/${dataset.id}`,
+        `--dataset.root=${datasetRoot}`,
+        `--policy.type=${job.spec.lerobotPolicy || job.spec.strategy}`,
+        `--output_dir=${runtime.outputDir}`,
+        `--job_name=${job.id}`,
+        `--batch_size=${Number.isInteger(Number(params.batchSize)) ? Number(params.batchSize) : 8}`,
+        `--steps=${Number.isInteger(Number(params.steps)) ? Number(params.steps) : 1000}`,
+        `--log_freq=${Number.isInteger(Number(params.logFreq)) ? Number(params.logFreq) : 100}`,
+        "--save_checkpoint=true",
+        "--policy.push_to_hub=false",
+        "--num_workers=0",
+        "--wandb.enable=false",
+        "--job.target=local",
+      ];
+      if (nonEmptyString(params.learningRate)) args.push(`--policy.optimizer_lr=${params.learningRate.trim()}`);
+      if (nonEmptyString(params.device)) args.push(`--policy.device=${params.device.trim()}`);
+      runtime.child = spawn(this.lerobotPython, args, {
+        cwd: this.lerobotRoot || process.cwd(),
+        env: { ...process.env, PYTHONUNBUFFERED: "1", HF_LEROBOT_HOME: join(runtime.outputDir, "hf-home") },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      runtime.child.stdout?.on("data", consumeChunk);
+      runtime.child.stderr?.on("data", consumeChunk);
+      runtime.child.on("error", (error) => reportLog(`训练进程启动失败：${error.message}`));
+      await report({ status: "running", type: "training.started", runtime: { executorStatus: "running", outputDir: runtime.outputDir }, message: `LeRobot ${job.spec.lerobotPolicy || job.spec.strategy} 训练已启动` });
+      const exit = await new Promise((resolveExit) => runtime.child.once("close", (code, signal) => resolveExit({ code, signal })));
+      if (runtime.lineBuffer) {
+        reportLog(runtime.lineBuffer);
+        runtime.lineBuffer = "";
+      }
+      await runtime.reportQueue;
+      const currentAfterExit = this.getJob(job.id);
+      if (runtime.stopRequested || currentAfterExit.status === "stopping") {
+        await report({ status: "cancelled", runtime: { executorStatus: "stopped", exitCode: exit.code, signal: exit.signal }, message: "训练已停止" });
+      } else if (exit.code === 0) {
+        await report({ status: "completed", runtime: { executorStatus: "completed", outputDir: runtime.outputDir }, message: "LeRobot 训练已完成" });
+      } else {
+        await report({ status: "failed", code: "LEROBOT_TRAIN_FAILED", runtime: { executorStatus: "failed", exitCode: exit.code, signal: exit.signal, outputDir: runtime.outputDir }, message: `LeRobot 训练进程失败（退出码 ${exit.code ?? "未知"}），详见训练终端日志` });
+      }
+    } catch (error) {
+      await report({ status: "failed", code: error.code || "LEROBOT_TRAIN_FAILED", runtime: { executorStatus: "failed", outputDir: runtime.outputDir }, message: error.message || String(error) });
+    } finally {
+      await runtime.reportQueue;
+      this.trainingRuntimes.delete(job.id);
+    }
+  }
+
   getNextAgentJob(stationId) {
     const job = this.store.snapshot().jobs.find((item) => item.stationId === stationId && item.status === "queued");
     return job || null;
@@ -808,6 +1124,16 @@ export class JobService {
       appendEvent(draft, current, { type: "job.stop_requested", message: "用户请求停止任务" });
       return current;
     });
+
+    if (job.kind === "model.training") {
+      const runtime = this.trainingRuntimes.get(jobId);
+      if (runtime?.child) {
+        runtime.stopRequested = true;
+        runtime.child.kill("SIGTERM");
+        return this.getJob(jobId);
+      }
+      return this.reportJobEvent(jobId, { status: "cancelled", runtime: { executorStatus: "stopped" }, message: "训练任务尚未启动，已取消" });
+    }
 
     const stopped = await this.adapter.stop(jobId);
     if (!stopped) {
@@ -853,6 +1179,11 @@ export class JobService {
 
       // 适配器停止时，已经进入终态的任务可能仍有一个在途事件；终态任务不再接受后续进度或失败事件。
       if (["completed", "cancelled", "failed"].includes(job.status)) return job;
+
+      if (job.kind === "model.training" && isPlainObject(event.runtime)) {
+        job.runtime = { ...(job.runtime || {}), ...structuredClone(event.runtime), updatedAt: isoNow() };
+        job.updatedAt = job.runtime.updatedAt;
+      }
 
       if (event.type === "lerobot.cameras.updated") {
         invariant(job.kind === "lerobot.collection", 409, "INVALID_EVENT", "只有 LeRobot 任务可以上报相机列表");
@@ -981,7 +1312,7 @@ export class JobService {
 
       const dataset = draft.datasets.find((item) => item.jobId === job.id);
       if (dataset) {
-        dataset.episodeCount = job.progress.completed;
+        if (job.kind !== "dataset.conversion") dataset.episodeCount = job.progress.completed;
         dataset.updatedAt = isoNow();
         if (job.status === "completed") dataset.status = "ready";
         if (job.status === "uploading") dataset.status = "uploading";

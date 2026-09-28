@@ -106,6 +106,10 @@ const routeNotFound = () => {
 
 export const requireJobStationAccess = (user, job) => {
   if (user.role !== "operator") return;
+  if (job.kind === "model.training") {
+    invariant(job.requestedBy === user.username, 403, "TRAINING_OWNER_MISMATCH", "普通操作员只能操作自己创建的训练任务");
+    return;
+  }
   const stationId = user.currentStationId;
   invariant(stationId, 403, "STATION_NOT_BOUND", "当前操作员尚未匹配工位");
   invariant(
@@ -469,6 +473,55 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       auth.requireRole(user, ["admin", "operator"]);
       const result = await storage.deleteDataset(segments[3], user.username);
       sendJson(response, 200, { data: result });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "policies" && segments[3] === "lerobot" && segments.length === 4) {
+      sendJson(response, 200, { data: service.getPolicyCatalog() });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "training" && segments.length === 3) {
+      sendJson(response, 200, { data: service.listTrainingJobs(queryFilters(url, ["status"])) });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "training" && segments.length === 3) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const job = await service.createModelTraining(await readJson(request), user.username, user.displayName);
+      sendJson(response, 202, { data: job });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "training" && segments.length === 4) {
+      const job = service.getJob(segments[3]);
+      invariant(job.kind === "model.training", 404, "TRAINING_NOT_FOUND", "训练任务不存在");
+      sendJson(response, 200, { data: job });
+      return true;
+    }
+
+    if (request.method === "GET" && resource === "training" && segments[4] === "events" && segments.length === 5) {
+      const job = service.getJob(segments[3]);
+      invariant(job.kind === "model.training", 404, "TRAINING_NOT_FOUND", "训练任务不存在");
+      sendJson(response, 200, { data: service.listJobEvents(job.id) });
+      return true;
+    }
+
+    if (resource === "datasets" && segments[3] && segments[4] === "conversion-preflight" && segments.length === 5 && request.method === "GET") {
+      const strategy = url.searchParams.get("strategy");
+      invariant(strategy, 400, "POLICY_REQUIRED", "必须提供训练策略");
+      const fpsValue = url.searchParams.get("fps");
+      const fps = fpsValue === null || fpsValue === "" ? null : Number(fpsValue);
+      invariant(fps === null || Number.isInteger(fps), 400, "INVALID_FPS", "fps 必须是整数");
+      sendJson(response, 200, { data: await service.inspectDatasetForPolicy(segments[3], strategy, { fps }) });
+      return true;
+    }
+
+    if (resource === "datasets" && segments[3] && segments[4] === "conversions" && segments.length === 5 && request.method === "POST") {
+      auth.requireRole(user, ["admin", "operator"]);
+      const body = await readJson(request);
+      const job = await service.createDatasetConversion({ ...body, datasetId: segments[3] }, user.username, user.displayName);
+      sendJson(response, 202, { data: job });
       return true;
     }
 

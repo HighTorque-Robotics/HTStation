@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createReadStream, createWriteStream } from "node:fs";
 import { spawn } from "node:child_process";
-import { appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, statfs } from "node:fs/promises";
+import { appendFile, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { invariant } from "./errors.mjs";
 import { hashAgentToken } from "./auth-service.mjs";
 import { LocalStorageAdapter, S3StorageAdapter } from "./storage-adapter.mjs";
+import { checkPolicyRequirements, getPolicy } from "./policy-catalog.mjs";
 
 const excludedDirectories = new Set([".cache"]);
 const maxUploadChunkBytes = 32 * 1024 * 1024;
@@ -19,6 +20,7 @@ const isoNow = () => new Date().toISOString();
 const execFileAsync = promisify(execFile);
 const episodeInspectScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/robotwin_episode_inspect.py");
 const lerobotEpisodeInspectScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/lerobot_episode_inspect.py");
+const robotwinLerobotV3Script = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/robotwin_lerobot_v3.py");
 const uploadId = () => `UP-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const datasetId = () => `DS-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const safeDatasetId = (value) => {
@@ -128,6 +130,25 @@ const probeLocalVideo = async (rootPath, sequence) => {
   }
 };
 
+const probeLocalVideoFps = async (rootPath, videoPath) => {
+  if (!rootPath || !videoPath) return null;
+  try {
+    const { stdout } = await execFileAsync("ffprobe", [
+      "-v", "error", "-select_streams", "v:0",
+      "-show_entries", "stream=avg_frame_rate,r_frame_rate", "-of", "json", join(rootPath, videoPath),
+    ], { timeout: 10000, maxBuffer: 1024 * 1024 });
+    const stream = JSON.parse(stdout).streams?.[0] || {};
+    for (const value of [stream.avg_frame_rate, stream.r_frame_rate]) {
+      const [numerator, denominator] = String(value || "").split("/").map(Number);
+      const detectedFps = denominator ? numerator / denominator : Number(value);
+      if (Number.isInteger(detectedFps) && detectedFps > 0 && detectedFps <= 240) return detectedFps;
+    }
+  } catch {
+    // 预检查会把无法读取帧率的情况作为明确缺失项返回。
+  }
+  return null;
+};
+
 export const scanDatasetDirectory = async (root) => {
   const files = await walk(resolve(root));
   return {
@@ -139,18 +160,21 @@ export const scanDatasetDirectory = async (root) => {
 };
 
 export class DataService {
-  constructor({ store, dataRoot, quotaBytes = null, minFreeBytes = 0, uploadTtlMs = defaultUploadTtlMs, recycleTtlMs = defaultRecycleTtlMs, storageBackend = process.env.HTSTATION_STORAGE_BACKEND || "local", s3 = {} }) {
+  constructor({ store, dataRoot, quotaBytes = null, minFreeBytes = 0, uploadTtlMs = defaultUploadTtlMs, recycleTtlMs = defaultRecycleTtlMs, storageBackend = process.env.HTSTATION_STORAGE_BACKEND || "local", s3 = {}, robotwinPython = process.env.HTSTATION_ROBOTWIN_PYTHON || process.env.PYTHON || "python3", lerobotPython = process.env.HTSTATION_LEROBOT_PYTHON || process.env.HTSTATION_ROBOTWIN_PYTHON || process.env.PYTHON || "python3" }) {
     this.store = store;
     this.dataRoot = resolve(dataRoot);
     this.legacyDataRoot = join(dirname(this.dataRoot), ".data");
     this.uploadRoot = join(this.dataRoot, "uploads");
     this.datasetRoot = join(this.dataRoot, "datasets");
+    this.derivedRoot = join(this.dataRoot, "derived-datasets");
     this.recycleRoot = join(this.dataRoot, "recycle-bin");
     this.quotaBytes = Number.isSafeInteger(Number(quotaBytes)) && Number(quotaBytes) > 0 ? Number(quotaBytes) : null;
     this.minFreeBytes = Number.isSafeInteger(Number(minFreeBytes)) && Number(minFreeBytes) >= 0 ? Number(minFreeBytes) : 0;
     this.uploadTtlMs = uploadTtlMs;
     this.recycleTtlMs = recycleTtlMs;
     this.storageBackend = storageBackend;
+    this.robotwinPython = robotwinPython;
+    this.lerobotPython = lerobotPython;
     this.objectStorage = storageBackend === "s3"
       ? new S3StorageAdapter({
         bucket: s3.bucket || process.env.HTSTATION_S3_BUCKET,
@@ -163,6 +187,44 @@ export class DataService {
       })
       : new LocalStorageAdapter(this.dataRoot);
     this.cancelledUploads = new Set();
+  }
+
+  #pythonCandidates(preferred) {
+    return [preferred, "/home/sunteng/.conda/envs/panthera-lerobot-v061/bin/python3.12", "/home/sunteng/.conda/envs/RoboTwinData/bin/python3.11", "python3"]
+      .filter((item, index, all) => item && all.indexOf(item) === index);
+  }
+
+  async #runRobotwinHelper(command, args, { python = this.robotwinPython, timeout = 15 * 60 * 1000 } = {}) {
+    let lastError = null;
+    for (const candidate of this.#pythonCandidates(python)) {
+      try {
+        const { stdout } = await execFileAsync(candidate, ["-u", robotwinLerobotV3Script, command, ...args], {
+          timeout,
+          maxBuffer: 32 * 1024 * 1024,
+        });
+        const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+        return JSON.parse(lines.at(-1));
+      } catch (error) {
+        const lines = String(error?.stdout || "").trim().split(/\r?\n/).filter(Boolean);
+        if (lines.length) {
+          try {
+            const parsed = JSON.parse(lines.at(-1));
+            if (parsed && typeof parsed.status === "string") return parsed;
+          } catch {
+            // 继续尝试其他候选 Python 环境。
+          }
+        }
+        lastError = error;
+      }
+    }
+    if (lastError) {
+      const stderr = String(lastError.stderr || "").trim();
+      const stdout = String(lastError.stdout || "").trim();
+      const detail = (stderr || stdout).split(/\r?\n/).filter(Boolean).slice(-8).join(" ");
+      if (detail) lastError.message = `${lastError.message || "转换器执行失败"}：${detail}`;
+      throw lastError;
+    }
+    throw new Error("没有可用的 RoboTwin LeRobot 转换 Python 环境");
   }
 
   async #directoryUsage(root = this.dataRoot) {
@@ -641,6 +703,253 @@ export class DataService {
     return this.getUpload(id).manifest.files;
   }
 
+  async inspectDatasetForPolicy(datasetId, policyId, { fps = null } = {}) {
+    const snapshot = this.store.snapshot();
+    const dataset = snapshot.datasets?.find((item) => item.id === datasetId);
+    invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${datasetId} 不存在`);
+    const policy = getPolicy(policyId);
+    if (!policy) return checkPolicyRequirements(policyId, { format: dataset.format, files: dataset.manifest?.files || [] });
+    if (dataset.storage?.backend !== "local") {
+      return {
+        status: "unsupported",
+        code: "SOURCE_STORAGE_UNSUPPORTED",
+        message: "当前转换器只能读取本地数据集，暂不支持从对象存储直接转换",
+        missing: [],
+        warnings: [],
+        policy,
+        sourceDatasetId: datasetId,
+      };
+    }
+    const root = this.#resolveDatasetRoot(dataset);
+    const scanned = await scanDatasetDirectory(root).catch(() => ({ files: [] }));
+    const files = scanned.files.length ? scanned.files : (dataset.manifest?.files || []);
+    const rawRobotwin = files.some(({ path }) => /^(?:data\/)?episode\d+\.hdf5$/.test(path) || /^data\/episode\d+\.hdf5$/.test(path));
+    if (rawRobotwin) {
+      const requestedFps = Number.isInteger(Number(fps)) && Number(fps) > 0 ? Number(fps) : null;
+      const languagePolicy = ["smolvla", "pi0", "pi05", "pi0_fast"].includes(policyId);
+      let detected;
+      try {
+        detected = await this.#runRobotwinHelper("inspect", [
+          root,
+          "--fallback-task",
+          dataset.taskName || "",
+          ...(languagePolicy ? ["--require-instruction"] : []),
+        ].map(String));
+      } catch (error) {
+        return {
+          status: "unsupported",
+          code: "ROBOTWIN_CONVERTER_UNAVAILABLE",
+          message: "未找到可读取 RoboTwin HDF5 并写入 LeRobot v3 的 Python 环境",
+          missing: ["h5py、numpy、LeRobot v0.6.1 转换依赖"],
+          warnings: [],
+          policy,
+          sourceDatasetId: datasetId,
+          sourceType: "robotwin-hdf5",
+          adapter: "robotwin-hdf5->lerobot-v3",
+          converterError: error?.message || String(error),
+        };
+      }
+      const missing = detected.issues || [];
+      let effectiveFps = requestedFps;
+      if (detected.status === "compatible" && !effectiveFps) {
+        const firstVideo = files.find(({ path }) => /^video\/episode\d+\.mp4$/i.test(path));
+        effectiveFps = await probeLocalVideoFps(root, firstVideo?.path);
+        if (!effectiveFps) missing.push("转换参数 fps（无法从仿真视频读取有效帧率）");
+      }
+      return {
+        status: missing.length ? "unsupported" : "compatible",
+        code: missing.length
+          ? (detected.status !== "compatible" ? "ROBOTWIN_DATA_INVALID" : "FPS_REQUIRED")
+          : null,
+        message: missing.length ? `当前 RoboTwin 仿真数据不能转换为 ${policy.label}` : `当前 RoboTwin 仿真数据可以转换为 ${policy.label} 的 LeRobot v3 数据集`,
+        missing,
+        warnings: detected.warnings || [],
+        policy,
+        sourceDatasetId: datasetId,
+        sourceType: "robotwin-hdf5",
+        adapter: "robotwin-hdf5->lerobot-v3",
+        sourceRoot: root,
+        requiredFps: true,
+        fps: effectiveFps,
+        fpsSource: requestedFps ? "request" : effectiveFps ? "video" : null,
+        episodeCount: detected.episodeCount || 0,
+        detectedInfo: {
+          totalEpisodes: detected.episodeCount || 0,
+          totalFrames: detected.totalFrames || 0,
+          actionDimension: detected.actionDimension || null,
+          cameras: detected.cameras || [],
+          imageShapes: detected.imageShapes || {},
+          stateSemantics: detected.stateSemantics,
+          actionSemantics: detected.actionSemantics,
+        },
+        detectedFeatures: ["action", "observation.state", ...(detected.cameras || []).map((camera) => `observation.images.${camera}`)],
+      };
+    }
+    let info = {};
+    try {
+      info = JSON.parse(await readFile(join(root, "meta", "info.json"), "utf8"));
+    } catch {
+      // 让统一契约检查返回缺失的 meta/info.json，而不是隐式合成特征。
+    }
+    const result = checkPolicyRequirements(policyId, {
+      format: dataset.format || dataset.manifest?.format || null,
+      info,
+      files,
+    });
+    return {
+      ...result,
+      sourceDatasetId: datasetId,
+      sourceType: "lerobot-v3",
+      adapter: "lerobot-v3-copy",
+      sourceFormat: dataset.format || dataset.manifest?.format || null,
+      sourceRoot: root,
+      episodeCount: dataset.episodeCount || 0,
+      detectedInfo: {
+        totalEpisodes: Number.isInteger(Number(info.total_episodes)) ? Number(info.total_episodes) : null,
+        totalFrames: Number.isInteger(Number(info.total_frames)) ? Number(info.total_frames) : null,
+      },
+    };
+  }
+
+  async convertDataset({ sourceDatasetId, outputDatasetId, conversionId, policyId, jobId, fps = null, requestedBy = null, requestedByName = null }) {
+    const preflight = await this.inspectDatasetForPolicy(sourceDatasetId, policyId, { fps });
+    invariant(preflight.status === "compatible", 422, preflight.code || "DATASET_NOT_CONVERTIBLE", preflight.message, {
+      sourceDatasetId,
+      policyId,
+      missing: preflight.missing,
+      warnings: preflight.warnings,
+    });
+    const source = this.store.snapshot().datasets.find((item) => item.id === sourceDatasetId);
+    const effectiveFps = preflight.fps || (Number.isInteger(Number(fps)) && Number(fps) > 0 ? Number(fps) : null);
+    invariant(!preflight.requiredFps || effectiveFps, 422, "FPS_REQUIRED", "无法从 RoboTwin 仿真视频读取有效帧率，请提供转换 FPS");
+    const sourceRoot = this.#resolveDatasetRoot(source);
+    const sourceManifest = await scanDatasetDirectory(sourceRoot);
+    const rawRobotwin = preflight.sourceType === "robotwin-hdf5";
+    const copyBytes = Number(source.manifest?.totalBytes || sourceManifest.totalBytes || 0);
+    await this.#assertFilesystemFree(copyBytes);
+    await this.store.transaction((draft) => {
+      this.#assertQuota(draft, copyBytes);
+      return null;
+    });
+    const targetId = safeDatasetId(outputDatasetId);
+    const targetRoot = join(this.derivedRoot, targetId);
+    await mkdir(this.derivedRoot, { recursive: true });
+    invariant(!(await stat(targetRoot).catch(() => null)), 409, "DERIVED_DATASET_EXISTS", `转换产物目录 ${targetId} 已存在`);
+    let converterResult = null;
+    if (rawRobotwin) {
+      const languagePolicy = ["smolvla", "pi0", "pi05", "pi0_fast"].includes(policyId);
+      try {
+        converterResult = await this.#runRobotwinHelper("convert", [
+          sourceRoot,
+          targetRoot,
+          "--repo-id",
+          `local/${targetId}`,
+          "--fps",
+          String(effectiveFps),
+          "--fallback-task",
+          source.taskName || "",
+          ...(languagePolicy ? ["--require-instruction"] : []),
+        ].map(String), { python: this.lerobotPython });
+      } catch (error) {
+        await rm(targetRoot, { recursive: true, force: true });
+        const cause = error?.message || String(error);
+        invariant(false, 500, "ROBOTWIN_CONVERSION_FAILED", `RoboTwin 仿真数据转换失败：${cause}`, { cause });
+      }
+    } else {
+      await cp(sourceRoot, targetRoot, { recursive: true, errorOnExist: true });
+    }
+    const policy = getPolicy(policyId);
+    const copiedManifest = await scanDatasetDirectory(targetRoot);
+    let copiedInfo = {};
+    try {
+      copiedInfo = JSON.parse(await readFile(join(targetRoot, "meta", "info.json"), "utf8"));
+    } catch {
+      // 二次检查会把复制后缺少 info.json 的异常转换成明确失败。
+    }
+    const postflight = checkPolicyRequirements(policyId, {
+      format: "lerobot-v3",
+      info: copiedInfo,
+      files: copiedManifest.files,
+    });
+    if (rawRobotwin && converterResult?.status !== "compatible") {
+      await rm(targetRoot, { recursive: true, force: true });
+      invariant(false, 500, "CONVERSION_OUTPUT_INVALID", "转换器返回的闭环校验未通过", { converter: converterResult });
+    }
+    if (postflight.status !== "compatible") {
+      await rm(targetRoot, { recursive: true, force: true });
+    }
+    invariant(postflight.status === "compatible", 500, "CONVERSION_OUTPUT_INVALID", "转换产物的最终检查未通过", {
+      missing: postflight.missing,
+      warnings: postflight.warnings,
+    });
+    const conversionManifest = {
+      schemaVersion: 1,
+      conversionId,
+      sourceDatasetId,
+      outputDatasetId: targetId,
+      strategy: policyId,
+      lerobotPolicy: policy.lerobotPolicy,
+      policyCatalogVersion: "lerobot-0.6.1",
+      sourceFormat: source.format || source.manifest?.format || null,
+      sourceType: preflight.sourceType,
+      adapter: preflight.adapter,
+      fps: effectiveFps,
+      convertedAt: isoNow(),
+      validation: {
+        status: postflight.status,
+        preflight: { status: preflight.status, missing: preflight.missing, warnings: preflight.warnings },
+        postflight: { status: postflight.status, missing: postflight.missing, warnings: postflight.warnings },
+        missing: preflight.missing,
+        warnings: preflight.warnings,
+        detectedFeatures: preflight.detectedFeatures,
+        converter: converterResult,
+      },
+      storage: { rootPath: targetRoot, isolatedFromSource: true },
+    };
+    await mkdir(join(targetRoot, "meta"), { recursive: true });
+    await writeFile(join(targetRoot, "meta", "htstation_conversion.json"), `${JSON.stringify(conversionManifest, null, 2)}\n`, "utf8");
+    const manifest = await scanDatasetDirectory(targetRoot);
+    const createdAt = isoNow();
+    const dataset = {
+      id: targetId,
+      jobId,
+      sourceDatasetId,
+      conversionId,
+      strategy: policyId,
+      provider: "lerobot",
+      format: "lerobot-v3",
+      requestedBy,
+      requestedByName,
+      status: "ready",
+      taskName: source.taskName || null,
+      taskConfig: `converted:${policyId}`,
+      episodeCount: source.episodeCount || 0,
+      storage: { backend: "local", rootPath: targetRoot, class: "derived" },
+      manifest: { ...manifest, format: "lerobot-v3", conversion: conversionManifest },
+      createdAt,
+      updatedAt: createdAt,
+    };
+    await this.store.transaction((draft) => {
+      draft.datasets ||= [];
+      draft.episodes ||= [];
+      draft.datasets.push(dataset);
+      const sourceEpisodes = draft.episodes.filter((item) => item.datasetId === sourceDatasetId);
+      for (const episode of sourceEpisodes) {
+        draft.episodes.push({
+          ...structuredClone(episode),
+          id: `${targetId}-EP-${String(episode.sequence).padStart(6, "0")}`,
+          datasetId: targetId,
+          jobId,
+          stationId: null,
+          createdAt,
+          artifacts: { ...(episode.artifacts || {}), derivedFromDatasetId: sourceDatasetId, conversionId, strategy: policyId },
+        });
+      }
+      return dataset;
+    });
+    return dataset;
+  }
+
   async inspectEpisode(episodeId, { python = process.env.HTSTATION_ROBOTWIN_PYTHON || process.env.PYTHON || "python3" } = {}) {
     const snapshot = this.store.snapshot();
     const episode = snapshot.episodes?.find((item) => item.id === episodeId);
@@ -797,9 +1106,12 @@ export class DataService {
   }
 
   async deleteDataset(id, deletedBy) {
-    const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
+    const snapshot = this.store.snapshot();
+    const dataset = snapshot.datasets?.find((item) => item.id === id);
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
-    const activeJob = this.store.snapshot().jobs?.find((job) => job.datasetId === id && ["queued", "preparing", "running", "uploading", "stopping"].includes(job.status));
+    const derived = snapshot.datasets?.filter((item) => item.sourceDatasetId === id) || [];
+    invariant(!derived.length, 409, "DATASET_HAS_DERIVED", "源数据集仍有策略转换产物，不能删除；请先删除转换产物");
+    const activeJob = snapshot.jobs?.find((job) => job.datasetId === id && ["queued", "preparing", "running", "uploading", "stopping"].includes(job.status));
     invariant(!activeJob, 409, "DATASET_IN_USE", "数据集仍关联活动任务，不能删除");
     const rootPath = this.#resolveDatasetRoot(dataset);
     const recycleId = `RB-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
