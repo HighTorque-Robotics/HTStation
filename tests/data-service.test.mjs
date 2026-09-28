@@ -134,6 +134,20 @@ test("数据集和轨迹可以删除并保留删除审计", async () => {
   }
 });
 
+test("数据集重命名只更新元数据并记录审计", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-rename-data-"));
+  try {
+    const store = await new JsonStore(join(root, "state.json"), () => ({ version: 1, datasets: [{ id: "DS-RENAME", name: "旧名称", status: "ready", updatedAt: "2026-01-01T00:00:00.000Z" }], episodes: [], auditLogs: [] })).init();
+    const storage = new DataService({ store, dataRoot: join(root, "server-data") });
+    const renamed = await storage.renameDataset("DS-RENAME", "新的任务名称", "operator");
+    assert.equal(renamed.name, "新的任务名称");
+    assert.equal(store.snapshot().datasets[0].name, "新的任务名称");
+    assert.equal(store.snapshot().auditLogs.at(-1).action, "dataset.renamed");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("分片上传支持断点查询和重复分片幂等", async () => {
   const root = await mkdtemp(join(tmpdir(), "htstation-chunk-upload-"));
   try {

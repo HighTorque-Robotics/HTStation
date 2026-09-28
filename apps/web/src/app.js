@@ -35,6 +35,7 @@ const initialTrainingJobId = initialView.startsWith("training/detail/")
 const state = {
   stations: [],
   jobs: [],
+  modelAssets: [],
   episodes: [],
   catalog: { collection: { tasks: [] } },
   lerobotPolicies: { version: "lerobot-0.6.1", policies: [] },
@@ -64,7 +65,7 @@ const state = {
   trainingMode: initialView === "training/new" ? "new" : initialTrainingJobId ? "detail" : "list",
   trainingJobId: initialTrainingJobId,
   trainingStep: 1,
-  trainingDraft: { name: "", datasetId: "", strategy: "act", params: { batchSize: 8, steps: 1000, learningRate: "1e-4", logFreq: 100 } },
+  trainingDraft: { name: "", taskDescription: "", datasetId: "", strategy: "act", params: { batchSize: 8, steps: 1000, learningRate: "1e-4", logFreq: 100 } },
   trainingPreflight: null,
   trainingEvents: [],
   trainingSubmitting: false,
@@ -137,6 +138,7 @@ const icon = (name) => {
     download: '<path d="M12 3v12M7 10l5 5 5-5M4 21h16"/>',
     flask: '<path d="M9 3h6M10 3v5l-5.4 9.1A2 2 0 0 0 6.3 20h11.4a2 2 0 0 0 1.7-2.9L14 8V3M7.8 15h8.4"/>',
     settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z"/>',
+    trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 14h10l1-14M9 7V4h6v3"/>',
     user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
     wifi: '<path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 20h.01"/>',
     x: '<path d="M18 6 6 18M6 6l12 12"/>',
@@ -270,17 +272,17 @@ const renderStationCards = () => state.stations.length ? state.stations.map((sta
   `;
 }).join("") : `<div class="empty-task station-empty"><span>${icon("monitor")}</span><h2>暂无已登记工位</h2><p>请管理员先登记工位，Station Agent 上线后会在这里显示。</p></div>`;
 
-const taskSource = (task) => task.kind === "robotwin.replay" ? "SAPIEN 回放" : task.kind === "lerobot.collection" ? "LeRobot 实机" : task.kind === "dataset.conversion" ? "数据转换" : task.kind === "model.training" ? "模型训练" : "RoboTwin";
-const taskScene = (task) => task.spec?.singleTask || task.spec?.taskName || (task.kind === "dataset.conversion" ? `${task.spec?.strategy || "策略"} · 独立产物` : task.kind === "model.training" ? `${task.spec?.strategy || "策略"} · LeRobot` : task.scene) || "--";
+const taskSource = (task) => task.kind === "robotwin.replay" ? "SAPIEN 回放" : task.kind === "lerobot.collection" ? "LeRobot 实机" : task.kind === "model.deployment" ? "模型部署" : task.kind === "dataset.conversion" ? "数据转换" : task.kind === "model.training" ? "模型训练" : "RoboTwin";
+const taskScene = (task) => task.spec?.singleTask || task.spec?.taskName || (task.kind === "model.deployment" ? `${task.spec?.modelName || "模型"} · ${task.spec?.task || "部署"}` : task.kind === "dataset.conversion" ? `${task.spec?.strategy || "策略"} · 独立产物` : task.kind === "model.training" ? `${task.spec?.strategy || "策略"} · LeRobot` : task.scene) || "--";
 const taskCompleted = (task) => task.progress?.completed ?? task.completed ?? 0;
 const taskTarget = (task) => task.progress?.target ?? task.target ?? 0;
 const taskPercent = (task) => task.progress?.percent ?? task.progress ?? 0;
 const taskOwner = (task) => task.requestedBy || task.owner || "operator";
 const taskStartedAt = (task) => task.startedAt ? new Date(task.startedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }) : "待启动";
-const taskStatusLabel = (status) => ({
+const taskStatusLabel = (status, kind = "") => ({
   queued: "排队中",
   preparing: "准备中",
-  running: "采集中",
+  running: kind === "model.deployment" ? "部署中" : "采集中",
   uploading: "上传中",
   stopping: "停止中",
   completed: "已完成",
@@ -301,11 +303,11 @@ const taskStatusMessage = (task) => {
     return `网络中断，正在重试${attempt}`;
   }
   if (task.lastEvent?.message) return task.lastEvent.message;
-  if (task.status === "queued") return task.kind === "dataset.conversion" ? "等待开始转换" : task.kind === "model.training" ? "等待 LeRobot 训练执行器" : "等待 Station Agent 领取任务";
-  if (task.status === "preparing") return task.kind === "lerobot.collection" ? "正在连接机械臂和相机" : task.kind === "dataset.conversion" ? "正在检查转换条件" : "正在准备 RoboTwin 运行环境";
+  if (task.status === "queued") return task.kind === "dataset.conversion" ? "等待开始转换" : task.kind === "model.training" ? "等待 LeRobot 训练执行器" : task.kind === "model.deployment" ? "等待工位 Agent 领取部署任务" : "等待 Station Agent 领取任务";
+  if (task.status === "preparing") return task.kind === "lerobot.collection" || task.kind === "model.deployment" ? "正在连接机械臂和相机" : task.kind === "dataset.conversion" ? "正在检查转换条件" : "正在准备 RoboTwin 运行环境";
   if (task.status === "running") {
     if (task.kind === "lerobot.collection") return `${lerobotPhaseLabel(task.runtime?.phase)}，已完成 ${taskCompleted(task)}/${taskTarget(task)} 条 Episode`;
-    return task.kind === "dataset.conversion" ? "正在复制并登记独立训练数据" : task.kind === "model.training" ? "训练执行器正在准备" : `正在采集，已完成 ${taskCompleted(task)}/${taskTarget(task)} 条 Episode`;
+    return task.kind === "dataset.conversion" ? "正在复制并登记独立训练数据" : task.kind === "model.training" ? "训练执行器正在准备" : task.kind === "model.deployment" ? "LeRobot 推理正在执行" : `正在采集，已完成 ${taskCompleted(task)}/${taskTarget(task)} 条 Episode`;
   }
   if (task.status === "uploading") {
     return uploadProgress.currentPath ? `正在上传 ${uploadProgress.currentPath}` : "采集结果正在上传";
@@ -333,7 +335,7 @@ const renderActiveTask = (task, { embedded = false } = {}) => {
   const statusMessage = taskStatusMessage(task);
   const statusIcon = uploading && uploadProgress.retryMessage ? "wifi" : "activity";
   return `<${wrapper} class="active-task-card">${embedded ? "" : `<div class="panel-heading"><div><span class="live-dot"></span><span>任务监控</span></div><button class="ghost-button">任务详情${icon("chevron")}</button></div>`}
-    <div class="task-title"><span class="task-symbol">${icon("radio")}</span><div><small>${escapeHtml(task.id)}</small><h2>${escapeHtml(task.name)}</h2><p>${escapeHtml(taskSource(task))} · ${escapeHtml(taskScene(task))}</p></div><span class="running-badge">${escapeHtml(taskStatusLabel(task.status))}</span></div>
+    <div class="task-title"><span class="task-symbol">${icon("radio")}</span><div><small>${escapeHtml(task.id)}</small><h2>${escapeHtml(task.name)}</h2><p>${escapeHtml(taskSource(task))} · ${escapeHtml(taskScene(task))}</p></div><span class="running-badge">${escapeHtml(taskStatusLabel(task.status, task.kind))}</span></div>
     <div class="progress-copy"><span>${progressLabel}</span><strong>${progressValue}</strong></div>
     <div class="progress-track"><i style="width:${Math.max(0, Math.min(100, progressPercent))}%"></i></div>
     <div class="task-stats"><div><small>当前工位</small><strong>${escapeHtml(task.stationId || "平台服务")}</strong></div><div><small>任务负责人</small><strong>${escapeHtml(taskOwner(task))}</strong></div><div><small>启动时间</small><strong>${escapeHtml(taskStartedAt(task))}</strong></div><div><small>完成进度</small><strong>${Math.max(0, Math.min(100, progressPercent))}%</strong></div></div>
@@ -742,7 +744,7 @@ const renderAssetManagementPage = () => {
       </section>
 
       <section class="panel asset-detail-panel">
-        <div class="panel-heading"><div><span>数据集详情</span><small>${selected ? escapeHtml(selected.id) : "未选择"}</small></div>${selected ? `<span class="asset-status ${assetStatusClass(selected.status)}">${assetStatusLabel(selected.status)}</span>` : ""}</div>
+        <div class="panel-heading"><div><span>数据集详情</span><small>${selected ? escapeHtml(selected.id) : "未选择"}</small></div>${selected ? `<div class="panel-heading-actions"><span class="asset-status ${assetStatusClass(selected.status)}">${assetStatusLabel(selected.status)}</span>${["admin", "operator"].includes(state.currentUser?.role) ? `<button class="ghost-button" data-rename-dataset="${escapeHtml(selected.id)}">${icon("settings")}重命名</button>` : ""}</div>` : ""}</div>
         ${selected ? `<div class="asset-detail-body">
           <div class="asset-detail-title"><span class="asset-detail-icon ${assetStatusClass(selected.status)}">${icon("database")}</span><div><h2>${escapeHtml(selected.name)}</h2><p>${escapeHtml(datasetKindLabel(selected))} · ${escapeHtml(selected.taskName || "--")}</p></div></div>
           <div class="asset-detail-grid"><div><small>数据类型</small><strong>${escapeHtml(datasetKindLabel(selected))}</strong></div><div><small>采集人</small><strong>${escapeHtml(selectedOwner)}</strong></div><div><small>采集工位</small><strong>${escapeHtml(selected.stationId || "--")}</strong></div><div><small>所属任务</small><strong>${escapeHtml(selected.jobId || "--")}</strong></div><div><small>采集场景</small><strong>${escapeHtml(selected.taskName || "--")}</strong></div><div><small>任务配置</small><strong>${escapeHtml(selected.taskConfig || "--")}</strong></div><div><small>轨迹数量</small><strong>${selected.episodeCount || selectedEpisodes.length}</strong></div><div><small>存储后端</small><strong>${escapeHtml(selected.storage?.backend || "local")}</strong></div><div><small>数据大小</small><strong>${formatBytes(selectedSize)}</strong></div>${isConvertedDataset(selected) ? `<div><small>转换策略</small><strong>${escapeHtml(selected.conversionPolicy || selected.strategy || "--")}</strong></div><div><small>来源数据</small><strong>${escapeHtml(selected.sourceDatasetName || selected.sourceDatasetId || "--")}</strong></div><div><small>来源类型</small><strong>${escapeHtml(selected.sourceDataKindLabel || "--")}</strong></div>` : ""}</div>
@@ -1238,12 +1240,22 @@ const renderTrainingSteps = (step) => `<div class="training-stepper"><div class=
 const renderTrainingListPage = () => {
   const jobs = state.jobs.filter((job) => job.kind === "model.training");
   const active = jobs.filter((job) => activeJobStatuses.has(job.status)).length;
+  const modelAssets = state.modelAssets || [];
+  const deploymentJobs = state.jobs.filter((job) => job.kind === "model.deployment");
+  const canManageTraining = ["admin", "operator"].includes(state.currentUser?.role);
   return `<div class="training-page">
     <div class="page-heading training-page-heading"><div><span class="eyebrow">MODEL TRAINING</span><h1>模型训练</h1><p>从原始采集数据开始，完成数据转换、训练配置和任务管理。</p></div><button class="primary-button" data-training-new ${["admin", "operator"].includes(state.currentUser?.role) ? "" : "disabled title=\"只读账户不能创建训练任务\""}>${icon("plus")}新建训练</button></div>
     <section class="metrics training-overview" aria-label="训练概览"><article><span class="metric-icon green">${icon("flask")}</span><div><small>训练任务</small><strong>${jobs.length}</strong></div><span class="trend">历史记录</span></article><article><span class="metric-icon cyan">${icon("activity")}</span><div><small>执行中</small><strong>${active}</strong></div><span class="trend cyan">队列同步</span></article><article><span class="metric-icon violet">${icon("layers")}</span><div><small>可训练数据</small><strong>${state.datasets.filter((dataset) => dataset.status === "ready" && isConvertedDatasetForTraining(dataset)).length}</strong></div><span class="trend">已转换</span></article></section>
-    <section class="panel training-list-panel"><div class="panel-heading"><div><span>训练记录</span><small>训练任务、策略和数据集状态</small></div><button class="ghost-button" data-training-refresh>${icon("activity")}刷新</button></div>
-      ${jobs.length ? `<div class="table-wrap"><table class="training-table"><thead><tr><th>训练名称</th><th>模型</th><th>数据集</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody>${jobs.map((job) => { const dataset = trainingDataset(job); const policy = trainingPolicy(job); return `<tr><td><strong>${escapeHtml(job.name)}</strong><small>${escapeHtml(job.id)}</small></td><td><span class="training-model-tag">${escapeHtml(policy?.label || job.spec?.strategy || "--")}</span></td><td><strong>${escapeHtml(dataset?.name || job.spec?.datasetId || "--")}</strong><small>${escapeHtml(dataset?.dataKindLabel || "训练数据")}</small></td><td><span class="training-status ${trainingStatusClass(job.status)}"><i></i>${trainingStatusLabel(job.status)}</span></td><td>${escapeHtml(job.createdAt ? new Date(job.createdAt).toLocaleString("zh-CN", { hour12: false }) : "--")}</td><td><button class="table-action" data-training-detail="${escapeHtml(job.id)}">${icon("activity")}详情</button>${activeJobStatuses.has(job.status) ? `<button class="table-action danger" data-training-stop="${escapeHtml(job.id)}">${icon("x")}停止</button>` : ""}</td></tr>`; }).join("")}</tbody></table></div>` : `<div class="training-empty"><span>${icon("flask")}</span><h2>暂无训练记录</h2><p>选择已采集的数据，在新建训练中完成转换和训练配置。</p><button class="secondary-button" data-training-new>开始配置</button></div>`}
+    <section class="panel training-list-panel"><div class="panel-heading"><div><span>训练记录</span><small>训练任务、用途、策略和数据集状态</small></div><button class="ghost-button" data-training-refresh>${icon("activity")}刷新</button></div>
+      ${jobs.length ? `<div class="table-wrap"><table class="training-table"><thead><tr><th>训练名称 / 用途</th><th>模型</th><th>数据集</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody>${jobs.map((job) => { const dataset = trainingDataset(job); const policy = trainingPolicy(job); return `<tr><td><strong>${escapeHtml(job.name)}</strong><small>${escapeHtml(job.spec?.taskDescription || dataset?.taskName || job.id)}</small><small>${escapeHtml(job.id)}</small></td><td><span class="training-model-tag">${escapeHtml(policy?.label || job.spec?.strategy || "--")}</span></td><td><strong>${escapeHtml(dataset?.name || job.spec?.datasetId || "--")}</strong><small>${escapeHtml(dataset?.dataKindLabel || "训练数据")}</small></td><td><span class="training-status ${trainingStatusClass(job.status)}"><i></i>${trainingStatusLabel(job.status)}</span></td><td>${escapeHtml(job.createdAt ? new Date(job.createdAt).toLocaleString("zh-CN", { hour12: false }) : "--")}</td><td><button class="table-action" data-training-detail="${escapeHtml(job.id)}">${icon("activity")}详情</button>${canManageTraining && activeJobStatuses.has(job.status) ? `<button class="table-action danger" data-training-stop="${escapeHtml(job.id)}">${icon("x")}停止</button>` : canManageTraining ? `<button class="table-action danger" data-training-delete="${escapeHtml(job.id)}">${icon("trash")}删除</button>` : ""}</td></tr>`; }).join("")}</tbody></table></div>` : `<div class="training-empty"><span>${icon("flask")}</span><h2>暂无训练记录</h2><p>选择已采集的数据，在新建训练中完成转换和训练配置。</p><button class="secondary-button" data-training-new>开始配置</button></div>`}
     </section>
+    <section class="panel training-list-panel"><div class="panel-heading"><div><span>模型资产</span><small>训练完成后自动登记的权重版本</small></div></div>
+      ${modelAssets.length ? `<div class="table-wrap"><table class="training-table"><thead><tr><th>模型版本 / 用途</th><th>策略</th><th>数据集</th><th>状态</th><th>登记时间</th><th>操作</th></tr></thead><tbody>${modelAssets.map((asset) => `<tr><td><strong>${escapeHtml(asset.name)}</strong><small>${escapeHtml(asset.purpose || asset.taskName || "未说明用途")}</small><small>${escapeHtml(asset.id)}</small></td><td><span class="training-model-tag">${escapeHtml(asset.lerobotPolicy || asset.strategy || "--")}</span></td><td><strong>${escapeHtml(asset.datasetName || asset.datasetId || "--")}</strong><small>${escapeHtml(asset.sourceDatasetName || "")}</small></td><td><span class="training-status ${asset.status === "ready" ? "completed" : "failed"}"><i></i>${asset.status === "ready" ? "可部署" : "不可用"}</span></td><td>${escapeHtml(asset.createdAt ? new Date(asset.createdAt).toLocaleString("zh-CN", { hour12: false }) : "--")}</td><td>${canManageTraining ? `<button class="table-action danger" data-model-delete="${escapeHtml(asset.id)}">${icon("trash")}删除</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : `<div class="training-empty"><span>${icon("layers")}</span><h2>暂无可部署模型</h2><p>训练完成并找到权重后，会自动登记到这里。</p></div>`}
+    </section>
+    <section class="panel training-list-panel"><div class="panel-heading"><div><span>部署到机械臂</span><small>选择模型、工位和任务后启动 LeRobot rollout</small></div></div>
+      ${modelAssets.length ? `<form id="model-deploy-form" class="training-form"><label><span>选择模型版本</span><select name="modelId" required>${modelAssets.filter((asset) => asset.status === "ready").map((asset) => `<option value="${escapeHtml(asset.id)}">${escapeHtml(asset.name)} · ${escapeHtml(asset.purpose || asset.taskName || "未说明用途")} · ${escapeHtml(asset.id)}</option>`).join("")}</select></label><label><span>目标工位</span><select name="stationId" required><option value="">请选择已启用部署能力的工位</option>${state.stations.filter((station) => stationStatus(station) !== "offline" && (station.capabilities || []).some((capability) => ["lerobot.deployment", "lerobot.rollout"].includes(capability))).map((station) => `<option value="${escapeHtml(station.id)}" ${station.id === state.selectedStationId ? "selected" : ""}>${escapeHtml(station.name)} · ${escapeHtml(station.id)}</option>`).join("")}</select></label><label><span>任务描述</span><input name="task" placeholder="例如：移动药瓶到托盘" required /></label><div class="training-params-grid"><label><span>运行时长（秒）</span><input name="duration" type="number" min="1" max="3600" value="60" required /></label><label><span>推理帧率</span><input name="fps" type="number" min="1" max="60" value="30" required /></label></div><label class="training-confirm-check"><input name="confirmMotion" type="checkbox" required /><span>我已确认工作区安全，并明确允许机械臂实际运动</span></label><footer><button type="submit" class="primary-button">${icon("play")}启动部署</button></footer></form>` : `<div class="training-info-note">当前没有可部署模型。</div>`}
+    </section>
+    ${deploymentJobs.length ? `<section class="panel training-list-panel"><div class="panel-heading"><div><span>部署记录</span><small>模型部署任务状态</small></div></div><div class="table-wrap"><table class="training-table"><thead><tr><th>任务</th><th>模型</th><th>工位</th><th>状态</th><th>操作</th></tr></thead><tbody>${deploymentJobs.map((job) => `<tr><td><strong>${escapeHtml(job.name)}</strong><small>${escapeHtml(job.id)}</small></td><td>${escapeHtml(job.spec?.modelName || job.spec?.modelId || "--")}</td><td>${escapeHtml(job.stationId || "--")}</td><td><span class="training-status ${trainingStatusClass(job.status)}"><i></i>${trainingStatusLabel(job.status)}</span></td><td>${activeJobStatuses.has(job.status) ? `<button class="table-action danger" data-job-stop="${escapeHtml(job.id)}">${icon("x")}停止</button>` : "--"}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
   </div>`;
 };
 
@@ -1260,7 +1272,7 @@ const renderTrainingNewPage = () => {
       : `<strong class="status-chip warn">暂不支持</strong><span>${escapeHtml(preflight.message || "当前数据不满足策略要求")}</span><small>缺少：${escapeHtml((preflight.missing || []).join("、") || "源数据格式不支持")}</small>`
     : `<span>请先检查数据契约。缺少必需字段时不会强行生成。</span>`;
   return `<div class="training-page training-new-page"><div class="page-heading"><div><button class="ghost-button" data-training-back>${icon("chevron")}返回训练记录</button><span class="eyebrow">NEW MODEL TRAINING</span><h1>新建模型训练</h1><p>选择数据集和策略，平台会在提交前完成转换检查。</p></div></div><section class="panel training-wizard"><div class="training-wizard-heading"><h2>新建模型训练</h2>${renderTrainingSteps(step)}</div>
-    ${step === 1 ? `<form id="training-config-form" class="training-form"><label><span>训练名称</span><input name="name" value="${escapeHtml(draft.name)}" placeholder="例如：stack_bowls_act" required /></label><label><span>选择数据集</span><select name="datasetId" required><option value="">请选择原始或转换数据集</option>${datasets.map((dataset) => `<option value="${escapeHtml(dataset.id)}" ${draft.datasetId === dataset.id ? "selected" : ""}>${escapeHtml(dataset.name || dataset.id)} · ${escapeHtml(dataset.dataKindLabel || "数据集")}</option>`).join("")}</select><small class="field-note">原始真机/仿真数据会在本流程内先转换；已转换数据可直接进入训练。</small></label><label><span>选择模型</span><select name="strategy" required>${policies.map((policy) => `<option value="${escapeHtml(policy.id)}" ${draft.strategy === policy.id ? "selected" : ""}>${escapeHtml(policy.label)} · ${escapeHtml(policy.description)}</option>`).join("")}</select></label>${selectedDataset ? `<div class="training-dataset-summary"><span class="data-kind-badge ${isConvertedDatasetForTraining(selectedDataset) ? "converted" : "source"}">${escapeHtml(selectedDataset.dataKindLabel || "数据集")}</span><div><strong>${escapeHtml(selectedDataset.name || selectedDataset.id)}</strong><small>${escapeHtml(selectedDataset.id)} · ${selectedDataset.episodeCount || 0} 条 Episode</small></div></div>` : `<div class="training-info-note">请选择数据集后继续。模型训练只接受通过数据契约检查的数据。</div>`}<footer><span></span><button type="submit" class="primary-button">下一步${icon("chevron")}</button></footer></form>`
+    ${step === 1 ? `<form id="training-config-form" class="training-form"><label><span>训练名称</span><input name="name" value="${escapeHtml(draft.name)}" placeholder="例如：stack_bowls_act" required /></label><label><span>模型用途 / 任务描述</span><input name="taskDescription" value="${escapeHtml(draft.taskDescription || selectedDataset?.taskName || "")}" placeholder="例如：将三个碗依次堆叠到目标区域" required /><small class="field-note">这段描述会保存到模型资产，帮助以后区分多个 ACT 或其他策略模型。</small></label><label><span>选择数据集</span><select name="datasetId" required><option value="">请选择原始或转换数据集</option>${datasets.map((dataset) => `<option value="${escapeHtml(dataset.id)}" ${draft.datasetId === dataset.id ? "selected" : ""}>${escapeHtml(dataset.name || dataset.id)} · ${escapeHtml(dataset.dataKindLabel || "数据集")}</option>`).join("")}</select><small class="field-note">原始真机/仿真数据会在本流程内先转换；已转换数据可直接进入训练。</small></label><label><span>选择模型</span><select name="strategy" required>${policies.map((policy) => `<option value="${escapeHtml(policy.id)}" ${draft.strategy === policy.id ? "selected" : ""}>${escapeHtml(policy.label)} · ${escapeHtml(policy.description)}</option>`).join("")}</select></label>${selectedDataset ? `<div class="training-dataset-summary"><span class="data-kind-badge ${isConvertedDatasetForTraining(selectedDataset) ? "converted" : "source"}">${escapeHtml(selectedDataset.dataKindLabel || "数据集")}</span><div><strong>${escapeHtml(selectedDataset.name || selectedDataset.id)}</strong><small>${escapeHtml(selectedDataset.id)} · ${selectedDataset.episodeCount || 0} 条 Episode</small></div></div>` : `<div class="training-info-note">请选择数据集后继续。模型训练只接受通过数据契约检查的数据。</div>`}<footer><span></span><button type="submit" class="primary-button">下一步${icon("chevron")}</button></footer></form>`
       : step === 2 ? `<form id="training-params-form" class="training-form"><label><span>训练命令预览</span><textarea name="command" readonly>${escapeHtml(trainingCommandPreview(draft))}</textarea><small class="field-note">平台生成结构化训练参数，不直接执行用户输入的 Shell 命令。</small></label><div class="training-params-grid"><label><span>BATCH_SIZE</span><input name="batchSize" type="number" min="1" max="512" value="${escapeHtml(draft.params?.batchSize || 8)}" required /></label><label><span>STEPS</span><input name="steps" type="number" min="1" max="10000000" value="${escapeHtml(draft.params?.steps || 1000)}" required /></label><label><span>OPTIMIZER_LR</span><input name="learningRate" value="${escapeHtml(draft.params?.learningRate || "1e-4")}" required /></label><label><span>LOG_FREQ</span><input name="logFreq" type="number" min="1" value="${escapeHtml(draft.params?.logFreq || 100)}" required /></label></div><footer><button type="button" class="secondary-button" data-training-step-back>上一步</button><button type="submit" class="primary-button">下一步${icon("chevron")}</button></footer></form>`
       : `<div class="training-confirm"><div class="training-confirm-grid"><div><small>训练名称</small><strong>${escapeHtml(draft.name || "--")}</strong></div><div><small>模型策略</small><strong>${escapeHtml(policies.find((policy) => policy.id === draft.strategy)?.label || draft.strategy || "--")}</strong></div><div><small>数据集</small><strong>${escapeHtml(selectedDataset?.name || draft.datasetId || "--")}</strong></div><div><small>训练参数</small><strong>Batch ${escapeHtml(draft.params?.batchSize || 8)} · Steps ${escapeHtml(draft.params?.steps || 1000)}</strong></div></div><div class="training-preflight" data-training-preflight>${preflightContent}</div>${renderTrainingOperation(state.trainingOperation)}<footer><button type="button" class="secondary-button" data-training-step-back>上一步</button><button type="button" class="secondary-button" data-training-check ${state.trainingSubmitting ? "disabled" : ""}>检查数据</button><button type="button" class="primary-button" data-training-submit ${preflight?.status !== "compatible" || state.trainingSubmitting ? "disabled" : ""}>${state.trainingSubmitting ? "正在提交…" : "转换并创建训练"}</button></footer></div>`}
   </section></div>`;
@@ -1277,7 +1289,7 @@ const renderTrainingDetailPage = () => {
   const executorStatus = job.runtime?.executorStatus || "not_configured";
   const executorTitle = executorStatus === "completed" ? "训练已完成" : executorStatus === "failed" ? "训练执行失败" : executorStatus === "stopped" ? "训练已停止" : executorStatus === "running" ? "训练执行器已启动" : executorStatus === "preparing" ? "正在准备训练环境" : executorStatus === "queued" ? "训练执行器排队中" : "等待训练执行器";
   const executorMessage = executorStatus === "completed" ? "LeRobot 已完成训练并写入训练输出目录。" : executorStatus === "failed" ? "训练进程已退出，请查看上方训练终端中的错误信息。" : executorStatus === "stopped" ? "训练进程已停止。" : executorStatus === "running" ? "当前会话已进入训练阶段，日志会持续同步。" : executorStatus === "preparing" ? "正在启动 LeRobot 训练进程。" : executorStatus === "queued" ? "任务已登记，等待服务端启动 LeRobot 训练进程。" : "当前环境未配置 LeRobot 训练执行器。";
-  return `<div class="training-page training-detail-page"><div class="page-heading"><div><button class="ghost-button" data-training-back>${icon("chevron")}返回训练记录</button><span class="eyebrow">TRAINING DETAIL</span><h1>${escapeHtml(job.name)}</h1><p>${escapeHtml(job.id)} · ${escapeHtml(policy?.label || job.spec?.strategy || "--")}</p></div><div class="page-heading-actions">${activeJobStatuses.has(job.status) ? `<button class="danger-button" data-training-stop="${escapeHtml(job.id)}">${icon("x")}停止训练</button>` : ""}</div></div><section class="training-detail-summary"><div><small>状态</small><strong class="training-status ${trainingStatusClass(job.status)}"><i></i>${trainingStatusLabel(job.status)}</strong></div><div><small>模型</small><strong>${escapeHtml(policy?.label || job.spec?.strategy || "--")}</strong></div><div><small>训练数据</small><strong>${escapeHtml(dataset?.name || job.spec?.datasetId || "--")}</strong></div><div><small>数据来源</small><strong>${escapeHtml(dataset?.sourceDataKindLabel || "转换数据")}</strong></div><div><small>创建人</small><strong>${escapeHtml(job.requestedByName || job.requestedBy || "--")}</strong></div><div><small>创建时间</small><strong>${escapeHtml(job.createdAt ? new Date(job.createdAt).toLocaleString("zh-CN", { hour12: false }) : "--")}</strong></div></section><div class="training-pipeline"><div class="training-pipeline-step done"><b>1</b><span>数据转换</span><small>${conversionDone ? "已完成" : "未记录"}</small></div><i></i><div class="training-pipeline-step ${trainingStatusClass(job.status)}"><b>2</b><span>模型训练</span><small>${trainingStatusLabel(job.status)}</small></div></div><section class="panel training-terminal-panel"><div class="panel-heading"><div><span>训练终端</span><small>转换与训练事件实时同步</small></div><div class="training-terminal-actions"><span class="status-pill ${trainingStatusClass(job.status)}"><i></i>${trainingStatusLabel(job.status)}</span><button class="ghost-button" data-training-refresh>${icon("activity")}刷新日志</button></div></div><pre class="training-terminal" data-training-terminal>${escapeHtml(terminalText)}</pre></section><div class="training-detail-grid"><section class="panel training-log-panel"><div class="panel-heading"><div><span>事件明细</span><small>${events.length} 条任务事件</small></div></div><div class="training-log">${events.length ? events.map((event) => `<div class="training-log-row"><time>${escapeHtml(event.createdAt ? new Date(event.createdAt).toLocaleTimeString("zh-CN", { hour12: false }) : "--")}</time><span>${escapeHtml(event.message || event.type || "任务事件")}</span></div>`).join("") : `<div class="training-log-empty">暂无额外事件</div>`}</div></section><section class="panel training-metrics-panel"><div class="panel-heading"><div><span>训练指标</span><small>执行器接入后实时更新</small></div></div><div class="training-executor-note">${icon("activity")}<strong>${executorTitle}</strong><p>${executorMessage}</p></div><div class="training-config-summary"><div><small>策略</small><strong>${escapeHtml(job.spec?.lerobotPolicy || job.spec?.strategy || "--")}</strong></div><div><small>参数</small><strong>Batch ${escapeHtml(job.spec?.params?.batchSize || "--")} · Steps ${escapeHtml(job.spec?.params?.steps || "--")}</strong></div></div></section></div></div>`;
+  return `<div class="training-page training-detail-page"><div class="page-heading"><div><span class="eyebrow">TRAINING DETAIL</span><h1>${escapeHtml(job.name)}</h1><p>${escapeHtml(job.id)} · ${escapeHtml(policy?.label || job.spec?.strategy || "--")}</p></div><div class="page-heading-actions"><button class="ghost-button" data-training-back>${icon("chevron")}返回训练记录</button>${activeJobStatuses.has(job.status) ? `<button class="danger-button" data-training-stop="${escapeHtml(job.id)}">${icon("x")}停止训练</button>` : ""}</div></div><section class="training-detail-summary"><div><small>状态</small><strong class="training-status ${trainingStatusClass(job.status)}"><i></i>${trainingStatusLabel(job.status)}</strong></div><div><small>模型</small><strong>${escapeHtml(policy?.label || job.spec?.strategy || "--")}</strong></div><div><small>训练数据</small><strong>${escapeHtml(dataset?.name || job.spec?.datasetId || "--")}</strong></div><div><small>数据来源</small><strong>${escapeHtml(dataset?.sourceDataKindLabel || "转换数据")}</strong></div><div><small>创建人</small><strong>${escapeHtml(job.requestedByName || job.requestedBy || "--")}</strong></div><div><small>创建时间</small><strong>${escapeHtml(job.createdAt ? new Date(job.createdAt).toLocaleString("zh-CN", { hour12: false }) : "--")}</strong></div></section><div class="training-pipeline"><div class="training-pipeline-step done"><b>1</b><span>数据转换</span><small>${conversionDone ? "已完成" : "未记录"}</small></div><i></i><div class="training-pipeline-step ${trainingStatusClass(job.status)}"><b>2</b><span>模型训练</span><small>${trainingStatusLabel(job.status)}</small></div></div><section class="panel training-terminal-panel"><div class="panel-heading"><div><span>训练终端</span><small>转换与训练事件实时同步</small></div><div class="training-terminal-actions"><span class="status-pill ${trainingStatusClass(job.status)}"><i></i>${trainingStatusLabel(job.status)}</span><button class="ghost-button" data-training-refresh>${icon("activity")}刷新日志</button></div></div><pre class="training-terminal" data-training-terminal>${escapeHtml(terminalText)}</pre></section><div class="training-detail-grid"><section class="panel training-log-panel"><div class="panel-heading"><div><span>事件明细</span><small>${events.length} 条任务事件</small></div></div><div class="training-log">${events.length ? events.map((event) => `<div class="training-log-row"><time>${escapeHtml(event.createdAt ? new Date(event.createdAt).toLocaleTimeString("zh-CN", { hour12: false }) : "--")}</time><span>${escapeHtml(event.message || event.type || "任务事件")}</span></div>`).join("") : `<div class="training-log-empty">暂无额外事件</div>`}</div></section><section class="panel training-metrics-panel"><div class="panel-heading"><div><span>训练指标</span><small>执行器接入后实时更新</small></div></div><div class="training-executor-note">${icon("activity")}<strong>${executorTitle}</strong><p>${executorMessage}</p></div><div class="training-config-summary"><div><small>策略</small><strong>${escapeHtml(job.spec?.lerobotPolicy || job.spec?.strategy || "--")}</strong></div><div><small>参数</small><strong>Batch ${escapeHtml(job.spec?.params?.batchSize || "--")} · Steps ${escapeHtml(job.spec?.params?.steps || "--")}</strong></div></div></section></div></div>`;
 };
 
 const renderModelTrainingPage = () => state.trainingMode === "new" ? renderTrainingNewPage() : state.trainingMode === "detail" ? renderTrainingDetailPage() : renderTrainingListPage();
@@ -1662,15 +1674,16 @@ const refreshData = async ({ silent = false, forceRender = false } = {}) => {
   if (isModalOpen()) return { ok: false, skipped: "modal" };
   try {
     const previousCaptureJob = state.jobs.find((job) => job.id === state.captureJobId) || null;
-    const [stations, jobs, datasets, episodes, catalog, lerobotPolicies, storage, resources] = await Promise.all([
+    const [stations, jobs, datasets, episodes, catalog, lerobotPolicies, storage, resources, modelAssets] = await Promise.all([
       api.getStations(),
       api.getJobs(),
       api.getDatasets(),
-      api.getEpisodes(),
+      api.getEpisodes({ source: "original" }),
       api.getCatalog(),
       api.getLerobotPolicies(),
       api.getStorage(),
       api.getResources(),
+      api.getModels(),
     ]);
     let dataChanged = !sameJson(state.stations, stations)
       || !sameJson(state.jobs, jobs)
@@ -1678,6 +1691,7 @@ const refreshData = async ({ silent = false, forceRender = false } = {}) => {
       || !sameJson(state.episodes, episodes)
       || !sameJson(state.catalog, catalog)
       || !sameJson(state.lerobotPolicies, lerobotPolicies)
+      || !sameJson(state.modelAssets, modelAssets)
       || !sameJson(state.system, { storage, resources });
     state.stations = stations;
     state.jobs = jobs;
@@ -1698,6 +1712,7 @@ const refreshData = async ({ silent = false, forceRender = false } = {}) => {
     }
     state.catalog = catalog;
     state.lerobotPolicies = lerobotPolicies;
+    state.modelAssets = modelAssets;
     state.system = { storage, resources };
     if (state.currentUser.role === "admin") {
       const previousRequests = state.registrationRequests;
@@ -1822,13 +1837,78 @@ const bindInteractions = () => {
       button.disabled = false;
     }
   }));
+  document.querySelectorAll("[data-training-delete]").forEach((button) => button.addEventListener("click", async () => {
+    const jobId = button.dataset.trainingDelete;
+    if (!jobId || !window.confirm("确认删除这条训练记录及其训练输出？文件会先移入回收目录。")) return;
+    button.disabled = true;
+    try {
+      await api.deleteTraining(jobId);
+      await refreshData({ silent: true, forceRender: true });
+      showToast("训练记录已删除，训练输出已移入回收目录");
+    } catch (error) {
+      showToast(`删除训练记录失败：${error.message}`);
+      button.disabled = false;
+    }
+  }));
+  document.querySelectorAll("[data-model-delete]").forEach((button) => button.addEventListener("click", async () => {
+    const modelId = button.dataset.modelDelete;
+    if (!modelId || !window.confirm("确认删除这个模型资产？权重目录会先移入回收目录。")) return;
+    button.disabled = true;
+    try {
+      await api.deleteModel(modelId);
+      await refreshData({ silent: true, forceRender: true });
+      showToast("模型资产已删除，权重目录已移入回收目录");
+    } catch (error) {
+      showToast(`删除模型资产失败：${error.message}`);
+      button.disabled = false;
+    }
+  }));
+  document.querySelector("#model-deploy-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const stationId = String(data.get("stationId") || "");
+    const task = String(data.get("task") || "").trim();
+    if (!stationId || !task || data.get("confirmMotion") !== "on") return;
+    const submit = form.querySelector("button[type=submit]");
+    submit.disabled = true;
+    try {
+      const job = await api.createDeployment({
+        modelId: String(data.get("modelId") || ""),
+        stationId,
+        task,
+        duration: Number(data.get("duration") || 60),
+        fps: Number(data.get("fps") || 30),
+        confirmMotion: true,
+      });
+      await refreshData({ silent: true, forceRender: true });
+      showToast(`部署任务 ${job.id} 已创建，等待工位 Agent 启动`);
+    } catch (error) {
+      showToast(`创建部署失败：${error.message}`);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  document.querySelectorAll("[data-job-stop]").forEach((button) => button.addEventListener("click", async () => {
+    const jobId = button.dataset.jobStop;
+    if (!jobId || !window.confirm("确认停止这次模型部署？")) return;
+    button.disabled = true;
+    try {
+      await api.stopJob(jobId);
+      await refreshData({ silent: true, forceRender: true });
+      showToast("部署停止请求已发送");
+    } catch (error) {
+      showToast(`停止部署失败：${error.message}`);
+      button.disabled = false;
+    }
+  }));
 
   document.querySelector("#training-config-form")?.addEventListener("submit", (event) => {
     event.preventDefault();
     const form = event.currentTarget;
     if (!form.reportValidity()) return;
     const data = new FormData(form);
-    state.trainingDraft = { ...state.trainingDraft, name: String(data.get("name") || "").trim(), datasetId: String(data.get("datasetId") || ""), strategy: String(data.get("strategy") || "act") };
+    state.trainingDraft = { ...state.trainingDraft, name: String(data.get("name") || "").trim(), taskDescription: String(data.get("taskDescription") || "").trim(), datasetId: String(data.get("datasetId") || ""), strategy: String(data.get("strategy") || "act") };
     state.trainingPreflight = null;
     state.trainingStep = 2;
     renderAndBind();
@@ -1901,7 +1981,7 @@ const bindInteractions = () => {
         state.trainingPreflight = { ...state.trainingPreflight, message: "数据转换已完成，正在登记训练任务…" };
         renderAndBind();
       }
-      const training = await api.createTraining({ name: state.trainingDraft.name, datasetId: trainingDatasetId, strategy: state.trainingDraft.strategy, params: state.trainingDraft.params });
+      const training = await api.createTraining({ name: state.trainingDraft.name, taskDescription: state.trainingDraft.taskDescription, datasetId: trainingDatasetId, strategy: state.trainingDraft.strategy, params: state.trainingDraft.params });
       state.trainingOperation = { phase: "training", status: "queued", jobId: training.id, message: "训练任务已创建，等待 LeRobot 训练执行器…" };
       state.trainingJobId = training.id;
       state.trainingMode = "detail";
@@ -2203,6 +2283,26 @@ const bindInteractions = () => {
         showToast(`数据集 ${datasetId} 已删除`);
       } catch (error) {
         showToast(`删除数据集失败：${error.message}`);
+        event.currentTarget.disabled = false;
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-rename-dataset]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const datasetId = event.currentTarget.dataset.renameDataset;
+      const dataset = state.datasets.find((item) => item.id === datasetId);
+      if (!dataset) return;
+      const name = window.prompt(`请输入数据集 ${datasetId} 的新名称`, dataset.name || dataset.taskName || datasetId)?.trim();
+      if (!name || name === dataset.name) return;
+      event.currentTarget.disabled = true;
+      try {
+        await api.renameDataset(datasetId, name);
+        await refreshData({ silent: true, forceRender: true });
+        showToast(`数据集 ${datasetId} 已重命名`);
+      } catch (error) {
+        showToast(`重命名数据集失败：${error.message}`);
         event.currentTarget.disabled = false;
       }
     });

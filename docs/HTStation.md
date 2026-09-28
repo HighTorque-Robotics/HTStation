@@ -35,7 +35,7 @@ HTStation 是面向机械臂数据采集团队的内网工作台，负责账户�
 | 真实 RoboTwin 采集 | 已实现基础闭环 | 读取预设、生成任务级配置、启动 `collect_data.py`、扫描输出、manifest、SHA-256、上传登记 |
 | 数据资产 | 已实现 | 数据集/Episode 查询、组合筛选、服务端分页、详情、文件清单、单文件下载、ZIP 归档、删除与审计 |
 | LeRobot 数据转换 | 已实现第一阶段 | 支持 ACT、Diffusion、SmolVLA、π0、π0.5、π0_fast；RoboTwin HDF5 会经过 v0.6.1 写入器生成独立 LeRobot v3 产物，并对输出重新读取校验 |
-| 模型训练 | 已实现任务管理基础页 | 左侧“模型训练”统一承载数据契约检查、独立数据转换、训练参数配置、训练任务登记、状态和事件日志；实际 LeRobot 训练执行器待接入 |
+| 模型训练与部署 | 已实现第一阶段闭环 | 训练完成后自动登记模型权重资产；模型页支持填写用途、选择策略权重、目标工位和任务，经过运动确认后由 Station Agent 启动 `lerobot_rollout`，支持停止和事件日志 |
 | 采集人追踪 | 已实现 | 数据集保留发起任务的用户和显示名称，Agent 只表示执行工位，不覆盖采集人 |
 | 总览 | 已实现基础页 | 工位、任务、Episode、存储和异常概览；底部重复的“快捷入口”已删除 |
 | 采集配置 | 已实现基础页 | 管理员维护采集方式、仿真场景和任务配置 |
@@ -47,7 +47,7 @@ HTStation 是面向机械臂数据采集团队的内网工作台，负责账户�
 在当前工作区执行：
 
 ```text
- npm test       73/73 通过
+npm test       79/79 通过
 npm run check  通过
 git diff --check 通过
 ```
@@ -277,9 +277,19 @@ GET    /api/v1/stations
 POST   /api/v1/stations/register             # admin
 POST   /api/v1/stations/:id/hardware-discovery # admin
 POST   /api/v1/stations/:id/hardware          # 对应 Station Agent
-POST   /api/v1/jobs                            # robotwin.collection / lerobot.collection（spec.mode=manual_teaching 或 teleoperation）
+POST   /api/v1/jobs                            # robotwin.collection / lerobot.collection / model.deployment
 POST   /api/v1/jobs/:id/control                # LeRobot Episode 控制
 GET    /api/v1/policies/lerobot               # 当前登记的 LeRobot 策略与数据契约
+GET    /api/v1/training
+POST   /api/v1/training                        # admin/operator
+GET    /api/v1/training/:trainingId
+DELETE /api/v1/training/:trainingId           # admin/operator；训练输出移入回收目录
+GET    /api/v1/models                          # 已登记的模型权重资产
+GET    /api/v1/models/:modelId
+DELETE /api/v1/models/:modelId                # admin/operator；权重目录移入回收目录
+GET    /api/v1/deployments                     # 模型部署任务
+POST   /api/v1/deployments                     # 需要 confirmMotion=true，真实机械臂部署
+POST   /api/v1/datasets/:datasetId/rename      # admin/operator；只更新数据集显示名称
 POST   /api/v1/stations/:stationId/rename    # admin
 DELETE /api/v1/stations/:stationId           # admin
 POST   /api/v1/stations/:stationId/heartbeat # Agent
@@ -325,7 +335,7 @@ POST     /api/v1/replays
 POST     /api/v1/replays/:jobId/stop
 ```
 
-数据集查询支持 `stationId`、`status`、`q`、`jobId`、时间范围、排序和分页；Episode 查询支持 `datasetId`、`jobId`、`stationId`、`quality` 和分页。传入 `page`、`pageSize` 时返回 `{ items, total, page, pageSize }`，不传时保留兼容的数组响应。
+数据集查询支持 `stationId`、`status`、`q`、`jobId`、时间范围、排序和分页；Episode 查询支持 `datasetId`、`jobId`、`stationId`、`quality`、`source=original` 和分页。轨迹检查页面使用 `source=original`，不会展示模型训练生成的转换 Episode。传入 `page`、`pageSize` 时返回 `{ items, total, page, pageSize }`，不传时保留兼容的数组响应。
 
 数据转换先按当前策略重新检查源数据，再创建 `dataset.conversion` 任务。原生 LeRobot v3 数据采用独立副本路径；RoboTwin 原始 HDF5 使用 `apps/station-agent/src/robotwin_lerobot_v3.py` 和 LeRobot v0.6.1 写入器生成 `meta/info.json`、`meta/tasks.parquet`、`meta/stats.json` 及 Parquet 数据。RoboTwin 未显式提供 FPS 时，平台从源视频通过 `ffprobe` 读取真实帧率，不臆测空值；无法读取时才拒绝转换。转换完成后会重新读取元数据、任务表、Parquet 行数、动作/状态有限值、特征和 Episode 数；闭环失败会删除未登记的产物并保留采集源。RoboTwin 的 `observation.state` 采用当前 `joint_action`，`action` 采用下一帧 `joint_action`，该语义会写入转换清单；没有点云、相机或指令时直接不可转换，不会强行生成。
 

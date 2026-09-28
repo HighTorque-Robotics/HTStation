@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { runHardwareDiscoveryJob } from "./device-discovery-runner.mjs";
 import { realDeviceProbe, resolveHardwareProbeConfig } from "./device-probe.mjs";
 import { runLerobotJob } from "./lerobot-runner.mjs";
+import { runLerobotDeploymentJob } from "./lerobot-deployment-runner.mjs";
 import { createPreviewHub } from "./preview-hub.mjs";
 import { runRobotwinJob } from "./robotwin-runner.mjs";
 import { resumePendingUploads } from "./uploader.mjs";
@@ -101,6 +102,9 @@ const readGpuInfo = async () => {
 
 export const loadConfig = (env = process.env) => {
   const hardwareProbeConfig = resolveHardwareProbeConfig({ env });
+  const configuredCapabilities = String(env.HTSTATION_AGENT_CAPABILITIES || "hardware.discovery,lerobot.collection,lerobot.deployment,robotwin.collection,robotwin.replay")
+    .split(",").map((item) => item.trim()).filter(Boolean);
+  if (configuredCapabilities.includes("lerobot.collection") && !configuredCapabilities.includes("lerobot.deployment")) configuredCapabilities.push("lerobot.deployment");
   return {
     serverUrl: normalizeServerUrl(env.HTSTATION_AGENT_SERVER_URL || "http://127.0.0.1:4173"),
     statusHost: String(env.HTSTATION_AGENT_STATUS_HOST || "127.0.0.1"),
@@ -111,8 +115,7 @@ export const loadConfig = (env = process.env) => {
     jobPollIntervalMs: numberFromEnv(env.HTSTATION_AGENT_JOB_POLL_INTERVAL_MS, 1000),
     mockEpisodeMs: numberFromEnv(env.HTSTATION_AGENT_MOCK_EPISODE_MS, 100),
     enableJobPolling: env.HTSTATION_AGENT_ENABLE_JOB_POLLING !== "false",
-    capabilities: String(env.HTSTATION_AGENT_CAPABILITIES || "hardware.discovery,lerobot.collection,robotwin.collection,robotwin.replay")
-      .split(",").map((item) => item.trim()).filter(Boolean),
+    capabilities: configuredCapabilities,
     runner: String(env.HTSTATION_AGENT_RUNNER || "mock").trim().toLowerCase(),
     robotwinRoot: env.HTSTATION_ROBOTWIN_ROOT || null,
     robotwinPython: env.HTSTATION_ROBOTWIN_PYTHON || "python3",
@@ -199,6 +202,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
     input.job.kind === "hardware.discovery"
       ? runHardwareDiscoveryJob(input)
       : input.job.kind === "lerobot.collection" ? runLerobotJob(input)
+        : input.job.kind === "model.deployment" ? runLerobotDeploymentJob(input)
       : config.runner === "robotwin" ? runRobotwinJob(input) : runMockJob(input)
   ));
   let stopped = true;

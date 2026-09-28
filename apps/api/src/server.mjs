@@ -69,6 +69,24 @@ export const createHTStation = async ({
       };
     });
   }
+  const unnamedDerivedDatasets = store.snapshot().datasets.filter((dataset) => (
+    !dataset.name
+    && (dataset.sourceDatasetId || dataset.storage?.class === "derived" || dataset.conversionId || dataset.manifest?.conversion?.sourceDatasetId)
+  ));
+  if (unnamedDerivedDatasets.length) {
+    await store.transaction((draft) => {
+      unnamedDerivedDatasets.forEach((dataset) => {
+        const source = draft.datasets.find((item) => item.id === dataset.sourceDatasetId);
+        dataset.name = `${source?.name || source?.taskName || dataset.taskName || dataset.id} · ${dataset.strategy || "转换数据"}`;
+        const current = draft.datasets.find((item) => item.id === dataset.id);
+        if (current) {
+          current.name = dataset.name;
+          current.updatedAt = new Date().toISOString();
+        }
+      });
+      return null;
+    });
+  }
   const auth = new AuthService({ store });
   await auth.ensureDefaults();
   const adapter = new MockRoboTwinAdapter(adapterOptions);

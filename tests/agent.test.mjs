@@ -59,6 +59,11 @@ test("Station Agent 从环境读取工位配置", () => {
   });
 });
 
+test("Station Agent 配置了采集能力时自动声明模型部署能力", () => {
+  const config = loadConfig({ HTSTATION_AGENT_CAPABILITIES: "hardware.discovery,lerobot.collection,robotwin.collection" });
+  assert.deepEqual(config.capabilities, ["hardware.discovery", "lerobot.collection", "robotwin.collection", "lerobot.deployment"]);
+});
+
 test("Station Agent 无需预置工位 ID 和 Token 也能启动并等待登录绑定", async () => {
   const config = loadConfig({ HTSTATION_AGENT_SERVER_URL: "http://server:4173" });
   assert.equal(config.stationId, null);

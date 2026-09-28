@@ -85,7 +85,10 @@ const readDirectoryUsage = async (rootPath) => {
 
   while (directories.length > 0) {
     const currentPath = directories.pop();
-    const entries = await readdir(currentPath, { withFileTypes: true });
+    const entries = await readdir(currentPath, { withFileTypes: true }).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
     for (const entry of entries) {
       const entryPath = join(currentPath, entry.name);
       if (entry.isDirectory()) {
@@ -93,7 +96,12 @@ const readDirectoryUsage = async (rootPath) => {
         continue;
       }
       if (!entry.isFile()) continue;
-      const file = await stat(entryPath);
+      // 状态文件采用临时文件写入后原子替换；扫描期间文件可能已经被 rename/unlink。
+      const file = await stat(entryPath).catch((error) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!file) continue;
       usedBytes += file.size;
       fileCount += 1;
     }

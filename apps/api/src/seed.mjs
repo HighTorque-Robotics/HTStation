@@ -5,6 +5,8 @@ export const createInitialState = () => ({
   // 工位、任务、数据集和轨迹必须通过真实 API 创建，干净环境默认全部为空。
   stations: [],
   jobs: [],
+  modelAssets: [],
+  trainingTrash: [],
   datasets: [],
   episodes: [],
   events: [],

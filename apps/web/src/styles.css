@@ -658,6 +658,12 @@ svg {
   font-weight: 500;
 }
 
+.panel-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .ghost-button,
 .secondary-button,
 .danger-button,
@@ -2416,6 +2422,8 @@ td:first-child small {
 .training-empty { display: grid; place-items: center; gap: 9px; min-height: 280px; padding: 30px; color: var(--muted); text-align: center; }
 .training-empty > svg { width: 34px; height: 34px; color: var(--green); }
 .training-empty h2 { margin: 0; color: var(--text-primary); font-size: 17px; }
+.training-confirm-check { display: flex !important; flex-direction: row !important; align-items: center; gap: 9px; }
+.training-confirm-check input { width: 16px; height: 16px; accent-color: var(--green); }
 .training-empty p { margin: 0 0 8px; font-size: 11px; }
 .training-new-page .page-heading { display: block; }
 .training-new-page .page-heading .ghost-button { margin-bottom: 18px; }

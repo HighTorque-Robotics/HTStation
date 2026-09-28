@@ -819,6 +819,7 @@ export class DataService {
       missing: preflight.missing,
       warnings: preflight.warnings,
     });
+    const policy = getPolicy(policyId);
     const source = this.store.snapshot().datasets.find((item) => item.id === sourceDatasetId);
     const effectiveFps = preflight.fps || (Number.isInteger(Number(fps)) && Number(fps) > 0 ? Number(fps) : null);
     invariant(!preflight.requiredFps || effectiveFps, 422, "FPS_REQUIRED", "无法从 RoboTwin 仿真视频读取有效帧率，请提供转换 FPS");
@@ -858,7 +859,6 @@ export class DataService {
     } else {
       await cp(sourceRoot, targetRoot, { recursive: true, errorOnExist: true });
     }
-    const policy = getPolicy(policyId);
     const copiedManifest = await scanDatasetDirectory(targetRoot);
     let copiedInfo = {};
     try {
@@ -915,6 +915,7 @@ export class DataService {
       jobId,
       sourceDatasetId,
       conversionId,
+      name: `${source.name || source.taskName || sourceDatasetId} · ${policy.label}`,
       strategy: policyId,
       provider: "lerobot",
       format: "lerobot-v3",
@@ -1103,6 +1104,29 @@ export class DataService {
     const dataset = this.store.snapshot().datasets?.find((item) => item.id === id);
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
     return dataset.manifest?.files || [];
+  }
+
+  async renameDataset(id, name, renamedBy) {
+    const nextName = typeof name === "string" ? name.trim() : "";
+    invariant(nextName, 400, "NAME_REQUIRED", "数据集名称不能为空");
+    invariant(nextName.length <= 128, 400, "NAME_TOO_LONG", "数据集名称不能超过 128 个字符");
+    return this.store.transaction((draft) => {
+      const dataset = draft.datasets?.find((item) => item.id === id);
+      invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${id} 不存在`);
+      const previousName = dataset.name || dataset.id;
+      dataset.name = nextName;
+      dataset.updatedAt = isoNow();
+      draft.auditLogs ||= [];
+      draft.auditLogs.push({
+        id: randomUUID(),
+        action: "dataset.renamed",
+        actorId: renamedBy,
+        targetId: id,
+        createdAt: isoNow(),
+        data: { previousName, name: nextName },
+      });
+      return dataset;
+    });
   }
 
   async deleteDataset(id, deletedBy) {

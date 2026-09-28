@@ -103,6 +103,7 @@ test("转换任务完成后登记策略和产物数据集", async () => {
     assert.equal(finished.spec.strategy, "pi0");
     assert.ok(finished.datasetId);
     const converted = service.listDatasets({ jobId: job.id })[0];
+    assert.equal(converted.name, "源数据 · π0");
     assert.equal(converted.strategy, "pi0");
     assert.equal(converted.dataKind, "converted");
     assert.equal(converted.dataKindLabel, "转换数据");
@@ -112,6 +113,8 @@ test("转换任务完成后登记策略和产物数据集", async () => {
     assert.equal(convertedEpisode.dataKind, "converted");
     assert.equal(convertedEpisode.dataKindLabel, "转换数据");
     assert.equal(convertedEpisode.sourceDataKindLabel, "真机采集");
+    assert.equal(service.listEpisodes({ source: "original" }).some((episode) => episode.datasetId === converted.id), false);
+    assert.equal(service.listEpisodes({ source: "original" }).some((episode) => episode.datasetId === "DS-SOURCE"), true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

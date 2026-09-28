@@ -95,6 +95,18 @@ export const api = {
   getTrainingJob: (jobId) => request(`/training/${encodeURIComponent(jobId)}`),
   getTrainingEvents: (jobId) => request(`/training/${encodeURIComponent(jobId)}/events`),
   createTraining: (body) => request("/training", json("POST", body)),
+  deleteTraining: (jobId) => request(`/training/${encodeURIComponent(jobId)}`, { method: "DELETE" }),
+  getModels: (params = {}) => {
+    const query = new URLSearchParams(params).toString();
+    return request(`/models${query ? `?${query}` : ""}`);
+  },
+  getModel: (modelId) => request(`/models/${encodeURIComponent(modelId)}`),
+  deleteModel: (modelId) => request(`/models/${encodeURIComponent(modelId)}`, { method: "DELETE" }),
+  getDeployments: (params = {}) => {
+    const query = new URLSearchParams(params).toString();
+    return request(`/deployments${query ? `?${query}` : ""}`);
+  },
+  createDeployment: (body) => request("/deployments", json("POST", body)),
   updateCatalog: (body) => request("/catalog/robotwin", json("PUT", body)),
   getJobs: () => request("/jobs"),
   getJob: (jobId) => request(`/jobs/${encodeURIComponent(jobId)}`),
@@ -107,6 +119,7 @@ export const api = {
     return request(`/episodes${query ? `?${query}` : ""}`);
   },
   getEpisodeInspection: (episodeId) => request(`/episodes/${encodeURIComponent(episodeId)}/inspection`),
+  renameDataset: (datasetId, name) => request(`/datasets/${encodeURIComponent(datasetId)}/rename`, json("POST", { name })),
   deleteDataset: (datasetId) => request(`/datasets/${encodeURIComponent(datasetId)}`, { method: "DELETE" }),
   inspectDatasetForPolicy: (datasetId, strategy, { fps = null } = {}) => {
     const params = new URLSearchParams({ strategy });
