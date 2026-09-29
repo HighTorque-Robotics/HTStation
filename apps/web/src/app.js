@@ -338,7 +338,7 @@ const renderActiveTask = (task, { embedded = false } = {}) => {
   return `<${wrapper} class="active-task-card">${embedded ? "" : `<div class="panel-heading"><div><span class="live-dot"></span><span>任务监控</span></div><button class="ghost-button">任务详情${icon("chevron")}</button></div>`}
     <div class="task-title"><span class="task-symbol">${icon("radio")}</span><div><small>${escapeHtml(task.id)}</small><h2>${escapeHtml(task.name)}</h2><p>${escapeHtml(taskSource(task))} · ${escapeHtml(taskScene(task))}</p></div><span class="running-badge">${escapeHtml(taskStatusLabel(task.status, task.kind))}</span></div>
     <div class="progress-copy"><span>${progressLabel}</span><strong>${progressValue}</strong></div>
-    <div class="progress-track"><i style="width:${Math.max(0, Math.min(100, progressPercent))}%"></i></div>
+    <div class="progress-track"><i style="--progress-ratio:${Math.max(0, Math.min(100, progressPercent)) / 100}"></i></div>
     <div class="task-stats"><div><small>当前工位</small><strong>${escapeHtml(task.stationId || "平台服务")}</strong></div><div><small>任务负责人</small><strong>${escapeHtml(taskOwner(task))}</strong></div><div><small>启动时间</small><strong>${escapeHtml(taskStartedAt(task))}</strong></div><div><small>完成进度</small><strong>${Math.max(0, Math.min(100, progressPercent))}%</strong></div></div>
     <div class="task-foot"><span class="task-live-message">${icon(statusIcon)}<span>${escapeHtml(statusMessage)}</span></span><time class="task-updated">更新于 ${escapeHtml(taskUpdatedAt(task))}</time>${task.kind === "lerobot.collection" ? `<button class="primary-button" data-enter-capture="${escapeHtml(task.id)}">进入采集界面</button>` : `<button class="danger-button" id="stop-task" data-task-id="${escapeHtml(task.id)}" ${task.status === "stopping" || uploading ? "disabled" : ""}>停止任务</button>`}</div>
   </${wrapper}>`;
@@ -589,7 +589,7 @@ const renderBrowserUploadNotice = () => {
     : progress.status === "retrying" ? "数据集上传遇到网络问题" : `未完成上传：${progress.name}`;
   return `<section class="asset-upload-notice ${escapeHtml(progress.status)}" aria-live="polite">
     <div class="asset-upload-notice-head"><span class="asset-upload-notice-icon">${icon(progress.status === "retrying" ? "wifi" : "activity")}</span><div><strong>${escapeHtml(title)}</strong><small data-upload-status>${escapeHtml(uploadStatusText(progress))}</small>${errorMessage}</div></div>
-    <div class="asset-upload-progress"><div class="asset-upload-progress-meta"><span data-upload-progress-detail>${escapeHtml(detail)}</span><strong data-upload-percent>${progress.percent}%</strong></div><div class="asset-upload-progress-track"><i data-upload-progress-bar style="width:${Math.max(0, Math.min(100, progress.percent))}%"></i></div></div>
+    <div class="asset-upload-progress"><div class="asset-upload-progress-meta"><span data-upload-progress-detail>${escapeHtml(detail)}</span><strong data-upload-percent>${progress.percent}%</strong></div><div class="asset-upload-progress-track"><i data-upload-progress-bar style="--progress-ratio:${Math.max(0, Math.min(100, progress.percent)) / 100}"></i></div></div>
     ${action}
   </section>`;
 };
@@ -609,7 +609,7 @@ const updateBrowserUploadNotice = () => {
   const percent = container.querySelector("[data-upload-percent]");
   if (percent) percent.textContent = `${progress.percent}%`;
   const bar = container.querySelector("[data-upload-progress-bar]");
-  if (bar) bar.style.width = `${Math.max(0, Math.min(100, progress.percent))}%`;
+  if (bar) bar.style.setProperty("--progress-ratio", String(Math.max(0, Math.min(100, progress.percent)) / 100));
 };
 
 const setBrowserUploadProgress = (progress) => {
@@ -1322,31 +1322,24 @@ const renderApp = () => {
   }).join("");
   app.innerHTML = `
     <div class="app-shell">
-      <aside class="sidebar" aria-label="主导航">
-        <div class="brand">${brandLogo()}<span><strong>HT</strong>Station</span></div>
-        <div class="scope-label">数据采集平台</div>
-        <nav>
-          <a class="${state.currentView === "overview" ? "active" : ""}" href="#overview">${icon("grid")}<span>总览</span></a>
-          <a class="${["collection", "capture"].includes(state.currentView) ? "active" : ""}" href="#collection">${icon("radio")}<span>采集中心</span></a>
-          <a class="${state.currentView === "datasets" ? "active" : ""}" href="#datasets">${icon("database")}<span>数据资产</span></a>
-          <a class="${state.currentView === "trajectory" ? "active" : ""}" href="#trajectory">${icon("activity")}<span>轨迹检查</span></a>
-          <a class="${state.currentView === "training" ? "active" : ""}" href="#training">${icon("flask")}<span>模型训练</span></a>
-        </nav>
-        <div class="scope-label secondary">系统</div>
-        <nav>
-          <a class="${state.currentView === "stations" ? "active" : ""}" href="#stations">${icon("monitor")}<span>工位管理</span></a>
-          ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "catalog" ? "active" : ""}" href="#catalog">${icon("layers")}<span>采集配置</span></a>` : ""}
-          ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "accounts" ? "active" : ""}" href="#accounts">${icon("user")}<span>账户管理</span></a>` : ""}
-        </nav>
-        <div class="sidebar-foot">
-          <span class="agent-dot"></span>
-          <span><strong>${state.apiOnline ? "服务端同步正常" : "服务端未连接"}</strong><small>${state.stations.length} 个工位 · ${onlineStations} 个在线</small></span>
-        </div>
-      </aside>
-
       <main class="workspace">
         <header class="topbar">
-          <div class="breadcrumb"><span>${state.currentView === "overview" ? "数据平台" : ["stations", "catalog", "accounts"].includes(state.currentView) ? "系统" : state.currentView === "training" ? "训练平台" : ["datasets", "trajectory"].includes(state.currentView) ? "数据管理" : "采集中心"}</span>${icon("chevron")}<strong>${state.currentView === "overview" ? "总览" : state.currentView === "stations" ? "工位管理" : state.currentView === "datasets" ? "数据资产" : state.currentView === "trajectory" ? "轨迹检查" : state.currentView === "training" ? "模型训练" : state.currentView === "catalog" ? "采集配置" : state.currentView === "accounts" ? "账户管理" : state.currentView === "capture" ? "单臂手动示教" : "采集任务"}</strong></div>
+          <a class="topbar-brand" href="#overview" aria-label="HTStation 总览">${brandLogo()}<span class="topbar-brand-copy"><strong>HTStation</strong><small>DATA WORKSPACE</small></span></a>
+          <nav class="global-nav" aria-label="工作区导航">
+            <div class="global-nav-section">
+              <a class="${state.currentView === "overview" ? "active" : ""}" href="#overview">${icon("grid")}<span>总览</span></a>
+              <a class="${["collection", "capture"].includes(state.currentView) ? "active" : ""}" href="#collection">${icon("radio")}<span>采集中心</span></a>
+              <a class="${state.currentView === "datasets" ? "active" : ""}" href="#datasets">${icon("database")}<span>数据资产</span></a>
+              <a class="${state.currentView === "trajectory" ? "active" : ""}" href="#trajectory">${icon("activity")}<span>轨迹检查</span></a>
+              <a class="${state.currentView === "training" ? "active" : ""}" href="#training">${icon("flask")}<span>模型训练</span></a>
+            </div>
+            <span class="global-nav-divider" aria-hidden="true"></span>
+            <div class="global-nav-section global-nav-section-system">
+              <a class="${state.currentView === "stations" ? "active" : ""}" href="#stations">${icon("monitor")}<span>工位管理</span></a>
+              ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "catalog" ? "active" : ""}" href="#catalog">${icon("layers")}<span>采集配置</span></a>` : ""}
+              ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "accounts" ? "active" : ""}" href="#accounts">${icon("user")}<span>账户管理</span></a>` : ""}
+            </div>
+          </nav>
           <div class="top-actions">
             <span class="network-state">${icon("wifi")}${state.apiOnline ? "服务端在线" : "服务端未连接"}</span>
             <button class="station-switch ${canSelectStation ? "" : "locked"}" id="station-switch" ${canSelectStation ? "" : "disabled title=\"普通操作员使用绑定工位\""}>${icon("monitor")}<span>${stationLabelText}</span>${canSelectStation ? icon("chevron") : icon("archive")}</button>
@@ -1354,7 +1347,7 @@ const renderApp = () => {
           </div>
         </header>
 
-        <section class="page" id="page-content">
+        <section class="page page-${state.currentView}" id="page-content">
           <div class="page-heading">
             <div><span class="eyebrow">COLLECTION CENTER</span><h1>采集中心</h1><p>统一管理 RoboTwin 仿真和 LeRobot 实机采集任务。</p></div>
             <div class="page-heading-actions"><button class="secondary-button" id="create-lerobot-task" ${canOperate && state.boundStationId ? "" : "disabled title=\"需要在已绑定 Agent 的本机工位创建\""}>${icon("radio")}单臂手动示教</button><button class="secondary-button" id="create-lerobot-teleop-task" ${canOperate && state.boundStationId ? "" : "disabled title=\"需要在已绑定 Agent 的本机工位创建\""}>${icon("radio")}主从摇操采集</button><button class="primary-button" id="create-task" ${canOperate ? "" : "disabled title=\"只读账户不能创建任务\""}>${icon("plus")}新建仿真采集</button></div>
@@ -1495,11 +1488,20 @@ const renderApp = () => {
 };
 
 const openModal = (id) => {
-  document.getElementById(id)?.classList.remove("hidden");
+  const modal = document.getElementById(id);
+  if (!modal) return;
+  modal.classList.remove("hidden", "closing");
 };
 
 const closeModal = (id) => {
-  document.getElementById(id)?.classList.add("hidden");
+  const modal = document.getElementById(id);
+  if (!modal || modal.classList.contains("hidden")) return;
+  modal.classList.add("closing");
+  window.setTimeout(() => {
+    if (!modal.classList.contains("closing")) return;
+    modal.classList.add("hidden");
+    modal.classList.remove("closing");
+  }, 180);
 };
 
 const showToast = (message) => {
@@ -1509,7 +1511,10 @@ const showToast = (message) => {
   toast.className = "toast";
   toast.textContent = message;
   region.append(toast);
-  window.setTimeout(() => toast.remove(), 3200);
+  window.setTimeout(() => {
+    toast.classList.add("is-leaving");
+    window.setTimeout(() => toast.remove(), 160);
+  }, 3040);
 };
 
 const waitForJobTerminal = async (jobId, timeoutMs = 120000) => {
@@ -2922,7 +2927,7 @@ const bindInteractions = () => {
     });
   });
 
-  document.querySelectorAll(".sidebar a").forEach((link) => {
+  document.querySelectorAll(".global-nav a, .topbar-brand").forEach((link) => {
     link.addEventListener("click", (event) => {
       const view = link.getAttribute("href")?.replace(/^#/, "");
       if (["overview", "collection", "stations", "datasets", "trajectory", "training", "catalog", "accounts"].includes(view)) {
@@ -2967,7 +2972,7 @@ window.addEventListener("keydown", (event) => {
     }
   }
   if (event.key !== "Escape") return;
-  document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((modal) => modal.classList.add("hidden"));
+  document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((modal) => closeModal(modal.id));
 });
 
 window.addEventListener("beforeunload", (event) => {
