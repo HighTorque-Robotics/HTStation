@@ -264,42 +264,6 @@ Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量、G
 
 每台工位电脑第一次使用时，先在仓库根目录执行 `cp .env.example .env`，再按上面的角色说明填写本机配置。`start-agent.sh` 会在真实 Runner 模式下检查 RoboTwin 路径和 Python；默认 mock Runner 不要求 RoboTwin。`start:robotwin` 仍保留为 `start-agent.sh` 的兼容别名；两个启动脚本都读取本机 `.env`，按 `Ctrl+C` 只停止当前脚本启动的进程。
 
-## Qt 启动器
-
-Qt 启动器分为服务器版和工位版：`apps/launcher/` 的服务器版启动 API 与 Station Agent；`apps/station-launcher/` 的工位版只启动本机 Station Agent，并打开配置的中心服务网页。两个启动器都只保存用户选择的目录，不依赖固定的仓库路径。
-
-普通使用者不需要安装 Qt 编译环境。Linux amd64 用户可以从 GitHub Releases 下载对应的
-`htstation-launcher-版本号-Linux.deb`，然后执行：
-
-```bash
-sudo apt install ./htstation-launcher-0.1.0-Linux.deb
-```
-
-该安装包已包含 Qt 运行库和平台插件；安装后仍需准备 Node.js、npm，并在 HTStation 根目录执行
-`npm install`。启动器中选择包含 `package.json`、`apps/api` 和 `apps/station-agent` 的 HTStation 根目录，配置 Agent 服务地址和 Runner，然后点击“启动服务”。
-
-维护者需要 Qt 6.5+（Core、Widgets、Network）和 CMake 才能从源码构建。在仓库根目录执行：
-
-```bash
-cmake -S apps/launcher -B apps/launcher/build -DCMAKE_BUILD_TYPE=Release
-cmake --build apps/launcher/build
-cd apps/launcher/build
-cpack -G DEB
-```
-
-工位版构建命令如下：
-
-```bash
-cmake -S apps/station-launcher -B apps/station-launcher/build -DCMAKE_BUILD_TYPE=Release
-cmake --build apps/station-launcher/build
-cd apps/station-launcher/build
-cpack -G DEB
-```
-
-服务器版和工位版生成的 `.deb` 都位于对应的 `build/` 目录，可作为 GitHub Release 附件上传。工位版启动器中应将“中心服务地址”配置为服务器地址，而不是本机 API 地址。
-
-不要提交两个启动器的 `build/` 或 `.qtcreator/` 目录，这些目录属于本机编译产物和 IDE 配置。
-
 ## Docker Compose
 
 ```bash
