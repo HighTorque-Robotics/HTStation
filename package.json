@@ -17,7 +17,9 @@
   "scripts": {
     "dev": "node apps/api/src/server.mjs",
     "agent": "node apps/station-agent/src/agent.mjs",
-    "start:robotwin": "./start.sh",
+    "start:server": "./start.sh",
+    "start:agent": "./start-agent.sh",
+    "start:robotwin": "./start-agent.sh",
     "start:all": "node scripts/start-all.mjs",
     "backup:data": "node scripts/backup-data.mjs",
     "restore:data": "node scripts/restore-data.mjs",

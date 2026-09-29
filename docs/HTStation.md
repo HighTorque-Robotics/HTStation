@@ -129,7 +129,8 @@ HTStation/
 ├── tests/                   # node:test 单元/API/Agent 测试
 ├── docs/HTStation.md        # 本唯一综合文档
 ├── README.md                # 快速启动和部署入口
-└── start.sh                 # 服务端 + Agent 一键启动
+├── start.sh                 # 服务器设备：只启动服务端
+└── start-agent.sh           # 工位设备：只启动 Station Agent
 ```
 
 主要模块：
@@ -385,10 +386,20 @@ HTSTATION_EXECUTION_MODE=agent
 
 RoboTwin 仿真转换器在 `HTSTATION_LEROBOT_PYTHON` 指定的 LeRobot v0.6.1 环境中运行；该环境还需安装 `apps/station-agent/requirements-conversion.txt` 中的 `h5py`。若未配置 FPS，仿真数据预检查会保持不可转换，平台不会根据经验值猜测采样频率。
 
-启动服务端和本机 Agent：
+服务器设备启动 HTStation 服务端：
 
 ```bash
 ./start.sh
+# 或
+npm run start:server
+```
+
+普通工位设备只启动本机 Station Agent：
+
+```bash
+HTSTATION_AGENT_SERVER_URL=http://服务器局域网IP:4173 ./start-agent.sh
+# 或
+npm run start:agent
 ```
 
 开发模式也可分开启动：

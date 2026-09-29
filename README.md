@@ -94,15 +94,23 @@ cp .env.example .env
 # 编辑 .env，填写本机的 HTSTATION_ROBOTWIN_ROOT 和 HTSTATION_ROBOTWIN_PYTHON
 ```
 
-配置完成后，可以直接使用根目录的一键脚本启动服务端和真实 Agent：
+服务器设备只启动 HTStation 服务端，不需要占用工位 Agent 的 4174 端口：
 
 ```bash
 ./start.sh
 # 或
-npm run start:robotwin
+npm run start:server
 ```
 
-脚本会读取本机 `.env`，默认使用仓库下的 `HTStationData` 持久化目录；按 `Ctrl+C` 会同时停止服务端和 Agent。`.env` 已被 Git 忽略，不会把本机路径提交到仓库。
+普通工位设备只启动本机 Station Agent，并通过服务器局域网地址连接中心服务：
+
+```bash
+HTSTATION_AGENT_SERVER_URL=http://服务器局域网IP:4173 ./start-agent.sh
+# 或
+npm run start:agent
+```
+
+需要真实 RoboTwin 采集时，在工位 `.env` 中配置 `HTSTATION_AGENT_RUNNER=robotwin`、`HTSTATION_ROBOTWIN_ROOT` 和 `HTSTATION_ROBOTWIN_PYTHON`。`start-agent.sh` 会在真实 Runner 模式下检查这些配置；默认 mock Runner 不要求 RoboTwin。`start:robotwin` 仍保留为 `start-agent.sh` 的兼容别名。两个脚本都读取本机 `.env`，按 `Ctrl+C` 只停止当前脚本启动的进程。
 
 ## Qt 启动器
 
