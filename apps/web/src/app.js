@@ -1304,6 +1304,22 @@ const renderApp = () => {
   const stationLabelText = selectedStation ? `${selectedStation.name} · ${selectedStation.id}` : "未绑定工位";
   const canOperate = ["admin", "operator"].includes(state.currentUser?.role);
   const readyCameras = (selectedStation?.hardwareDevices || []).filter((device) => device.kind === "camera" && device.ready);
+  const currentViewLabel = {
+    overview: "总览",
+    collection: "采集中心",
+    capture: "单臂手动示教",
+    datasets: "数据资产",
+    trajectory: "轨迹检查",
+    training: "模型训练",
+    stations: "工位管理",
+    catalog: "采集配置",
+    accounts: "账户管理",
+  }[state.currentView] || "工作区";
+  const currentViewGroup = ["stations", "catalog", "accounts"].includes(state.currentView)
+    ? "系统"
+    : ["datasets", "trajectory"].includes(state.currentView)
+      ? "数据管理"
+      : state.currentView === "training" ? "训练平台" : "数据采集平台";
   const cameraRoleLabels = { left_wrist: "左腕", right_wrist: "右腕", wrist: "腕部", top: "顶部" };
   const defaultCameraRoles = readyCameras.length >= 3
     ? ["left_wrist", "right_wrist", "top"]
@@ -1322,24 +1338,27 @@ const renderApp = () => {
   }).join("");
   app.innerHTML = `
     <div class="app-shell">
+      <aside class="sidebar" aria-label="主导航">
+        <a class="brand" href="#overview" aria-label="HTStation 总览">${brandLogo()}<span><strong>HT</strong>Station</span></a>
+        <div class="scope-label">工作区</div>
+        <nav>
+          <a class="${state.currentView === "overview" ? "active" : ""}" href="#overview">${icon("grid")}<span>总览</span></a>
+          <a class="${["collection", "capture"].includes(state.currentView) ? "active" : ""}" href="#collection">${icon("radio")}<span>采集中心</span></a>
+          <a class="${state.currentView === "datasets" ? "active" : ""}" href="#datasets">${icon("database")}<span>数据资产</span></a>
+          <a class="${state.currentView === "trajectory" ? "active" : ""}" href="#trajectory">${icon("activity")}<span>轨迹检查</span></a>
+          <a class="${state.currentView === "training" ? "active" : ""}" href="#training">${icon("flask")}<span>模型训练</span></a>
+        </nav>
+        <div class="scope-label secondary">系统</div>
+        <nav>
+          <a class="${state.currentView === "stations" ? "active" : ""}" href="#stations">${icon("monitor")}<span>工位管理</span></a>
+          ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "catalog" ? "active" : ""}" href="#catalog">${icon("layers")}<span>采集配置</span></a>` : ""}
+          ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "accounts" ? "active" : ""}" href="#accounts">${icon("user")}<span>账户管理</span></a>` : ""}
+        </nav>
+        <div class="sidebar-foot"><span class="agent-dot"></span><span><strong>${state.apiOnline ? "服务端同步正常" : "服务端未连接"}</strong><small>${state.stations.length} 个工位 · ${onlineStations} 个在线</small></span></div>
+      </aside>
       <main class="workspace">
-        <header class="topbar">
-          <a class="topbar-brand" href="#overview" aria-label="HTStation 总览">${brandLogo()}<span class="topbar-brand-copy"><strong>HTStation</strong><small>DATA WORKSPACE</small></span></a>
-          <nav class="global-nav" aria-label="工作区导航">
-            <div class="global-nav-section">
-              <a class="${state.currentView === "overview" ? "active" : ""}" href="#overview">${icon("grid")}<span>总览</span></a>
-              <a class="${["collection", "capture"].includes(state.currentView) ? "active" : ""}" href="#collection">${icon("radio")}<span>采集中心</span></a>
-              <a class="${state.currentView === "datasets" ? "active" : ""}" href="#datasets">${icon("database")}<span>数据资产</span></a>
-              <a class="${state.currentView === "trajectory" ? "active" : ""}" href="#trajectory">${icon("activity")}<span>轨迹检查</span></a>
-              <a class="${state.currentView === "training" ? "active" : ""}" href="#training">${icon("flask")}<span>模型训练</span></a>
-            </div>
-            <span class="global-nav-divider" aria-hidden="true"></span>
-            <div class="global-nav-section global-nav-section-system">
-              <a class="${state.currentView === "stations" ? "active" : ""}" href="#stations">${icon("monitor")}<span>工位管理</span></a>
-              ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "catalog" ? "active" : ""}" href="#catalog">${icon("layers")}<span>采集配置</span></a>` : ""}
-              ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "accounts" ? "active" : ""}" href="#accounts">${icon("user")}<span>账户管理</span></a>` : ""}
-            </div>
-          </nav>
+        <header class="toolbar">
+          <div class="toolbar-context"><span>${currentViewGroup}</span>${icon("chevron")}<strong>${currentViewLabel}</strong></div>
           <div class="top-actions">
             <span class="network-state">${icon("wifi")}${state.apiOnline ? "服务端在线" : "服务端未连接"}</span>
             <button class="station-switch ${canSelectStation ? "" : "locked"}" id="station-switch" ${canSelectStation ? "" : "disabled title=\"普通操作员使用绑定工位\""}>${icon("monitor")}<span>${stationLabelText}</span>${canSelectStation ? icon("chevron") : icon("archive")}</button>
@@ -2927,7 +2946,7 @@ const bindInteractions = () => {
     });
   });
 
-  document.querySelectorAll(".global-nav a, .topbar-brand").forEach((link) => {
+  document.querySelectorAll(".sidebar a").forEach((link) => {
     link.addEventListener("click", (event) => {
       const view = link.getAttribute("href")?.replace(/^#/, "");
       if (["overview", "collection", "stations", "datasets", "trajectory", "training", "catalog", "accounts"].includes(view)) {
