@@ -14,17 +14,17 @@ HTStation 由一个中心服务和若干工位侧 Station Agent 组成：中心�
 - 运行 RoboTwin HDF5 转 LeRobot v3 时，需要 LeRobot v0.6.1 Python 环境，并安装 `h5py`。
 - 运行 Panthera 真机采集或部署时，需要 `Panthera-HT_lerobot`、Panthera SDK、RealSense 驱动和对应 Python 环境。
 
-推荐的目录关系如下。目录名可以改变，但 `.env` 中的路径必须指向实际位置：
+RoboTwin 不随 HTStation 发布，使用者从 Panthera 维护的仓库克隆；LeRobot 使用 HTStation Release 中提供的精简压缩包。目录名可以改变，但 `.env` 中的路径必须指向实际位置：
 
 ```text
 /opt/htstation/
 ├── HTStation/
-├── Panthera-HT_RoboTwin/
-│   └── RoboTwin/
-├── Panthera-HT_lerobot/
+├── Panthera-HT_RoboTwin/             # 从仓库克隆
+│   └── RoboTwin/                     # HTSTATION_ROBOTWIN_ROOT 指向这里
+├── Panthera-HT_lerobot/              # 从 HTStation Release 解压
 │   ├── lerobot/
 │   └── Panthera-HT_robot_lerobot/
-└── Panthera-HT/
+└── Panthera-HT/                     # 真机可选：Panthera SDK
     └── Panthera-HT_SDK/
 ```
 
@@ -38,6 +38,44 @@ cp .env.example .env
 
 服务器和每台工位电脑应分别维护自己的 `.env`，不要直接复制后不修改。可以从
 [`.env.example`](.env.example) 开始配置。
+
+### 外部运行时获取
+
+克隆 Panthera 维护的 RoboTwin 仓库：
+
+```bash
+cd /opt/htstation
+git clone https://github.com/HighTorque-Robotics/Panthera-HT_RoboTwin.git
+test -f Panthera-HT_RoboTwin/RoboTwin/collect_data.sh
+```
+
+RoboTwin 的 CUDA、SAPIEN、CuRobo、任务资产和 Python 环境安装步骤以该仓库的
+[安装说明](https://github.com/HighTorque-Robotics/Panthera-HT_RoboTwin/blob/main/README.md) 为准。
+HTStation 不会替用户安装 RoboTwin，也不会把 RoboTwin 的大型运行环境打包进 Release。
+
+从 HTStation Release 下载 `Panthera-HT_lerobot` 压缩包并解压：
+
+```bash
+cd /opt/htstation
+tar -xzf Panthera-HT_lerobot-clean.tar.gz
+test -f Panthera-HT_lerobot/lerobot/pyproject.toml
+test -f Panthera-HT_lerobot/Panthera-HT_robot_lerobot/pyproject.toml
+```
+
+LeRobot 使用独立 Python 环境，不要复用 RoboTwin 采集环境：
+
+```bash
+conda create -n panthera-lerobot python=3.12 -y
+conda activate panthera-lerobot
+cd /opt/htstation/Panthera-HT_lerobot
+python -m pip install -e lerobot
+python -m pip install -e Panthera-HT_robot_lerobot
+python -m pip install h5py
+```
+
+如果要使用真机采集，还需要在 `Panthera-HT_lerobot` 同级目录准备
+`Panthera-HT/Panthera-HT_SDK`，并安装 RealSense 驱动。LeRobot 的完整说明见其
+[项目 README](https://github.com/HighTorque-Robotics/Panthera-HT_lerobot)。
 
 ### 设备角色
 
