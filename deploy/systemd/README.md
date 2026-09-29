@@ -1,6 +1,6 @@
 # HTStation Ubuntu/Debian 裸机部署
 
-该方案面向一台中心服务器和少量内网工位，不依赖 Docker。PostgreSQL 保存元数据，
+该方案面向一台中心服务器和少量内网工位。PostgreSQL 保存元数据，
 `/srv/htstation-data` 保存数据集文件，`/srv/htstation-backups` 必须位于独立磁盘或 NAS 挂载点。
 
 ## 1. 安装依赖

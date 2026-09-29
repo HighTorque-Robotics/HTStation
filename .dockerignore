@@ -1,6 +1,0 @@
-.git
-.data
-node_modules
-*.log
-tests
-docs

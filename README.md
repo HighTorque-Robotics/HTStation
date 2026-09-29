@@ -2,6 +2,10 @@
 
 HTStation 是面向机械臂数据采集团队的轻量控制台，负责账户、工位、RoboTwin 采集任务、Station Agent、数据集上传校验和 SAPIEN 回放元数据。
 
+<p align="center">
+  <img src="assets/homepage.png" alt="HTStation 平台首页" width="960" />
+</p>
+
 ## 快速开始
 
 HTStation 由一个中心服务和若干工位侧 Station Agent 组成：中心服务提供网页、账户、任务和数据资产管理；Station Agent 运行在实际执行任务的工位电脑上，负责连接机械臂、相机、RoboTwin 或 LeRobot。
@@ -264,23 +268,9 @@ Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量、G
 
 每台工位电脑第一次使用时，先在仓库根目录执行 `cp .env.example .env`，再按上面的角色说明填写本机配置。`start-agent.sh` 会在真实 Runner 模式下检查 RoboTwin 路径和 Python；默认 mock Runner 不要求 RoboTwin。`start:robotwin` 仍保留为 `start-agent.sh` 的兼容别名；两个启动脚本都读取本机 `.env`，按 `Ctrl+C` 只停止当前脚本启动的进程。
 
-## Docker Compose
-
-```bash
-cp .env.example .env
-# 修改 .env 中的 POSTGRES_PASSWORD
-docker compose up -d --build
-```
-
-默认只暴露 HTStation API 端口，PostgreSQL 仅供 API 容器访问。原始 HDF5、轨迹和视频数据写入 `HTSTATION_DATA_ROOT`，不提交 Git。
-`HTSTATION_DATA_VOLUME` 和 Compose 中的 `htstation-postgres` 都必须使用持久化磁盘或卷，不能依赖容器临时层。首次启动一个空 PostgreSQL 时，Compose 会从
-`HTSTATION_DATA_ROOT/state.json` 导入本地 JsonStore 的平台状态；已有 PostgreSQL 状态不会被覆盖。
-
-迁移到云服务器时，需要同时迁移两部分：将 `HTStationData/` 复制到云服务器的数据盘，并迁移 PostgreSQL 数据卷或使用 `pg_dump`/恢复。只重新拉取代码不会包含运行数据。
-
 ## Ubuntu/Debian 小规模内网部署（推荐）
 
-小规模内网不要求 Docker。推荐使用本机 PostgreSQL、systemd 管理 HTStation API，
+小规模内网推荐使用本机 PostgreSQL、systemd 管理 HTStation API，
 并将数据目录与备份目录放在持久化磁盘上：
 
 ```text
@@ -292,4 +282,4 @@ HTStation API（systemd）
 
 详细安装、定时清理、一致性扫描、数据备份、PostgreSQL 备份、升级和恢复步骤见
 [`deploy/systemd/README.md`](deploy/systemd/README.md)。该方案适合单台中心服务器和少量工位；
-如果未来需要多实例 API、跨主机扩展或云端容量，再考虑 MinIO/S3 或容器编排。
+如果未来需要多实例 API、跨主机扩展或云端容量，再考虑 MinIO/S3 等外部存储。
