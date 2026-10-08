@@ -13,7 +13,7 @@ export const createInitialState = () => ({
   quotaReservations: [],
   recycleBin: [],
   consistencyReports: [],
-  users: [
+  users: process.env.NODE_ENV === "production" && process.env.HTSTATION_ALLOW_DEFAULT_USERS !== "true" ? [] : [
     {
       id: "USR-OPERATOR",
       username: "operator",

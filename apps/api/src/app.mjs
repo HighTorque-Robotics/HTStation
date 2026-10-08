@@ -39,12 +39,14 @@ const serveStatic = (root, request, response) => {
     "Cache-Control": pathname.startsWith("/models/") || pathname.startsWith("/vendor/") ? "public, max-age=86400" : "no-store",
     "Content-Type": mimeTypes[extname(filePath)] || "application/octet-stream",
   });
-  createReadStream(filePath).pipe(response);
+  const stream = createReadStream(filePath);
+  stream.on("error", () => response.destroy());
+  stream.pipe(response);
 };
 
 export const createAppServer = ({ root, service, auth, storage }) => {
   const handleApi = createApiHandler(service, auth, storage);
-  return createServer((request, response) => {
+  const server = createServer((request, response) => {
     void handleApi(request, response)
       .then((handled) => {
         if (!handled) serveStatic(root, request, response);
@@ -57,4 +59,8 @@ export const createAppServer = ({ root, service, auth, storage }) => {
         response.end("Internal server error");
       });
   });
+  server.headersTimeout = Number(process.env.HTSTATION_HEADERS_TIMEOUT_MS || 15_000);
+  server.requestTimeout = Number(process.env.HTSTATION_REQUEST_TIMEOUT_MS || 30 * 60 * 1000);
+  server.keepAliveTimeout = Number(process.env.HTSTATION_KEEPALIVE_TIMEOUT_MS || 5_000);
+  return server;
 };

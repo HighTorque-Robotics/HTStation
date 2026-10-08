@@ -87,7 +87,14 @@ export const createHTStation = async ({
       return null;
     });
   }
-  const auth = new AuthService({ store });
+  const production = String(process.env.NODE_ENV || "").toLowerCase() === "production";
+  const allowDefaultUsers = !production || process.env.HTSTATION_ALLOW_DEFAULT_USERS === "true";
+  if (production && !allowDefaultUsers) {
+    const defaultUsernames = new Set(["admin", "operator", "viewer"]);
+    const hasExampleAccount = (store.snapshot().users || []).some((user) => defaultUsernames.has(user.username));
+    if (hasExampleAccount) throw new Error("正式环境检测到示例账号，请先完成管理员初始化或显式迁移后再启动");
+  }
+  const auth = new AuthService({ store, allowDefaultUsers });
   await auth.ensureDefaults();
   const adapter = new MockRoboTwinAdapter(adapterOptions);
   const systemInfo = new SystemInfo({ dataRoot });

@@ -133,9 +133,10 @@ const sessionPublicView = (user, session, now = Date.now()) => ({
 });
 
 export class AuthService {
-  constructor({ store, sessionTtlMs = SESSION_TTL_MS } = {}) {
+  constructor({ store, sessionTtlMs = SESSION_TTL_MS, allowDefaultUsers = true } = {}) {
     this.store = store;
     this.sessionTtlMs = sessionTtlMs;
+    this.allowDefaultUsers = allowDefaultUsers;
     this.sessions = new Map();
     this.stationBindingChallenges = new Map();
     this.loginAttempts = new Map();
@@ -153,7 +154,10 @@ export class AuthService {
       || !Array.isArray(snapshot.auditLogs);
     if (hasUsers && !hasLegacyStations && !hasAssignedStationBindings && !missingCollections) return snapshot.users.length;
     return this.store.transaction((draft) => {
-      if (!Array.isArray(draft.users) || draft.users.length === 0) draft.users = defaultUsers();
+      if (!Array.isArray(draft.users) || draft.users.length === 0) {
+        invariant(this.allowDefaultUsers, 500, "PRODUCTION_BOOTSTRAP_REQUIRED", "正式环境必须先完成管理员初始化，不能自动创建示例账号");
+        draft.users = defaultUsers();
+      }
       draft.sessions ||= [];
       draft.registrationRequests ||= [];
       draft.auditLogs ||= [];

@@ -55,8 +55,20 @@ sudo chown root:htstation /etc/htstation/htstation.env
 sudo editor /etc/htstation/htstation.env
 ```
 
-至少修改 `DATABASE_URL`、逻辑配额和安全余量。若不配置 HTTPS，
-`HTSTATION_SESSION_COOKIE_SECURE` 必须保持 `false`；通过 Nginx 配置 HTTPS 后应改为 `true`。
+至少修改 `DATABASE_URL`、逻辑配额和安全余量。生产环境应通过 HTTPS 访问，并保持
+`HTSTATION_SESSION_COOKIE_SECURE=true`；如果只是临时在本机 HTTP 联调，才可显式改为 `false`。
+
+首次启动空数据库前，先用一次性环境变量创建管理员；密码不会写入状态文件：
+
+```bash
+sudo -u htstation env NODE_ENV=production \
+  DATABASE_URL='postgresql://htstation:密码@127.0.0.1:5432/htstation' \
+  HTSTATION_BOOTSTRAP_USERNAME=admin \
+  HTSTATION_BOOTSTRAP_PASSWORD='至少12位且含字母和数字的强密码' \
+  npm --prefix /opt/htstation run bootstrap:admin
+```
+
+初始化成功后再启动 `htstation.service`，并从 shell 历史和临时环境中清除密码。
 
 ## 5. 安装并启动 systemd 单元
 

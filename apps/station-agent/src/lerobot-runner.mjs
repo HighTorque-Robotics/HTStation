@@ -78,6 +78,7 @@ export const runLerobotJob = async ({
   connectImpl = createConnection,
   scan = scanLerobotDataset,
   upload = uploadDatasetDirectory,
+  signal = null,
 } = {}) => {
   const jobId = safeSegment(job.id, "任务 ID");
   const python = config.lerobotPython || "python3";
@@ -136,6 +137,8 @@ export const runLerobotJob = async ({
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const abort = () => { stopRequested = true; child.kill?.("SIGTERM"); };
+    signal?.addEventListener("abort", abort, { once: true });
     const log = createWriteStream(logPath, { flags: "a" });
     child.stdout?.on("data", (chunk) => log.write(chunk));
     child.stderr?.on("data", (chunk) => log.write(chunk));
@@ -211,6 +214,7 @@ export const runLerobotJob = async ({
       if (completed > savedEpisodes) savedEpisodes = completed;
     }, 1000);
     const outcome = await waitForChild(child);
+    signal?.removeEventListener("abort", abort);
     clearInterval(controlTimer);
     clearInterval(progressTimer);
     await reportQueue;

@@ -31,6 +31,7 @@ export const runLerobotDeploymentJob = async ({
   report,
   getControls = async () => [],
   spawnImpl = spawn,
+  signal = null,
 } = {}) => {
   const python = config.lerobotPython || "python3";
   const lerobotRoot = config.lerobotRoot && resolve(config.lerobotRoot);
@@ -77,12 +78,15 @@ export const runLerobotDeploymentJob = async ({
       env: { ...process.env, PYTHONUNBUFFERED: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const abort = () => { stopRequested = true; child.kill?.("SIGTERM"); };
+    signal?.addEventListener("abort", abort, { once: true });
     child.stdout?.on("data", log);
     child.stderr?.on("data", log);
     child.on("error", (error) => log(`部署进程启动失败：${error.message}\n`));
     await report(job.id, { status: "running", type: "deployment.phase.updated", phase: "running", runtime: { phase: "running", executorStatus: "running" }, message: "LeRobot 推理已启动，机械臂将按授权任务执行" });
     controlTimer = setTimeout(() => void pollControls(), 0);
     const exit = await waitForChild(child);
+    signal?.removeEventListener("abort", abort);
     if (lineBuffer) log(`${lineBuffer}\n`);
     if (stopRequested) {
       await report(job.id, { status: "cancelled", runtime: { phase: "stopped", executorStatus: "stopped", exitCode: exit.code, signal: exit.signal }, message: "模型部署已停止" });
@@ -99,4 +103,3 @@ export const runLerobotDeploymentJob = async ({
     await wait(0);
   }
 };
-

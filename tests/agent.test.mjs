@@ -401,3 +401,29 @@ test("Station Agent 可以领取任务、上报进度并完成模拟采集", asy
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("Station Agent 停止时会中止当前 Runner", async () => {
+  let running = false;
+  let aborted = false;
+  const job = { id: "JOB-STOP", kind: "robotwin.collection", progress: { target: 1 } };
+  const fetchImpl = async (url, options = {}) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/heartbeat")) return { ok: true, json: async () => ({ data: {} }) };
+    if (path.endsWith("/agent/jobs/next")) return { ok: true, json: async () => ({ data: job }) };
+    if (path.endsWith("/accept")) return { ok: true, json: async () => ({ data: job }) };
+    return { ok: true, json: async () => ({ data: job }) };
+  };
+  const agent = createAgent({
+    config: { serverUrl: "http://server:4173", stationId: "ST-STOP", token: "sta-stop", enableJobPolling: true, jobPollIntervalMs: 10, intervalMs: 1000, capabilities: [] },
+    fetchImpl,
+    jobRunner: async ({ signal }) => {
+      running = true;
+      await new Promise((resolve) => signal.addEventListener("abort", () => { aborted = true; resolve(); }, { once: true }));
+    },
+  });
+  const started = agent.start();
+  await waitFor(() => running);
+  await agent.stop();
+  await started;
+  assert.equal(aborted, true);
+});

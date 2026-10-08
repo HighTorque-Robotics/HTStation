@@ -114,8 +114,18 @@ export class S3StorageAdapter {
 
   async list(prefix = "") {
     const { ListObjectsV2Command } = await import("@aws-sdk/client-s3");
-    const result = await (await this.#client()).send(new ListObjectsV2Command({ Bucket: this.bucket, Prefix: prefix }));
-    return (result.Contents || []).map((item) => ({ key: item.Key, sizeBytes: Number(item.Size || 0), updatedAt: item.LastModified?.toISOString() || null, etag: item.ETag?.replaceAll('"', "") || null }));
+    const objects = [];
+    let continuationToken;
+    do {
+      const result = await (await this.#client()).send(new ListObjectsV2Command({
+        Bucket: this.bucket,
+        Prefix: prefix,
+        ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+      }));
+      objects.push(...(result.Contents || []));
+      continuationToken = result.IsTruncated ? result.NextContinuationToken : null;
+    } while (continuationToken);
+    return objects.map((item) => ({ key: item.Key, sizeBytes: Number(item.Size || 0), updatedAt: item.LastModified?.toISOString() || null, etag: item.ETag?.replaceAll('"', "") || null }));
   }
 
   async createMultipartUpload(key, metadata = {}) {

@@ -264,6 +264,13 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       }
     }
 
+    // Agent 凭证只用于工位心跳、任务领取和自身上传/下载，不能充当平台用户读取全局数据。
+    const agentDatasetRead = agentStation && !user && resource === "datasets"
+      && segments[3] && ["files", "archive"].includes(segments[4]);
+    if (agentStation && !user && resource !== "uploads" && !agentDatasetRead) {
+      throw new ServiceError(403, "AGENT_SCOPE_FORBIDDEN", "Station Agent 凭证不能访问平台级接口");
+    }
+
     if (request.method === "GET" && resource === "system" && segments[3] === "storage" && segments.length === 4) {
       sendJson(response, 200, { data: await service.getSystemStorage() });
       return true;
@@ -422,6 +429,8 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       }
       if (request.method === "GET" && segments.length === 4) {
         invariant(user || agentStation, 401, "AUTH_REQUIRED", "请先登录或提供 Agent 凭证");
+        const upload = storage.getUpload(segments[3]);
+        invariant(user || upload.stationId === agentStation.id, 403, "STATION_BINDING_MISMATCH", "Agent 只能读取自身工位的上传会话");
         sendJson(response, 200, { data: await storage.getUploadProgress(segments[3]) });
         return true;
       }
@@ -583,6 +592,7 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     }
 
     if (resource === "datasets" && request.method === "GET" && segments[3] && segments[4] === "files") {
+      if (agentStation && !user) service.assertAgentDatasetAccess(segments[3], agentStation.id);
       if (segments.length === 5) {
         const files = storage.listDatasetFiles(segments[3]);
         const page = Number(url.searchParams.get("page"));
@@ -601,6 +611,7 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     }
 
     if (resource === "datasets" && request.method === "GET" && segments[3] && segments[4] === "archive" && segments.length === 5) {
+      if (agentStation && !user) service.assertAgentDatasetAccess(segments[3], agentStation.id);
       const archive = await storage.createDatasetArchive(segments[3]);
       await sendFile(response, archive.path, { filename: archive.filename, removeAfter: true });
       return true;

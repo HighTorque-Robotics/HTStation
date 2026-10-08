@@ -212,6 +212,8 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   let hardwareProbeInFlight = null;
   let lastHardwareProbe = null;
   let activeJobId = null;
+  let activeJobAbortController = null;
+  let activeJobPromise = null;
   let resumeInFlight = null;
   let startedAt = null;
   let lastHeartbeatAt = null;
@@ -323,21 +325,26 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       const job = await agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/" + encodeURIComponent(nextJob.id) + "/accept", "POST", {}, runtime.token);
       activeJobId = job.id;
       if (job.kind === "lerobot.collection") previewHub.setActiveJob(job.id);
-      await selectedJobRunner({
+      activeJobAbortController = new AbortController();
+      activeJobPromise = selectedJobRunner({
         job,
         config: runtimeConfig(),
         report: reportJobEvent,
         getControls: getJobControls,
+        signal: activeJobAbortController.signal,
         publishPreview: (jobId, message) => previewHub.publish(jobId, message),
         clearPreview: (jobId) => previewHub.clear(jobId),
         ...(job.kind === "hardware.discovery" ? {
           probe: async () => (await acquireHardwareProbe()).hardware,
         } : {}),
       });
+      await activeJobPromise;
     } catch (error) {
       console.error("[Station Agent] " + (runtime.stationId || "未绑定工位") + " 任务执行失败：" + error.message);
     } finally {
       activeJobId = null;
+      activeJobAbortController = null;
+      activeJobPromise = null;
     }
   };
 
@@ -440,6 +447,13 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       heartbeatTimer = null;
       pollTimer = null;
       hardwareTimer = null;
+      activeJobAbortController?.abort();
+      if (activeJobPromise) {
+        await Promise.race([
+          activeJobPromise.catch(() => undefined),
+          new Promise((resolve) => setTimeout(resolve, 5000)),
+        ]);
+      }
     },
   };
 };
@@ -448,7 +462,14 @@ export const createAgentStatusServer = (agent, { host = "127.0.0.1", port = 4174
   assertLoopbackHost(host);
   const server = createServer((request, response) => {
     const origin = request.headers.origin;
-    response.setHeader("Access-Control-Allow-Origin", origin || "*");
+    const expectedOrigin = agent.getServerOrigin();
+    const allowedOrigins = new Set([expectedOrigin, "http://127.0.0.1:4173", "http://localhost:4173"]);
+    if (origin && !allowedOrigins.has(origin)) {
+      response.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ error: { code: "ORIGIN_FORBIDDEN", message: "请求来源不在 HTStation 允许范围内" } }));
+      return;
+    }
+    response.setHeader("Access-Control-Allow-Origin", origin || expectedOrigin);
     response.setHeader("Vary", "Origin");
     response.setHeader("Cache-Control", "no-store");
 

@@ -592,6 +592,13 @@ export class JobService {
     return job;
   }
 
+  assertAgentDatasetAccess(datasetId, stationId) {
+    const dataset = this.store.snapshot().datasets.find((item) => item.id === datasetId);
+    invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${datasetId} 不存在`);
+    invariant(dataset.stationId === stationId, 403, "STATION_BINDING_MISMATCH", "Agent 只能访问自身工位的数据集");
+    return dataset;
+  }
+
   listDatasets(filters = {}) {
     const snapshot = this.store.snapshot();
     const jobsById = new Map((snapshot.jobs || []).map((job) => [job.id, job]));

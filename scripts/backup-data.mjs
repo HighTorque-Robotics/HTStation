@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 
 const sourceRoot = resolve(process.env.HTSTATION_DATA_ROOT || "HTStationData");
@@ -22,4 +22,14 @@ const metadata = {
 };
 await writeFile(join(destination, "backup-manifest.json"), `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
 await stat(destination);
+const retentionDays = Math.max(1, Number(process.env.HTSTATION_BACKUP_RETENTION_DAYS || 30));
+const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+for (const entry of await readdir(destinationRoot, { withFileTypes: true })) {
+  if (!entry.isDirectory() || !entry.name.startsWith("htstation-")) continue;
+  const entryPath = join(destinationRoot, entry.name);
+  const entryStat = await stat(entryPath).catch(() => null);
+  if (entryStat && entryStat.mtimeMs < cutoff && entryPath !== destination) {
+    await rm(entryPath, { recursive: true, force: true });
+  }
+}
 console.log(JSON.stringify({ path: destination, ...metadata }));

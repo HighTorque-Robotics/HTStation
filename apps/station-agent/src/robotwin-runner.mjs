@@ -69,7 +69,7 @@ const reportFailure = async (report, job, error) => {
   }
 };
 
-export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDirectory, upload = uploadDatasetDirectory, spawnImpl = spawn } = {}) => {
+export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDirectory, upload = uploadDatasetDirectory, spawnImpl = spawn, signal = null } = {}) => {
   const robotwinRoot = config.robotwinRoot && resolve(config.robotwinRoot);
   const python = config.robotwinPython || "python3";
   const target = Number(job.progress?.target || job.spec?.episodeCount);
@@ -114,6 +114,8 @@ export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDi
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const abort = () => { stopRequested = true; child.kill?.("SIGTERM"); };
+    signal?.addEventListener("abort", abort, { once: true });
     const log = createWriteStream(logPath, { flags: "a" });
     child.stdout?.on("data", (chunk) => log.write(chunk));
     child.stderr?.on("data", (chunk) => log.write(chunk));
@@ -149,7 +151,10 @@ export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDi
       return progressInFlight;
     };
     const progressTimer = setInterval(() => void publishProgress().catch(() => undefined), config.robotwinProgressIntervalMs || 5000);
-    const outcome = await waitForChild(child).finally(() => clearInterval(progressTimer));
+    const outcome = await waitForChild(child).finally(() => {
+      clearInterval(progressTimer);
+      signal?.removeEventListener("abort", abort);
+    });
     log.end();
     if (stopRequested) throw Object.assign(new Error("任务已停止，保留本地未上传的采集结果"), { code: "JOB_CANCELLED" });
     if (outcome.code !== 0) {
