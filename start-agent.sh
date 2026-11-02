@@ -4,7 +4,7 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 # 读取本机配置文件；命令行环境变量优先于 .env 中的同名配置。
-declare -A inherited_env=()
+inherited_env=()
 for key in HTSTATION_DATA_ROOT HTSTATION_AGENT_DATA_ROOT HTSTATION_AGENT_SERVER_URL \
   HTSTATION_AGENT_RUNNER HTSTATION_AGENT_ENABLE_JOB_POLLING HTSTATION_AGENT_CAPABILITIES \
   HTSTATION_AGENT_STATUS_HOST HTSTATION_AGENT_STATUS_PORT HTSTATION_AGENT_INTERVAL_MS \
@@ -15,7 +15,7 @@ for key in HTSTATION_DATA_ROOT HTSTATION_AGENT_DATA_ROOT HTSTATION_AGENT_SERVER_
   HTSTATION_PANTHERA_FOLLOWER_CONFIG HTSTATION_PANTHERA_LEADER_CONFIG \
   HTSTATION_AGENT_UPLOAD_CHUNK_BYTES HTSTATION_AGENT_UPLOAD_MAX_RETRIES \
   HTSTATION_AGENT_UPLOAD_RETRY_BASE_MS HTSTATION_ROBOTWIN_PROGRESS_INTERVAL_MS; do
-  if [[ -v "${key}" ]]; then inherited_env["${key}"]="${!key}"; fi
+  if [[ ${!key+x} ]]; then inherited_env+=("${key}=${!key}"); fi
 done
 if [[ -f "${SCRIPT_DIR}/.env" ]]; then
   set -a
@@ -23,7 +23,9 @@ if [[ -f "${SCRIPT_DIR}/.env" ]]; then
   source "${SCRIPT_DIR}/.env"
   set +a
 fi
-for key in "${!inherited_env[@]}"; do export "${key}=${inherited_env[${key}]}"; done
+if (( ${#inherited_env[@]} > 0 )); then
+  for entry in "${inherited_env[@]}"; do export "${entry}"; done
+fi
 
 AGENT_SERVER_URL="${HTSTATION_AGENT_SERVER_URL:-http://127.0.0.1:4173}"
 AGENT_STATUS_HOST="${HTSTATION_AGENT_STATUS_HOST:-127.0.0.1}"
