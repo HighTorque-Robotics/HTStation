@@ -1,8 +1,8 @@
 import { createWriteStream } from "node:fs";
-import { copyFile, mkdir, rm, stat } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { scanDatasetDirectory } from "../../api/src/data-service.mjs";
 import { removeUploadState, uploadDatasetDirectory } from "./uploader.mjs";
@@ -21,6 +21,111 @@ const waitForChild = (child) => new Promise((resolveExit, rejectExit) => {
   child.once("error", rejectExit);
   child.once("close", (code, signal) => resolveExit({ code, signal }));
 });
+
+const parseSingleArmDerivedTasks = async (robotwinRoot) => {
+  try {
+    const content = await readFile(join(robotwinRoot, "script", "collect_data.py"), "utf8");
+    const match = content.match(/PANTHERA_SINGLE_ARM_TASKS\s*=\s*frozenset\(\s*\{([\s\S]*?)\}\s*\)/);
+    if (!match) return new Set();
+    return new Set([...match[1].matchAll(/["']([A-Za-z0-9_]+)["']/g)].map((item) => item[1]));
+  } catch {
+    return new Set();
+  }
+};
+
+export const discoverRobotwinCatalog = async (robotwinRoot) => {
+  if (!robotwinRoot) return [];
+  const root = resolve(robotwinRoot);
+  const [envEntries, configEntries, singleArmTasks] = await Promise.all([
+    readdir(join(root, "envs"), { withFileTypes: true }).catch(() => []),
+    readdir(join(root, "task_config"), { withFileTypes: true }).catch(() => []),
+    parseSingleArmDerivedTasks(root),
+  ]);
+  const taskNames = envEntries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".py") && !entry.name.startsWith("_") && !entry.name.startsWith("base_"))
+    .map((entry) => entry.name.slice(0, -3))
+    .sort((left, right) => right.length - left.length || left.localeCompare(right));
+  const configNames = configEntries
+    .filter((entry) => entry.isFile() && /\.(yml|yaml)$/i.test(entry.name) && !entry.name.startsWith("_"))
+    .map((entry) => entry.name.replace(/\.(yml|yaml)$/i, ""));
+
+  const grouped = new Map();
+  for (const configName of configNames) {
+    const matchedTask = taskNames.find((taskName) => configName === taskName || configName.startsWith(`${taskName}_`));
+    if (!matchedTask) continue;
+    if (!grouped.has(matchedTask)) grouped.set(matchedTask, new Set());
+    grouped.get(matchedTask).add(configName);
+  }
+  for (const taskName of singleArmTasks) {
+    const configs = grouped.get(taskName);
+    if (configs?.has(`${taskName}_panthera`)) {
+      configs.add(`${taskName}_panthera_single`);
+    }
+  }
+  return [...grouped.entries()]
+    .map(([taskName, configs]) => ({
+      taskName,
+      label: taskName,
+      configs: [...configs].sort(),
+    }))
+    .sort((left, right) => left.taskName.localeCompare(right.taskName));
+};
+
+export const readRobotwinCollectionMetadata = async (datasetRoot) => {
+  const result = {};
+  try {
+    const manifestPath = join(datasetRoot, "collection_manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    if (manifest && typeof manifest === "object") {
+      result.collectionProvenance = manifest.provenance || null;
+      result.collectionManifestSchema = manifest.schema || null;
+      result.provenanceCapture = manifest.provenance_capture || null;
+      result.collectionSummary = manifest.summary || null;
+      const episodes = manifest.episodes && typeof manifest.episodes === "object" ? Object.values(manifest.episodes) : [];
+      if (episodes.length) {
+        const runtimeAssetsSample = episodes.find((item) => item?.object_assets)?.object_assets || null;
+        if (runtimeAssetsSample) result.runtimeAssetProvenance = runtimeAssetsSample;
+      }
+    }
+  } catch {
+    // 旧版 RoboTwin 不会写出 collection_manifest.json，保持向后兼容。
+  }
+
+  try {
+    const physicsRoot = join(datasetRoot, "physics_validation");
+    const queue = [physicsRoot];
+    let totalReports = 0;
+    let passedCount = 0;
+    let failedCount = 0;
+    const failureReasons = {};
+    while (queue.length) {
+      const current = queue.pop();
+      const entries = await readdir(current, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        const fullPath = join(current, entry.name);
+        if (entry.isDirectory()) {
+          queue.push(fullPath);
+        } else if (entry.isFile() && entry.name.endsWith(".json")) {
+          const report = JSON.parse(await readFile(fullPath, "utf8")).valueOf();
+          totalReports += 1;
+          if (report?.collection_validation_passed === false || report?.passed === false) {
+            failedCount += 1;
+            const reason = String(report?.failure_reason || report?.reason || basename(entry.name, ".json"));
+            failureReasons[reason] = (failureReasons[reason] || 0) + 1;
+          } else {
+            passedCount += 1;
+          }
+        }
+      }
+    }
+    if (totalReports > 0) {
+      result.physicsSummary = { totalReports, passedCount, failedCount, failureReasons };
+    }
+  } catch {
+    // 无物理校验报告时忽略。
+  }
+  return result;
+};
 
 const expectedEpisodePaths = (episodeNumbers) => episodeNumbers.flatMap((episode) => [
   `data/episode${episode}.hdf5`,
@@ -168,6 +273,7 @@ export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDi
     await copyFile(effectiveConfigPath, join(datasetRoot, "effective-config.yml"));
     const manifest = await validateOutput(datasetRoot, target, scan);
     const episodeMetadata = await scanEpisodeMetadata(datasetRoot, target, python);
+    const collectionMetadata = await readRobotwinCollectionMetadata(datasetRoot);
     await reportProgress({ status: "uploading", type: "upload.started", completed: target, target, message: "RoboTwin 采集完成，开始上传文件" });
     if (stopRequested) throw Object.assign(new Error("任务已停止，保留本地未上传的采集结果"), { code: "JOB_CANCELLED" });
     await upload({
@@ -183,6 +289,7 @@ export const runRobotwinJob = async ({ job, config, report, scan = scanDatasetDi
         configOverrides: job.spec?.overrides || {},
         effectiveConfigFile: "effective-config.yml",
         ...(episodeMetadata.length ? { episodeMetadata } : {}),
+        ...collectionMetadata,
       },
       directory: datasetRoot,
       fetchImpl: config.fetchImpl || fetch,

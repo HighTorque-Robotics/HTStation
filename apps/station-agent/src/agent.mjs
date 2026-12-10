@@ -10,8 +10,9 @@ import { realDeviceProbe, resolveHardwareProbeConfig } from "./device-probe.mjs"
 import { runLerobotJob } from "./lerobot-runner.mjs";
 import { runLerobotDeploymentJob } from "./lerobot-deployment-runner.mjs";
 import { createPreviewHub } from "./preview-hub.mjs";
-import { runRobotwinJob } from "./robotwin-runner.mjs";
+import { discoverRobotwinCatalog, runRobotwinJob } from "./robotwin-runner.mjs";
 import { resumePendingUploads } from "./uploader.mjs";
+import { browseDirectory, pickLocalDirectory } from "../../api/src/fs-browser.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -105,6 +106,8 @@ export const loadConfig = (env = process.env) => {
   const configuredCapabilities = String(env.HTSTATION_AGENT_CAPABILITIES || "hardware.discovery,lerobot.collection,lerobot.deployment,robotwin.collection,robotwin.replay")
     .split(",").map((item) => item.trim()).filter(Boolean);
   if (configuredCapabilities.includes("lerobot.collection") && !configuredCapabilities.includes("lerobot.deployment")) configuredCapabilities.push("lerobot.deployment");
+  const configuredRoles = String(env.HTSTATION_AGENT_ROLES || "")
+    .split(",").map((item) => item.trim()).filter(Boolean);
   return {
     serverUrl: normalizeServerUrl(env.HTSTATION_AGENT_SERVER_URL || "http://127.0.0.1:4173"),
     statusHost: String(env.HTSTATION_AGENT_STATUS_HOST || "127.0.0.1"),
@@ -116,6 +119,7 @@ export const loadConfig = (env = process.env) => {
     mockEpisodeMs: numberFromEnv(env.HTSTATION_AGENT_MOCK_EPISODE_MS, 100),
     enableJobPolling: env.HTSTATION_AGENT_ENABLE_JOB_POLLING !== "false",
     capabilities: configuredCapabilities,
+    roles: configuredRoles,
     runner: String(env.HTSTATION_AGENT_RUNNER || "mock").trim().toLowerCase(),
     robotwinRoot: env.HTSTATION_ROBOTWIN_ROOT || null,
     robotwinPython: env.HTSTATION_ROBOTWIN_PYTHON || "python3",
@@ -219,6 +223,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   let lastHeartbeatAt = null;
   let lastSuccessfulHeartbeatAt = null;
   let lastHeartbeatError = null;
+  let cachedRobotwinCatalog = null;
   const runtime = {
     stationId: config.stationId || null,
     token: config.token || null,
@@ -228,14 +233,28 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
 
   const runtimeConfig = () => ({ ...config, fetchImpl, serverUrl: runtime.serverUrl, token: runtime.token });
 
+  const getDiscoveredRobotwinTasks = async () => {
+    if (!config.robotwinRoot) return null;
+    const now = Date.now();
+    if (cachedRobotwinCatalog && now - cachedRobotwinCatalog.scannedAt < 60_000) {
+      return cachedRobotwinCatalog.tasks;
+    }
+    const tasks = await discoverRobotwinCatalog(config.robotwinRoot).catch(() => []);
+    cachedRobotwinCatalog = { tasks, scannedAt: now };
+    return tasks.length ? tasks : null;
+  };
+
   const heartbeat = async (knownHardwareInfo = null) => {
     if (!runtime.stationId || !runtime.token) throw new Error("Agent 尚未绑定工位，请先登录采集平台");
     lastHeartbeatAt = Date.now();
     try {
       const info = knownHardwareInfo || await hardwareInfo();
+      const robotwinTasks = await getDiscoveredRobotwinTasks();
       const result = await agentRequest(fetchImpl, runtimeConfig(), "/stations/" + encodeURIComponent(runtime.stationId) + "/heartbeat", "POST", {
         ...info,
         capabilities: config.capabilities,
+        ...(config.roles?.length ? { roles: config.roles } : {}),
+        ...(robotwinTasks ? { robotwinTasks } : {}),
       }, runtime.token);
       lastSuccessfulHeartbeatAt = Date.now();
       lastHeartbeatError = null;
@@ -399,6 +418,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
         challenge,
         ...info,
         capabilities: config.capabilities,
+        ...(config.roles?.length ? { roles: config.roles } : {}),
       }, null);
       runtime.stationId = result.station.id;
       runtime.token = result.agentToken;
@@ -483,7 +503,48 @@ export const createAgentStatusServer = (agent, { host = "127.0.0.1", port = 4174
       return;
     }
 
-    const pathname = new URL(request.url || "/", `http://${request.headers.host || host}`).pathname;
+    const parsedUrl = new URL(request.url || "/", `http://${request.headers.host || host}`);
+    const pathname = parsedUrl.pathname;
+    if (request.method === "GET" && pathname === "/fs/browse") {
+      const targetPath = parsedUrl.searchParams.get("path") || "";
+      void browseDirectory(targetPath).then((data) => {
+        const body = JSON.stringify({ data });
+        response.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(body),
+        });
+        response.end(body);
+      }).catch((error) => {
+        const body = JSON.stringify({ error: { code: error.code || "FS_BROWSE_FAILED", message: error.message } });
+        response.writeHead(error.status || 400, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(body),
+        });
+        response.end(body);
+      });
+      return;
+    }
+
+    if (request.method === "POST" && pathname === "/fs/pick-directory") {
+      void readJsonBody(request).then(async ({ initialPath = "", title = "选择模型权重目录" }) => {
+        const result = await pickLocalDirectory({ initialPath, title });
+        const body = JSON.stringify({ data: result });
+        response.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(body),
+        });
+        response.end(body);
+      }).catch((error) => {
+        const body = JSON.stringify({ error: { code: error.code || "NATIVE_PICKER_UNAVAILABLE", message: error.message } });
+        response.writeHead(error.status || 503, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(body),
+        });
+        response.end(body);
+      });
+      return;
+    }
+
     if (request.method === "POST" && ["/bind-session", "/enroll-session"].includes(pathname)) {
       void readJsonBody(request).then(async ({ challenge, serverUrl }) => {
         const requestOrigin = typeof request.headers.origin === "string" ? request.headers.origin : null;

@@ -26,6 +26,7 @@ test("Station Agent 从环境读取工位配置", () => {
     HTSTATION_AGENT_INTERVAL_MS: "1200",
     HTSTATION_AGENT_HARDWARE_CACHE_MS: "7000",
     HTSTATION_AGENT_CAPABILITIES: "robotwin.collection, robotwin.replay",
+    HTSTATION_AGENT_ROLES: "sim, eval",
   });
 
   assert.deepEqual(config, {
@@ -39,6 +40,7 @@ test("Station Agent 从环境读取工位配置", () => {
     mockEpisodeMs: 100,
     enableJobPolling: true,
     capabilities: ["robotwin.collection", "robotwin.replay"],
+    roles: ["sim", "eval"],
     runner: "mock",
     robotwinRoot: null,
     robotwinPython: "python3",
