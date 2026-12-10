@@ -44,8 +44,8 @@ const serveStatic = (root, request, response) => {
   stream.pipe(response);
 };
 
-export const createAppServer = ({ root, service, auth, storage }) => {
-  const handleApi = createApiHandler(service, auth, storage);
+export const createAppServer = ({ root, service, auth, storage, qcService = null, modelAuditService = null, evalService = null }) => {
+  const handleApi = createApiHandler(service, auth, storage, { qcService, modelAuditService, evalService });
   const server = createServer((request, response) => {
     void handleApi(request, response)
       .then((handled) => {

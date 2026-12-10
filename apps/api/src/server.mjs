@@ -6,7 +6,10 @@ import { createAppServer } from "./app.mjs";
 import { MockRoboTwinAdapter } from "./adapters/robotwin.mjs";
 import { AuthService } from "./auth-service.mjs";
 import { DataService } from "./data-service.mjs";
+import { EvalService } from "./eval-service.mjs";
 import { JobService } from "./job-service.mjs";
+import { ModelAuditService } from "./model-audit-service.mjs";
+import { QcService } from "./qc-service.mjs";
 import { createInitialState, robotwinCatalog } from "./seed.mjs";
 import { JsonStore } from "./store.mjs";
 import { PostgresStore } from "./postgres-store.mjs";
@@ -58,8 +61,20 @@ export const createHTStation = async ({
   const storedCatalog = store.snapshot().catalog;
   const builtinTasks = robotwinCatalog.collection.tasks;
   const existingTasks = storedCatalog?.collection?.tasks || [];
+  const existingByName = new Map(existingTasks.map((task) => [task.taskName, task]));
   const builtinNames = new Set(builtinTasks.map((task) => task.taskName));
-  const mergedTasks = [...builtinTasks, ...existingTasks.filter((task) => !builtinNames.has(task.taskName))];
+  const mergedTasks = [
+    ...builtinTasks.map((task) => {
+      const existing = existingByName.get(task.taskName);
+      if (!existing) return task;
+      return {
+        ...task,
+        label: existing.label || task.label,
+        configs: [...new Set([...(task.configs || []), ...(existing.configs || [])])],
+      };
+    }),
+    ...existingTasks.filter((task) => !builtinNames.has(task.taskName)),
+  ];
   if (storedCatalog && JSON.stringify(existingTasks) !== JSON.stringify(mergedTasks)) {
     await store.transaction((draft) => {
       draft.catalog = {
@@ -127,19 +142,23 @@ export const createHTStation = async ({
     estimatedEpisodeBytes: Number(process.env.HTSTATION_ESTIMATED_EPISODE_BYTES || 0),
     executionMode,
     dataRoot,
-    lerobotPython: process.env.HTSTATION_LEROBOT_PYTHON || null,
-    lerobotRoot: process.env.HTSTATION_LEROBOT_ROOT || null,
   });
+  const qcService = new QcService({ store, dataRoot });
+  const modelAuditService = new ModelAuditService({ store, dataRoot });
+  const evalService = new EvalService({ store, dataRoot });
   const lifecycleTimer = lifecycleIntervalMs > 0
     ? setInterval(() => storage.cleanupExpired().catch(() => undefined), lifecycleIntervalMs)
     : null;
   lifecycleTimer?.unref();
   if (recoverInterrupted) await service.recoverInterruptedJobs();
-  const server = createAppServer({ root, service, auth, storage });
+  const server = createAppServer({ root, service, auth, storage, qcService, modelAuditService, evalService });
 
   return {
     adapter,
     auth,
+    evalService,
+    modelAuditService,
+    qcService,
     server,
     service,
     storage,

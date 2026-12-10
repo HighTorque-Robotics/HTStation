@@ -66,73 +66,52 @@ test("部署 Runner 使用 rollout、模型路径和策略任务参数", () => {
   ]);
 });
 
-test("模型资产回填用途并支持安全删除", async () => {
+test("模型资产支持无训练任务依赖的安全删除与外部权重部署", async () => {
   const directory = await mkdtemp(join(tmpdir(), "htstation-model-cleanup-"));
   const dataRoot = join(directory, "data");
-  const outputDir = join(dataRoot, "training-runs", "TRN-BACKFILL");
-  const checkpoint = join(outputDir, "checkpoints", "last", "pretrained_model");
+  const outputDir = join(dataRoot, "models", "MDL-LOCAL");
+  const checkpoint = join(outputDir, "pretrained_model");
   await mkdir(checkpoint, { recursive: true });
   await writeFile(join(checkpoint, "config.json"), JSON.stringify({ type: "act" }));
   const app = await createHTStation({ dataFile: join(directory, "state.json"), dataRoot, recoverInterrupted: false });
   try {
     await app.store.transaction((draft) => {
-      draft.datasets.push({ id: "DS-DERIVED", name: "Stack bowls 转换数据", taskName: "stack_bowls_three", status: "ready", sourceDatasetId: "DS-SOURCE" });
-      draft.datasets.push({ id: "DS-SOURCE", name: "Stack bowls 原始数据", taskName: "stack_bowls_three", status: "ready" });
-      draft.jobs.push({
-        id: "TRN-BACKFILL",
-        kind: "model.training",
-        name: "旧训练记录",
-        status: "completed",
-        spec: { datasetId: "DS-DERIVED", strategy: "act", taskDescription: "把三个碗依次堆叠到目标区域" },
-        runtime: { outputDir },
-        progress: { completed: 1, target: 1, percent: 100 },
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      });
       draft.modelAssets.push({
-        id: "MDL-BACKFILL",
-        name: "旧模型",
+        id: "MDL-LOCAL",
+        name: "本地登记模型",
         status: "ready",
         strategy: "act",
         lerobotPolicy: "act",
-        trainingJobId: "TRN-BACKFILL",
-        datasetId: "DS-DERIVED",
+        registeredBy: "operator",
         checkpointPath: checkpoint,
         outputDir,
         createdAt: new Date().toISOString(),
       });
+      draft.modelAssets.push({
+        id: "MDL-EXT",
+        name: "外部集群 π0.5 模型",
+        status: "ready",
+        strategy: "pi05",
+        storageMode: "external",
+        checkpointPath: "/mnt/checkpoints/pi05_fruit_20k",
+        registeredBy: "admin",
+        createdAt: new Date().toISOString(),
+      });
     });
-    await app.service.recoverInterruptedJobs();
-    const asset = app.service.getModelAsset("MDL-BACKFILL");
-    assert.equal(asset.purpose, "把三个碗依次堆叠到目标区域");
-    assert.equal(asset.taskName, "stack_bowls_three");
-    assert.equal(asset.datasetName, "Stack bowls 转换数据");
-    const deleted = await app.service.deleteModelAsset("MDL-BACKFILL", "operator");
-    assert.equal(app.service.listModelAssets().length, 0);
-    await access(deleted.trashPath);
-    assert.equal(app.service.getJob("TRN-BACKFILL").runtime.modelAssetStatus, "deleted");
-  } finally {
-    await app.close();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+    const registration = await app.service.registerStation({ stationId: "ST-EXT", name: "外部部署测试工位", capabilities: ["lerobot.deployment"] }, "test");
+    await app.service.heartbeat("ST-EXT", {}, registration.agentToken);
+    await app.service.updateStationHardware("ST-EXT", {
+      devices: [
+        { id: "follower", kind: "robot", role: "follower", connected: true, ready: true },
+        { id: "top", kind: "camera", role: "top", connected: true, ready: true },
+      ],
+      scannedAt: new Date().toISOString(),
+    }, registration.agentToken);
+    const extJob = await app.service.createModelDeployment({ modelId: "MDL-EXT", stationId: "ST-EXT", task: "抓水果到红盘", confirmMotion: true, duration: 15, fps: 20 });
+    assert.equal(extJob.spec.checkpointPath, "/mnt/checkpoints/pi05_fruit_20k");
 
-test("删除训练记录会连同模型资产移入回收目录但不删除数据集", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "htstation-training-cleanup-"));
-  const dataRoot = join(directory, "data");
-  const outputDir = join(dataRoot, "training-runs", "TRN-DELETE");
-  await mkdir(outputDir, { recursive: true });
-  const app = await createHTStation({ dataFile: join(directory, "state.json"), dataRoot, recoverInterrupted: false });
-  try {
-    await app.store.transaction((draft) => {
-      draft.datasets.push({ id: "DS-KEEP", name: "保留数据集", status: "ready" });
-      draft.jobs.push({ id: "TRN-DELETE", kind: "model.training", name: "待清理训练", status: "failed", runtime: { outputDir }, progress: { completed: 0, target: 1, percent: 0 }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-      draft.modelAssets.push({ id: "MDL-DELETE", name: "待清理模型", status: "ready", trainingJobId: "TRN-DELETE", outputDir, checkpointPath: join(outputDir, "pretrained_model") });
-    });
-    const deleted = await app.service.deleteTrainingJob("TRN-DELETE", "operator");
-    assert.equal(app.service.listTrainingJobs().length, 0);
-    assert.equal(app.service.listModelAssets().length, 0);
-    assert.equal(app.service.listDatasets()[0].id, "DS-KEEP");
+    const deleted = await app.service.deleteModelAsset("MDL-LOCAL", "operator");
+    assert.equal(app.service.listModelAssets().some((item) => item.id === "MDL-LOCAL"), false);
     await access(deleted.trashPath);
   } finally {
     await app.close();

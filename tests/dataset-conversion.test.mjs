@@ -120,43 +120,26 @@ test("转换任务完成后登记策略和产物数据集", async () => {
   }
 });
 
-test("模型训练只能使用匹配策略的独立转换数据", async () => {
-  const root = await mkdtemp(join(tmpdir(), "htstation-training-job-"));
+test("内置模型训练路由已下线并返回 404", async () => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-training-removed-"));
+  const { createHTStation } = await import("../apps/api/src/server.mjs");
+  const app = await createHTStation({ dataFile: join(root, "state.json"), dataRoot: join(root, "data"), recoverInterrupted: false });
   try {
-    const source = await createSource(root);
-    const { storage, store } = await createStorage(root, source);
-    const converted = await storage.convertDataset({
-      sourceDatasetId: "DS-SOURCE",
-      outputDatasetId: "DS-DERIVED",
-      conversionId: "CON-TRAIN",
-      policyId: "act",
-      jobId: "CON-TRAIN",
-      requestedBy: "operator",
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const { port } = app.server.address();
+    const login = await fetch(`http://127.0.0.1:${port}/api/v1/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "admin", password: "htstation-admin" }),
     });
-    const service = new JobService({
-      store,
-      storage,
-      adapter: { stop: async () => false },
-      catalog: {},
-      systemInfo: {},
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const response = await fetch(`http://127.0.0.1:${port}/api/v1/training`, {
+      headers: { Cookie: cookie },
     });
-    const training = await service.createModelTraining({
-      name: "ACT smoke training",
-      datasetId: converted.id,
-      strategy: "act",
-      params: { batchSize: 2, steps: 10 },
-    }, "operator", "训练操作员");
-    assert.equal(training.kind, "model.training");
-    assert.equal(training.status, "queued");
-    assert.equal(training.spec.datasetId, "DS-DERIVED");
-    assert.equal(training.spec.params.steps, 10);
-    assert.equal(service.listTrainingJobs()[0].id, training.id);
-    assert.equal(service.listJobEvents(training.id).at(-1).type, "training.created");
-    await assert.rejects(
-      () => service.createModelTraining({ name: "raw", datasetId: "DS-SOURCE", strategy: "act" }),
-      (error) => error.code === "DATASET_NOT_CONVERTED",
-    );
+    assert.equal(response.status, 404);
+    assert.equal(typeof app.service.createModelTraining, "undefined");
   } finally {
+    await app.close();
     await rm(root, { recursive: true, force: true });
   }
 });

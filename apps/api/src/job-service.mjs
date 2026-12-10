@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
-import { access, mkdir, readdir, readFile, rename } from "node:fs/promises";
+import { access, mkdir, rename } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
+import { normalizeStationRoles } from "../../../packages/contracts/src/index.mjs";
 import { invariant } from "./errors.mjs";
 import { createAgentToken, hashAgentToken } from "./auth-service.mjs";
 import { getPolicy, listPolicies } from "./policy-catalog.mjs";
@@ -27,19 +27,6 @@ const createId = (prefix) => `${prefix}-${new Date().toISOString().slice(2, 10).
 const isPlainObject = (value) => value && typeof value === "object" && !Array.isArray(value);
 const nonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
 const isPathWithin = (path, root) => path === root || path.startsWith(`${root}${sep}`);
-const findTrainingCheckpoint = async (outputDir) => {
-  const checkpointsRoot = join(outputDir, "checkpoints");
-  const candidates = [join(checkpointsRoot, "last", "pretrained_model")];
-  const entries = await readdir(checkpointsRoot, { withFileTypes: true }).catch(() => []);
-  entries
-    .filter((entry) => entry.isDirectory() && /^\d+$/.test(entry.name))
-    .sort((left, right) => Number(right.name) - Number(left.name))
-    .forEach((entry) => candidates.push(join(checkpointsRoot, entry.name, "pretrained_model")));
-  for (const candidate of candidates) {
-    if (await access(join(candidate, "config.json")).then(() => true).catch(() => false)) return candidate;
-  }
-  return null;
-};
 const isoOrNow = (value) => nonEmptyString(value) && !Number.isNaN(Date.parse(value)) ? new Date(value).toISOString() : isoNow();
 const normalizeHardwareHealth = (value) => {
   if (!isPlainObject(value)) return {};
@@ -125,18 +112,20 @@ const requesterName = (draft, requestedBy, requestedByName) => (
 const dataKindLabel = {
   real: "真机采集",
   simulation: "仿真采集",
+  dagger: "DAgger 纠偏",
   converted: "转换数据",
   uploaded: "上传数据",
 };
 
 const datasetKind = (dataset, jobsById, datasetsById, seen = new Set()) => {
   if (!dataset) return "uploaded";
+  if (dataset.sourceType === "dagger" || dataset.lineage?.sourceType === "dagger") return "dagger";
   if (dataset.sourceDatasetId || dataset.storage?.class === "derived" || dataset.conversionId || dataset.manifest?.conversion?.sourceDatasetId) return "converted";
   const job = dataset.jobId ? jobsById.get(dataset.jobId) : null;
   if (job?.kind === "robotwin.collection" || dataset.provider === "robotwin") return "simulation";
   if (job?.kind === "lerobot.collection" || dataset.provider === "lerobot") return "real";
-  if (dataset.format === "lerobot-v3") return "real";
-  if (dataset.provider === "local" && dataset.format !== "lerobot-v3") return "simulation";
+  if (dataset.format === "lerobot-v3" || dataset.format === "lerobot-v2.1") return "real";
+  if (dataset.provider === "local" && dataset.format !== "lerobot-v3" && dataset.format !== "lerobot-v2.1") return "simulation";
   if (dataset.sourceDatasetId && !seen.has(dataset.sourceDatasetId)) return datasetKind(datasetsById.get(dataset.sourceDatasetId), jobsById, datasetsById, new Set([...seen, dataset.id]));
   return "uploaded";
 };
@@ -267,7 +256,7 @@ const setJobStatus = (job, status) => {
 };
 
 export class JobService {
-  constructor({ store, adapter, catalog, systemInfo, storage = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData"), lerobotPython = null, lerobotRoot = null }) {
+  constructor({ store, adapter, catalog, systemInfo, storage = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData") }) {
     this.store = store;
     this.adapter = adapter;
     this.catalog = catalog;
@@ -277,15 +266,11 @@ export class JobService {
     this.executionMode = executionMode;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
     this.dataRoot = resolve(dataRoot);
-    this.trainingRoot = join(this.dataRoot, "training-runs");
-    this.trainingTrashRoot = join(this.dataRoot, "training-trash");
-    this.lerobotPython = lerobotPython;
-    this.lerobotRoot = lerobotRoot;
-    this.trainingRuntimes = new Map();
+    this.modelTrashRoot = join(this.dataRoot, "model-trash");
   }
 
   async recoverInterruptedJobs() {
-    const recovered = await this.store.transaction((draft) => {
+    return this.store.transaction((draft) => {
       const recovered = [];
       draft.jobs.forEach((job) => {
         // 尚未被 Agent 领取的 queued 任务可以在服务重启后继续排队。
@@ -304,14 +289,6 @@ export class JobService {
       });
       return recovered;
     });
-    if (this.lerobotPython) {
-      const queuedTrainingJobs = this.store.snapshot().jobs.filter((job) => job.kind === "model.training" && job.status === "queued");
-      for (const job of queuedTrainingJobs) void this.#runModelTraining(job);
-    }
-    for (const job of this.store.snapshot().jobs.filter((item) => item.kind === "model.training" && item.status === "completed")) {
-      await this.#registerModelAsset(job, job.runtime?.outputDir || join(this.trainingRoot, job.id));
-    }
-    return recovered;
   }
 
   getHealth() {
@@ -391,6 +368,7 @@ export class JobService {
         || now - new Date(station.lastSeenAt).getTime() > this.heartbeatTimeoutMs;
       return publicStation({
         ...station,
+        roles: normalizeStationRoles(station.roles, station.capabilities),
         status: station.availability === "offline" || heartbeatExpired ? "offline" : activeJob ? "busy" : "online",
         activeJobId: activeJob?.id || null,
       }, { includeHardware: includeHardware && (!hardwareStationId || station.id === hardwareStationId) });
@@ -406,6 +384,7 @@ export class JobService {
     return this.store.transaction((draft) => {
       const id = requestedId || `ST-${String(draft.stations.length + 1).padStart(2, "0")}`;
       invariant(!draft.stations.some((station) => station.id === id), 409, "STATION_EXISTS", `工位 ${id} 已存在`);
+      const capabilities = Array.isArray(input.capabilities) ? input.capabilities.filter(nonEmptyString) : [];
       const station = {
         id,
         name: input.name.trim(),
@@ -415,7 +394,8 @@ export class JobService {
         gpu: nonEmptyString(input.gpu) ? input.gpu.trim() : "未上报",
         gpuCount: Number.isInteger(input.gpuCount) ? input.gpuCount : 0,
         load: null,
-        capabilities: Array.isArray(input.capabilities) ? input.capabilities.filter(nonEmptyString) : [],
+        capabilities,
+        roles: normalizeStationRoles(input.roles, capabilities),
         agentTokenHash: hashAgentToken(token),
         agentTokenHint: `...${token.slice(-6)}`,
         registeredAt: createdAt,
@@ -481,8 +461,48 @@ export class JobService {
       if (Array.isArray(payload.capabilities)) {
         station.capabilities = payload.capabilities.filter(nonEmptyString);
       }
+      if (Array.isArray(payload.roles)) {
+        station.roles = normalizeStationRoles(payload.roles, station.capabilities);
+      } else if (!Array.isArray(station.roles) || !station.roles.length) {
+        station.roles = normalizeStationRoles([], station.capabilities);
+      }
       if (nonEmptyString(payload.gpu)) station.gpu = payload.gpu.trim();
       if (Number.isInteger(payload.gpuCount) && payload.gpuCount >= 0) station.gpuCount = payload.gpuCount;
+      if (Array.isArray(payload.robotwinTasks) && payload.robotwinTasks.length) {
+        const baseCatalog = structuredClone(draft.catalog || this.catalog);
+        const existingTasks = Array.isArray(baseCatalog?.collection?.tasks) ? baseCatalog.collection.tasks : [];
+        const byName = new Map(existingTasks.map((task) => [task.taskName, { ...task, configs: [...(task.configs || [])] }]));
+        let changed = false;
+        for (const item of payload.robotwinTasks.slice(0, 500)) {
+          if (!isPlainObject(item) || !nonEmptyString(item.taskName) || !Array.isArray(item.configs)) continue;
+          const taskName = item.taskName.trim();
+          const validConfigs = item.configs.filter(nonEmptyString).map((cfg) => cfg.trim());
+          if (!validConfigs.length) continue;
+          const existing = byName.get(taskName);
+          if (!existing) {
+            byName.set(taskName, {
+              taskName,
+              label: nonEmptyString(item.label) ? item.label.trim() : taskName,
+              configs: [...new Set(validConfigs)].sort(),
+            });
+            changed = true;
+          } else {
+            const beforeCount = existing.configs.length;
+            existing.configs = [...new Set([...existing.configs, ...validConfigs])].sort();
+            if (existing.configs.length !== beforeCount) changed = true;
+          }
+        }
+        if (changed) {
+          draft.catalog = {
+            ...baseCatalog,
+            provider: "robotwin",
+            collection: {
+              ...(baseCatalog.collection || {}),
+              tasks: [...byName.values()].sort((left, right) => left.taskName.localeCompare(right.taskName)),
+            },
+          };
+        }
+      }
       station.availability = "online";
       station.lastSeenAt = isoNow();
       return publicStation(station);
@@ -510,10 +530,6 @@ export class JobService {
     return jobs.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   }
 
-  listTrainingJobs(filters = {}) {
-    return this.listJobs({ ...filters, kind: "model.training" });
-  }
-
   listModelAssets(filters = {}) {
     let assets = (this.store.snapshot().modelAssets || []).map((asset) => structuredClone(asset));
     if (filters.status) assets = assets.filter((asset) => asset.status === filters.status);
@@ -533,48 +549,22 @@ export class JobService {
     const asset = this.getModelAsset(modelId);
     const activeDeployment = snapshot.jobs.find((job) => job.kind === "model.deployment" && job.spec?.modelId === asset.id && activeJobStatuses.has(job.status));
     invariant(!activeDeployment, 409, "MODEL_IN_USE", `模型正在部署任务 ${activeDeployment?.id || ""} 中，不能删除`.trim());
-    const trashPath = await this.#moveTrainingOutput(asset.outputDir, `model-${asset.id}`);
+    const trashPath = await this.#moveModelArtifactToTrash(asset.outputDir, `model-${asset.id}`);
     return this.store.transaction((draft) => {
       draft.modelAssets = (draft.modelAssets || []).filter((item) => item.id !== asset.id);
-      const currentTraining = draft.jobs.find((job) => job.id === asset.trainingJobId);
-      if (currentTraining) {
-        currentTraining.runtime = { ...(currentTraining.runtime || {}), modelAssetId: null, modelAssetStatus: "deleted", updatedAt: isoNow() };
-      }
-      draft.trainingTrash ||= [];
-      draft.trainingTrash.push({ id: createId("TRASH"), kind: "model.asset", assetId: asset.id, trainingJobId: asset.trainingJobId, originalPath: asset.outputDir, trashPath, deletedAt: isoNow(), deletedBy });
+      draft.modelTrash ||= [];
+      draft.modelTrash.push({ id: createId("TRASH"), kind: "model.asset", assetId: asset.id, originalPath: asset.outputDir || null, trashPath, deletedAt: isoNow(), deletedBy });
       draft.auditLogs ||= [];
-      draft.auditLogs.push({ id: createId("AUD"), action: "model.asset.deleted", actorId: deletedBy, targetId: asset.id, createdAt: isoNow(), data: { trainingJobId: asset.trainingJobId, trashPath } });
-      return { modelId: asset.id, trainingJobId: asset.trainingJobId, trashPath };
+      draft.auditLogs.push({ id: createId("AUD"), action: "model.asset.deleted", actorId: deletedBy, targetId: asset.id, createdAt: isoNow(), data: { trashPath } });
+      return { modelId: asset.id, trashPath };
     });
   }
 
-  async deleteTrainingJob(jobId, deletedBy = "operator") {
-    const snapshot = this.store.snapshot();
-    const job = this.getJob(jobId);
-    invariant(job.kind === "model.training", 404, "TRAINING_NOT_FOUND", "训练任务不存在");
-    invariant(!activeJobStatuses.has(job.status), 409, "TRAINING_ACTIVE", "训练任务正在执行，不能删除");
-    const asset = (snapshot.modelAssets || []).find((item) => item.trainingJobId === job.id);
-    const activeDeployment = snapshot.jobs.find((item) => item.kind === "model.deployment" && item.spec?.modelId === asset?.id && activeJobStatuses.has(item.status));
-    invariant(!activeDeployment, 409, "MODEL_IN_USE", `对应模型正在部署任务 ${activeDeployment?.id || ""} 中，不能删除`.trim());
-    const outputDir = asset?.outputDir || job.runtime?.outputDir || join(this.trainingRoot, job.id);
-    const trashPath = await this.#moveTrainingOutput(outputDir, `training-${job.id}`);
-    return this.store.transaction((draft) => {
-      draft.jobs = draft.jobs.filter((item) => item.id !== job.id);
-      draft.events = (draft.events || []).filter((event) => event.jobId !== job.id);
-      draft.modelAssets = (draft.modelAssets || []).filter((item) => item.trainingJobId !== job.id);
-      draft.trainingTrash ||= [];
-      draft.trainingTrash.push({ id: createId("TRASH"), kind: "model.training", trainingJobId: job.id, modelAssetId: asset?.id || null, originalPath: outputDir, trashPath, deletedAt: isoNow(), deletedBy });
-      draft.auditLogs ||= [];
-      draft.auditLogs.push({ id: createId("AUD"), action: "model.training.deleted", actorId: deletedBy, targetId: job.id, createdAt: isoNow(), data: { modelAssetId: asset?.id || null, trashPath } });
-      return { trainingJobId: job.id, modelAssetId: asset?.id || null, trashPath };
-    });
-  }
-
-  async #moveTrainingOutput(sourcePath, prefix) {
+  async #moveModelArtifactToTrash(sourcePath, prefix) {
     const resolvedSource = sourcePath ? resolve(sourcePath) : null;
-    if (!resolvedSource || resolvedSource === this.dataRoot || resolvedSource === this.trainingTrashRoot || !isPathWithin(resolvedSource, this.dataRoot)) return null;
-    await mkdir(this.trainingTrashRoot, { recursive: true });
-    const target = join(this.trainingTrashRoot, `${prefix}-${Date.now()}`);
+    if (!resolvedSource || resolvedSource === this.dataRoot || resolvedSource === this.modelTrashRoot || !isPathWithin(resolvedSource, this.dataRoot)) return null;
+    await mkdir(this.modelTrashRoot, { recursive: true });
+    const target = join(this.modelTrashRoot, `${prefix}-${Date.now()}`);
     await rename(sourcePath, target).catch((error) => {
       if (error.code !== "ENOENT") throw error;
     });
@@ -1023,62 +1013,6 @@ export class JobService {
     return { ...job, preflight };
   }
 
-  async createModelTraining(input, requestedBy = "operator", requestedByName = null) {
-    invariant(isPlainObject(input), 400, "INVALID_BODY", "模型训练请求必须是 JSON 对象");
-    invariant(nonEmptyString(input.name), 400, "NAME_REQUIRED", "必须填写训练名称");
-    invariant(nonEmptyString(input.datasetId), 400, "DATASET_REQUIRED", "必须选择训练数据集");
-    invariant(nonEmptyString(input.strategy), 400, "POLICY_REQUIRED", "必须选择训练策略");
-    const policy = getPolicy(input.strategy);
-    invariant(policy, 400, "POLICY_NOT_SUPPORTED", `当前版本未登记策略：${input.strategy}`);
-    const snapshot = this.store.snapshot();
-    const dataset = snapshot.datasets.find((item) => item.id === input.datasetId.trim());
-    invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${input.datasetId} 不存在`);
-    invariant(dataset.status === "ready", 409, "DATASET_NOT_READY", "只有已就绪数据集可以训练");
-    const converted = Boolean(dataset.sourceDatasetId || dataset.storage?.class === "derived" || dataset.conversionId || dataset.manifest?.conversion?.sourceDatasetId);
-    invariant(converted, 422, "DATASET_NOT_CONVERTED", "训练必须使用已转换的独立 LeRobot 数据，请先完成数据转换");
-    const datasetPolicy = dataset.strategy || dataset.manifest?.conversion?.strategy || null;
-    invariant(datasetPolicy === policy.id, 422, "POLICY_DATASET_MISMATCH", `当前数据集已转换为 ${datasetPolicy || "未知策略"}，不能直接用于 ${policy.label} 训练`);
-    const params = isPlainObject(input.params) ? structuredClone(input.params) : {};
-    const taskDescription = nonEmptyString(input.taskDescription)
-      ? input.taskDescription.trim().slice(0, 256)
-      : (dataset.taskName || dataset.name || "未说明任务");
-    const createdAt = isoNow();
-    const jobId = createId("TRN");
-    const job = await this.store.transaction((draft) => {
-      const nextJob = {
-        id: jobId,
-        kind: "model.training",
-        stationId: null,
-        name: input.name.trim(),
-        requestedBy,
-        requestedByName: requesterName(draft, requestedBy, requestedByName),
-        status: "queued",
-        progress: { completed: 0, target: 1, percent: 0 },
-        spec: {
-          datasetId: dataset.id,
-          sourceDatasetId: dataset.sourceDatasetId || dataset.manifest?.conversion?.sourceDatasetId || null,
-          strategy: policy.id,
-          lerobotPolicy: policy.lerobotPolicy,
-          params,
-          taskDescription,
-          executor: "lerobot-v0.6.1",
-        },
-        datasetId: dataset.id,
-        runtime: { executorStatus: this.lerobotPython ? "queued" : "not_configured", logs: [] },
-        createdAt,
-        updatedAt: createdAt,
-        startedAt: null,
-        endedAt: null,
-        error: null,
-      };
-      draft.jobs.push(nextJob);
-      appendEvent(draft, nextJob, { type: "training.created", message: this.lerobotPython ? "训练任务已登记，等待 LeRobot 执行器启动" : "训练任务已登记，等待 LeRobot 训练执行器" });
-      return nextJob;
-    });
-    if (this.lerobotPython) void this.#runModelTraining(job);
-    return job;
-  }
-
   async createModelDeployment(input, requestedBy = "operator", requestedByName = null) {
     invariant(isPlainObject(input), 400, "INVALID_BODY", "模型部署请求必须是 JSON 对象");
     invariant(nonEmptyString(input.modelId), 400, "MODEL_REQUIRED", "必须选择一个模型版本");
@@ -1087,8 +1021,11 @@ export class JobService {
     invariant(input.confirmMotion === true, 400, "MOTION_CONFIRMATION_REQUIRED", "启动真实机械臂前必须明确确认允许运动");
     const model = this.getModelAsset(input.modelId.trim());
     invariant(model.status === "ready", 409, "MODEL_NOT_READY", "当前模型版本不可部署");
-    invariant(isPathWithin(resolve(model.checkpointPath), this.dataRoot), 422, "MODEL_PATH_UNSAFE", "模型权重路径不在平台数据目录内");
-    await access(model.checkpointPath).catch(() => invariant(false, 409, "MODEL_ARTIFACT_MISSING", "模型权重文件已不存在，请重新训练或重新登记模型"));
+    invariant(nonEmptyString(model.checkpointPath), 422, "MODEL_ARTIFACT_MISSING", "当前模型未登记有效权重路径");
+    if (model.storageMode !== "external") {
+      invariant(isPathWithin(resolve(model.checkpointPath), this.dataRoot), 422, "MODEL_PATH_UNSAFE", "本地模型权重路径不在平台数据目录内");
+      await access(model.checkpointPath).catch(() => invariant(false, 409, "MODEL_ARTIFACT_MISSING", "模型权重文件已不存在，请重新登记模型"));
+    }
     const stationId = input.stationId.trim().toUpperCase();
     const task = input.task.trim().slice(0, 512);
     const duration = Number(input.duration ?? 60);
@@ -1176,172 +1113,6 @@ export class JobService {
     }
   }
 
-  async #registerModelAsset(job, outputDir) {
-    const snapshot = this.store.snapshot();
-    const dataset = snapshot.datasets.find((item) => item.id === (job.spec?.datasetId || job.datasetId));
-    const sourceDataset = dataset?.sourceDatasetId ? snapshot.datasets.find((item) => item.id === dataset.sourceDatasetId) : null;
-    const taskName = dataset?.taskName || sourceDataset?.taskName || null;
-    const purpose = nonEmptyString(job.spec?.taskDescription)
-      ? job.spec.taskDescription.trim().slice(0, 256)
-      : taskName || dataset?.name || sourceDataset?.name || "未说明任务";
-    const existing = (snapshot.modelAssets || []).find((asset) => asset.trainingJobId === job.id);
-    const datasetName = dataset?.name || dataset?.taskName || dataset?.id || null;
-    const sourceDatasetName = sourceDataset?.name || null;
-    if (existing && existing.purpose && existing.taskName && existing.datasetName === datasetName && existing.sourceDatasetName === sourceDatasetName) return existing;
-    if (existing) {
-      return this.store.transaction((draft) => {
-        const current = draft.modelAssets.find((asset) => asset.id === existing.id);
-        if (!current) return existing;
-        current.purpose ||= purpose;
-        current.taskName ||= taskName;
-        current.datasetName ||= datasetName;
-        current.sourceDatasetName ||= sourceDatasetName;
-        current.updatedAt = isoNow();
-        return current;
-      });
-    }
-    const checkpointPath = await findTrainingCheckpoint(outputDir);
-    if (!checkpointPath || !isPathWithin(resolve(checkpointPath), this.dataRoot)) return null;
-    let config = {};
-    try {
-      config = JSON.parse(await readFile(join(checkpointPath, "config.json"), "utf8"));
-    } catch {
-      config = {};
-    }
-    const createdAt = isoNow();
-    const assetId = createId("MDL");
-    return this.store.transaction((draft) => {
-      draft.modelAssets ||= [];
-      const duplicate = draft.modelAssets.find((asset) => asset.trainingJobId === job.id);
-      if (duplicate) return duplicate;
-      const asset = {
-        id: assetId,
-        name: job.name,
-        version: "v1",
-        status: "ready",
-        strategy: job.spec?.strategy || job.spec?.lerobotPolicy || null,
-        lerobotPolicy: job.spec?.lerobotPolicy || job.spec?.strategy || null,
-        purpose,
-        taskName,
-        datasetName,
-        sourceDatasetName,
-        trainingJobId: job.id,
-        datasetId: job.spec?.datasetId || job.datasetId || null,
-        checkpointPath,
-        checkpointRelativePath: checkpointPath.startsWith(`${this.dataRoot}${sep}`) ? checkpointPath.slice(this.dataRoot.length + 1) : checkpointPath,
-        outputDir,
-        policyConfig: {
-          type: config.type || null,
-          device: config.device || null,
-          inputFeatures: Object.keys(config.input_features || config.inputFeatures || {}),
-          outputFeatures: Object.keys(config.output_features || config.outputFeatures || {}),
-        },
-        createdAt,
-        updatedAt: createdAt,
-      };
-      draft.modelAssets.push(asset);
-      const current = draft.jobs.find((item) => item.id === job.id);
-      if (current) {
-        current.runtime = { ...(current.runtime || {}), modelAssetId: asset.id, modelAssetStatus: "ready", updatedAt: createdAt };
-      }
-      return asset;
-    });
-  }
-
-  async #runModelTraining(job) {
-    const runtime = {
-      child: null,
-      stopRequested: false,
-      reportQueue: Promise.resolve(),
-      outputDir: join(this.trainingRoot, job.id),
-      lineBuffer: "",
-    };
-    this.trainingRuntimes.set(job.id, runtime);
-    const report = (event) => {
-      runtime.reportQueue = runtime.reportQueue.then(() => this.reportJobEvent(job.id, event)).catch(() => undefined);
-      return runtime.reportQueue;
-    };
-    const reportLog = (line) => {
-      const message = String(line || "").trimEnd();
-      if (!message) return;
-      void report({ type: "training.log", message: message.slice(0, 2000) });
-    };
-    const consumeChunk = (chunk) => {
-      runtime.lineBuffer += String(chunk);
-      const lines = runtime.lineBuffer.split(/\r?\n/);
-      runtime.lineBuffer = lines.pop() || "";
-      lines.forEach(reportLog);
-    };
-    try {
-      const current = this.getJob(job.id);
-      if (current.status !== "queued") {
-        if (current.status === "stopping") await report({ status: "cancelled", runtime: { executorStatus: "stopped" }, message: "训练任务尚未启动，已取消" });
-        return;
-      }
-      const dataset = this.store.snapshot().datasets.find((item) => item.id === job.spec?.datasetId);
-      invariant(dataset, 404, "DATASET_NOT_FOUND", `训练数据集 ${job.spec?.datasetId || ""} 不存在`);
-      invariant(dataset.storage?.backend !== "s3", 422, "REMOTE_DATASET_UNSUPPORTED", "当前训练执行器需要本地数据集");
-      const datasetRoot = resolve(dataset.storage?.rootPath || join(this.dataRoot, "datasets", dataset.id));
-      invariant(isPathWithin(datasetRoot, this.dataRoot), 422, "DATASET_PATH_UNSAFE", "训练数据集路径不在平台数据目录内");
-      await access(datasetRoot);
-      await mkdir(this.trainingRoot, { recursive: true });
-      await report({ status: "preparing", type: "training.executor", runtime: { executorStatus: "preparing", outputDir: runtime.outputDir }, message: "正在准备 LeRobot 训练环境" });
-      if (this.getJob(job.id).status !== "preparing") return;
-
-      const params = isPlainObject(job.spec?.params) ? job.spec.params : {};
-      const args = [
-        "-u",
-        "-m",
-        "lerobot.scripts.lerobot_train",
-        `--dataset.repo_id=local/${dataset.id}`,
-        `--dataset.root=${datasetRoot}`,
-        `--policy.type=${job.spec.lerobotPolicy || job.spec.strategy}`,
-        `--output_dir=${runtime.outputDir}`,
-        `--job_name=${job.id}`,
-        `--batch_size=${Number.isInteger(Number(params.batchSize)) ? Number(params.batchSize) : 8}`,
-        `--steps=${Number.isInteger(Number(params.steps)) ? Number(params.steps) : 1000}`,
-        `--log_freq=${Number.isInteger(Number(params.logFreq)) ? Number(params.logFreq) : 100}`,
-        "--save_checkpoint=true",
-        "--policy.push_to_hub=false",
-        "--num_workers=0",
-        "--wandb.enable=false",
-        "--job.target=local",
-      ];
-      if (nonEmptyString(params.learningRate)) args.push(`--policy.optimizer_lr=${params.learningRate.trim()}`);
-      if (nonEmptyString(params.device)) args.push(`--policy.device=${params.device.trim()}`);
-      runtime.child = spawn(this.lerobotPython, args, {
-        cwd: this.lerobotRoot || process.cwd(),
-        env: { ...process.env, PYTHONUNBUFFERED: "1", HF_LEROBOT_HOME: join(runtime.outputDir, "hf-home") },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      runtime.child.stdout?.on("data", consumeChunk);
-      runtime.child.stderr?.on("data", consumeChunk);
-      runtime.child.on("error", (error) => reportLog(`训练进程启动失败：${error.message}`));
-      await report({ status: "running", type: "training.started", runtime: { executorStatus: "running", outputDir: runtime.outputDir }, message: `LeRobot ${job.spec.lerobotPolicy || job.spec.strategy} 训练已启动` });
-      const exit = await new Promise((resolveExit) => runtime.child.once("close", (code, signal) => resolveExit({ code, signal })));
-      if (runtime.lineBuffer) {
-        reportLog(runtime.lineBuffer);
-        runtime.lineBuffer = "";
-      }
-      await runtime.reportQueue;
-      const currentAfterExit = this.getJob(job.id);
-      if (runtime.stopRequested || currentAfterExit.status === "stopping") {
-        await report({ status: "cancelled", runtime: { executorStatus: "stopped", exitCode: exit.code, signal: exit.signal }, message: "训练已停止" });
-      } else if (exit.code === 0) {
-        const asset = await this.#registerModelAsset(job, runtime.outputDir);
-        if (!asset) throw Object.assign(new Error("训练已完成，但未找到可登记的模型权重"), { code: "MODEL_ARTIFACT_MISSING" });
-        await report({ status: "completed", runtime: { executorStatus: "completed", outputDir: runtime.outputDir }, message: "LeRobot 训练已完成" });
-      } else {
-        await report({ status: "failed", code: "LEROBOT_TRAIN_FAILED", runtime: { executorStatus: "failed", exitCode: exit.code, signal: exit.signal, outputDir: runtime.outputDir }, message: `LeRobot 训练进程失败（退出码 ${exit.code ?? "未知"}），详见训练终端日志` });
-      }
-    } catch (error) {
-      await report({ status: "failed", code: error.code || "LEROBOT_TRAIN_FAILED", runtime: { executorStatus: "failed", outputDir: runtime.outputDir }, message: error.message || String(error) });
-    } finally {
-      await runtime.reportQueue;
-      this.trainingRuntimes.delete(job.id);
-    }
-  }
-
   getNextAgentJob(stationId) {
     const job = this.store.snapshot().jobs.find((item) => item.stationId === stationId && item.status === "queued");
     return job || null;
@@ -1381,16 +1152,6 @@ export class JobService {
       appendEvent(draft, current, { type: "job.stop_requested", message: "用户请求停止任务" });
       return current;
     });
-
-    if (job.kind === "model.training") {
-      const runtime = this.trainingRuntimes.get(jobId);
-      if (runtime?.child) {
-        runtime.stopRequested = true;
-        runtime.child.kill("SIGTERM");
-        return this.getJob(jobId);
-      }
-      return this.reportJobEvent(jobId, { status: "cancelled", runtime: { executorStatus: "stopped" }, message: "训练任务尚未启动，已取消" });
-    }
 
     if (job.kind === "model.deployment") return this.getJob(jobId);
 
@@ -1439,7 +1200,7 @@ export class JobService {
       // 适配器停止时，已经进入终态的任务可能仍有一个在途事件；终态任务不再接受后续进度或失败事件。
       if (["completed", "cancelled", "failed"].includes(job.status)) return job;
 
-      if (["model.training", "model.deployment"].includes(job.kind) && isPlainObject(event.runtime)) {
+      if (job.kind === "model.deployment" && isPlainObject(event.runtime)) {
         job.runtime = { ...(job.runtime || {}), ...structuredClone(event.runtime), updatedAt: isoNow() };
         job.updatedAt = job.runtime.updatedAt;
       }

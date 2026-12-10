@@ -11,6 +11,7 @@ import { invariant } from "./errors.mjs";
 import { hashAgentToken } from "./auth-service.mjs";
 import { LocalStorageAdapter, S3StorageAdapter } from "./storage-adapter.mjs";
 import { checkPolicyRequirements, getPolicy } from "./policy-catalog.mjs";
+import { normalizeDatasetLineage } from "../../../packages/contracts/src/index.mjs";
 
 const excludedDirectories = new Set([".cache"]);
 const maxUploadChunkBytes = 32 * 1024 * 1024;
@@ -190,7 +191,7 @@ export class DataService {
   }
 
   #pythonCandidates(preferred) {
-    return [preferred, "/home/sunteng/.conda/envs/panthera-lerobot-v061/bin/python3.12", "/home/sunteng/.conda/envs/RoboTwinData/bin/python3.11", "python3"]
+    return [preferred, this.lerobotPython, this.robotwinPython, process.env.HTSTATION_LEROBOT_PYTHON, process.env.HTSTATION_ROBOTWIN_PYTHON, process.env.PYTHON, "python3"]
       .filter((item, index, all) => item && all.indexOf(item) === index);
   }
 
@@ -380,6 +381,12 @@ export class DataService {
           taskConfig: input.taskConfig || null,
           format,
           provider: input.provider || null,
+          sourceType: input.sourceType || input.manifest?.sourceType || null,
+          lineage: normalizeDatasetLineage(input.lineage || input.manifest?.lineage || {
+            sourceType: input.sourceType || input.manifest?.sourceType || null,
+            parentModelId: input.parentModelId || input.manifest?.parentModelId || null,
+            evalRunId: input.evalRunId || input.manifest?.evalRunId || null,
+          }),
           requestedBy,
           requestedByName,
           status: "uploading",
@@ -645,12 +652,18 @@ export class DataService {
       name: upload.name,
       provider: upload.provider || (upload.manifest?.format === "lerobot-v3" ? "lerobot" : this.storageBackend),
       format: upload.format || upload.manifest?.format || null,
+      sourceType: upload.sourceType || upload.lineage?.sourceType || null,
+      lineage: upload.lineage || normalizeDatasetLineage({ sourceType: upload.sourceType || null }),
       requestedBy: requester.requestedBy,
       requestedByName: requester.requestedByName,
       status: "ready",
       taskName: upload.taskName,
       taskConfig: upload.taskConfig,
       configOverrides: upload.manifest?.configOverrides || {},
+      ...(upload.manifest?.collectionProvenance ? { collectionProvenance: upload.manifest.collectionProvenance } : {}),
+      ...(upload.manifest?.runtimeAssetProvenance ? { runtimeAssetProvenance: upload.manifest.runtimeAssetProvenance } : {}),
+      ...(upload.manifest?.collectionSummary ? { collectionSummary: upload.manifest.collectionSummary } : {}),
+      ...(upload.manifest?.physicsSummary ? { physicsSummary: upload.manifest.physicsSummary } : {}),
       episodeCount: episodeNumbersForDataset.length,
       storage,
       manifest: upload.manifest,
@@ -959,8 +972,7 @@ export class DataService {
     const unavailable = { episodeId, expected: [], actual: [], expectedFrames: 0, actualFrames: 0, available: false, reason: "电机数据不可用" };
     if (!dataset || dataset.storage?.backend !== "local") return unavailable;
     const root = resolve(dataset.storage.rootPath || join(this.datasetRoot, dataset.id));
-    const candidates = [python, "/home/sunteng/.conda/envs/RoboTwinData/bin/python3.11", "/home/sunteng/Desktop/Panthera-HT_RoboTwin/RoboTwin/.robotwin-runtime/envs/RoboTwinData/bin/python3.11"]
-      .filter((item, index, all) => item && all.indexOf(item) === index);
+    const candidates = this.#pythonCandidates(python);
     if (episode.artifacts?.format === "lerobot-v3") {
       let lastError = null;
       for (const candidate of candidates) {

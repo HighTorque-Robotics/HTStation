@@ -1,9 +1,12 @@
+import { timingSafeEqual } from "node:crypto";
 import { ServiceError, invariant } from "./errors.mjs";
+import { browseDirectory, pickLocalDirectory } from "./fs-browser.mjs";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { extname } from "node:path";
 
 const maxBodyBytes = 1024 * 1024;
+const maxReportBodyBytes = 16 * 1024 * 1024;
 const sessionCookieName = "htstation_session";
 
 const sendJson = (response, status, payload, headers = {}) => {
@@ -20,20 +23,71 @@ const sendJson = (response, status, payload, headers = {}) => {
 const contentTypes = {
   ".json": "application/json; charset=utf-8",
   ".hdf5": "application/x-hdf5",
+  ".parquet": "application/octet-stream",
   ".pkl": "application/octet-stream",
   ".mp4": "video/mp4",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".yml": "text/yaml; charset=utf-8",
+  ".yaml": "text/yaml; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
 };
 
-const sendFile = async (response, filePath, { filename = null, removeAfter = false } = {}) => {
+const sendFile = async (request, response, filePath, { filename = null, removeAfter = false } = {}) => {
   const fileStat = await stat(filePath);
-  response.writeHead(200, {
-    "Cache-Control": "no-store",
-    "Content-Length": fileStat.size,
-    "Content-Type": contentTypes[extname(filePath).toLowerCase()] || "application/octet-stream",
+  const ext = extname(filePath).toLowerCase();
+  const contentType = contentTypes[ext] || "application/octet-stream";
+  const cacheControl = !removeAfter && ext === ".mp4" ? "private, max-age=60" : "no-store";
+  const baseHeaders = {
+    "Accept-Ranges": "bytes",
+    "Cache-Control": cacheControl,
+    "Content-Type": contentType,
     ...(filename ? { "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}` } : {}),
+  };
+
+  const rangeHeader = !removeAfter ? request?.headers?.range : null;
+  if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (!match) {
+      response.writeHead(416, { "Content-Range": `bytes */${fileStat.size}` });
+      response.end();
+      return;
+    }
+    const rawStart = match[1];
+    const rawEnd = match[2];
+    let start = rawStart ? Number(rawStart) : 0;
+    let end = rawEnd ? Number(rawEnd) : fileStat.size - 1;
+    if (!rawStart && rawEnd) {
+      const suffixLength = Number(rawEnd);
+      start = Math.max(0, fileStat.size - suffixLength);
+      end = fileStat.size - 1;
+    }
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= fileStat.size || end < start) {
+      response.writeHead(416, { "Content-Range": `bytes */${fileStat.size}` });
+      response.end();
+      return;
+    }
+    end = Math.min(end, fileStat.size - 1);
+    response.writeHead(206, {
+      ...baseHeaders,
+      "Content-Range": `bytes ${start}-${end}/${fileStat.size}`,
+      "Content-Length": end - start + 1,
+    });
+    const stream = createReadStream(filePath, { start, end });
+    stream.on("error", () => response.destroy());
+    stream.pipe(response);
+    return;
+  }
+
+  response.writeHead(200, {
+    ...baseHeaders,
+    "Content-Length": fileStat.size,
   });
   const stream = createReadStream(filePath);
+  stream.on("error", () => response.destroy());
   stream.on("close", async () => {
     if (removeAfter) await import("node:fs/promises").then(({ rm }) => rm(filePath, { force: true }));
   });
@@ -51,13 +105,13 @@ const sendStream = (response, stream, { sizeBytes = null, filename = null, conte
   stream.pipe(response);
 };
 
-const readJson = async (request) => {
+const readJson = async (request, { maxBytes = maxBodyBytes } = {}) => {
   const chunks = [];
   let bytes = 0;
 
   for await (const chunk of request) {
     bytes += chunk.length;
-    invariant(bytes <= maxBodyBytes, 413, "BODY_TOO_LARGE", "请求体不能超过 1 MB");
+    invariant(bytes <= maxBytes, 413, "BODY_TOO_LARGE", `请求体不能超过 ${Math.round(maxBytes / (1024 * 1024))} MB`);
     chunks.push(chunk);
   }
 
@@ -87,6 +141,14 @@ const agentTokenFrom = (request) => {
   const token = request.headers["x-htstation-agent-token"];
   return typeof token === "string" && token.trim() ? token.trim() : null;
 };
+const reporterTokenValid = (request) => {
+  const expected = process.env.HTSTATION_REPORTER_TOKEN;
+  const provided = request.headers["x-htstation-reporter-token"];
+  if (typeof expected !== "string" || !expected.trim() || typeof provided !== "string" || !provided.trim()) return false;
+  const left = Buffer.from(expected.trim());
+  const right = Buffer.from(provided.trim());
+  return left.length === right.length && timingSafeEqual(left, right);
+};
 
 const sessionCookie = (token, maxAgeSeconds = 8 * 60 * 60) => (
   `${sessionCookieName}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${process.env.NODE_ENV === "production" || process.env.HTSTATION_SESSION_COOKIE_SECURE === "true" ? "; Secure" : ""}`
@@ -106,10 +168,6 @@ const routeNotFound = () => {
 
 export const requireJobStationAccess = (user, job) => {
   if (user.role !== "operator") return;
-  if (job.kind === "model.training") {
-    invariant(job.requestedBy === user.username, 403, "TRAINING_OWNER_MISMATCH", "普通操作员只能操作自己创建的训练任务");
-    return;
-  }
   const stationId = user.currentStationId;
   invariant(stationId, 403, "STATION_NOT_BOUND", "当前操作员尚未匹配工位");
   invariant(
@@ -120,14 +178,14 @@ export const requireJobStationAccess = (user, job) => {
   );
 };
 
-export const createApiHandler = (service, auth, storage) => async (request, response) => {
+export const createApiHandler = (service, auth, storage, { qcService = null, modelAuditService = null, evalService = null } = {}) => async (request, response) => {
   const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
   if (!url.pathname.startsWith("/api/")) return false;
 
   if (request.method === "OPTIONS") {
     response.writeHead(204, {
       Allow: "GET, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, X-HTStation-Agent-Token",
+      "Access-Control-Allow-Headers": "Content-Type, X-HTStation-Agent-Token, X-HTStation-Reporter-Token",
       "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     });
     response.end();
@@ -211,7 +269,8 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
 
     let user = auth.authenticate(sessionTokenFrom(request));
     const agentStation = storage?.authenticateAgentStation(agentTokenFrom(request));
-    if (!user && !agentStation) user = auth.requireUser(sessionTokenFrom(request));
+    const isReporter = reporterTokenValid(request);
+    if (!user && !agentStation && !isReporter) user = auth.requireUser(sessionTokenFrom(request));
 
     if (request.method === "GET" && resource === "auth" && segments[3] === "sessions" && segments.length === 4) {
       auth.requireRole(user, ["admin"]);
@@ -264,10 +323,16 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       }
     }
 
-    // Agent 凭证只用于工位心跳、任务领取和自身上传/下载，不能充当平台用户读取全局数据。
+    // Agent 与外部 Reporter 凭证不能充当平台用户读取全局数据；只允许受控写入上报与工位自身数据操作。
+    const isReportWriteRoute = request.method === "POST"
+      && ["qc-reports", "models", "model-audits", "eval-runs"].includes(resource)
+      && segments.length === 3;
     const agentDatasetRead = agentStation && !user && resource === "datasets"
       && segments[3] && ["files", "archive"].includes(segments[4]);
-    if (agentStation && !user && resource !== "uploads" && !agentDatasetRead) {
+    if (isReporter && !user && !isReportWriteRoute) {
+      throw new ServiceError(403, "REPORTER_SCOPE_FORBIDDEN", "Reporter 凭证仅支持上报质检、模型、审计和评测报告");
+    }
+    if (agentStation && !user && !isReporter && resource !== "uploads" && !agentDatasetRead && !isReportWriteRoute) {
       throw new ServiceError(403, "AGENT_SCOPE_FORBIDDEN", "Station Agent 凭证不能访问平台级接口");
     }
 
@@ -279,6 +344,35 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     if (request.method === "GET" && resource === "system" && segments[3] === "resources" && segments.length === 4) {
       sendJson(response, 200, { data: await service.getSystemResources() });
       return true;
+    }
+
+    if (resource === "fs") {
+      invariant(user, 401, "AUTH_REQUIRED", "请先登录");
+      auth.requireRole(user, ["admin", "operator"]);
+      if (request.method === "GET" && segments[3] === "browse" && segments.length === 4) {
+        const targetPath = url.searchParams.get("path") || "";
+        const data = await browseDirectory(targetPath, {
+          extraShortcuts: service.dataRoot ? [{ label: "HTStationData", path: service.dataRoot }] : [],
+        }).catch((error) => {
+          throw new ServiceError(error.status || 400, error.code || "FS_BROWSE_FAILED", error.message);
+        });
+        sendJson(response, 200, { data });
+        return true;
+      }
+      if (request.method === "POST" && segments[3] === "pick-directory" && segments.length === 4) {
+        const remote = String(request.socket.remoteAddress || "");
+        const isLoopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(remote);
+        invariant(isLoopback, 403, "NATIVE_PICKER_LOOPBACK_ONLY", "远端访问请使用内置目录浏览器或启动本机 Agent");
+        const body = await readJson(request);
+        const result = await pickLocalDirectory({
+          initialPath: body.initialPath || service.dataRoot || "",
+          title: typeof body.title === "string" && body.title.trim() ? body.title.trim().slice(0, 80) : "选择模型权重目录",
+        }).catch((error) => {
+          throw new ServiceError(error.status || 503, error.code || "NATIVE_PICKER_UNAVAILABLE", error.message);
+        });
+        sendJson(response, 200, { data: result });
+        return true;
+      }
     }
 
     if (resource === "system" && segments[3] === "storage" && segments[4] === "quota") {
@@ -497,43 +591,16 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
       return true;
     }
 
-    if (request.method === "GET" && resource === "training" && segments.length === 3) {
-      sendJson(response, 200, { data: service.listTrainingJobs(queryFilters(url, ["status"])) });
-      return true;
-    }
-
-    if (request.method === "POST" && resource === "training" && segments.length === 3) {
-      auth.requireRole(user, ["admin", "operator"]);
-      const job = await service.createModelTraining(await readJson(request), user.username, user.displayName);
-      sendJson(response, 202, { data: job });
-      return true;
-    }
-
-    if (request.method === "GET" && resource === "training" && segments.length === 4) {
-      const job = service.getJob(segments[3]);
-      invariant(job.kind === "model.training", 404, "TRAINING_NOT_FOUND", "训练任务不存在");
-      sendJson(response, 200, { data: job });
-      return true;
-    }
-
-    if (request.method === "GET" && resource === "training" && segments[4] === "events" && segments.length === 5) {
-      const job = service.getJob(segments[3]);
-      invariant(job.kind === "model.training", 404, "TRAINING_NOT_FOUND", "训练任务不存在");
-      sendJson(response, 200, { data: service.listJobEvents(job.id) });
-      return true;
-    }
-
-    if (request.method === "DELETE" && resource === "training" && segments.length === 4) {
-      auth.requireRole(user, ["admin", "operator"]);
-      const job = service.getJob(segments[3]);
-      invariant(job.kind === "model.training", 404, "TRAINING_NOT_FOUND", "训练任务不存在");
-      requireJobStationAccess(user, job);
-      sendJson(response, 200, { data: await service.deleteTrainingJob(job.id, user.username) });
-      return true;
-    }
-
     if (request.method === "GET" && resource === "models" && segments.length === 3) {
       sendJson(response, 200, { data: service.listModelAssets(queryFilters(url, ["status", "strategy"])) });
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "models" && segments.length === 3 && modelAuditService) {
+      if (user) auth.requireRole(user, ["admin", "operator"]);
+      const actor = user?.username || (agentStation ? `agent:${agentStation.id}` : "reporter");
+      const asset = await modelAuditService.registerModel(await readJson(request, { maxBytes: maxReportBodyBytes }), actor);
+      sendJson(response, 201, { data: asset });
       return true;
     }
 
@@ -545,10 +612,75 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     if (request.method === "DELETE" && resource === "models" && segments.length === 4) {
       auth.requireRole(user, ["admin", "operator"]);
       const asset = service.getModelAsset(segments[3]);
-      const trainingJob = service.getJob(asset.trainingJobId);
-      requireJobStationAccess(user, trainingJob);
+      if (user.role === "operator" && asset.registeredBy && asset.registeredBy !== user.username) {
+        throw new ServiceError(403, "MODEL_OWNER_MISMATCH", "普通操作员只能删除自己登记的模型资产");
+      }
       sendJson(response, 200, { data: await service.deleteModelAsset(asset.id, user.username) });
       return true;
+    }
+
+    if (resource === "qc-reports" && qcService) {
+      if (request.method === "GET" && segments.length === 3) {
+        sendJson(response, 200, { data: qcService.listReports(queryFilters(url, ["datasetId", "status"])) });
+        return true;
+      }
+      if (request.method === "POST" && segments.length === 3) {
+        if (user) auth.requireRole(user, ["admin", "operator"]);
+        const actor = user?.username || (agentStation ? `agent:${agentStation.id}` : "reporter");
+        const report = await qcService.createReport(await readJson(request, { maxBytes: maxReportBodyBytes }), actor);
+        sendJson(response, 201, { data: report });
+        return true;
+      }
+      if (request.method === "GET" && segments.length === 4) {
+        sendJson(response, 200, { data: await qcService.getReport(segments[3]) });
+        return true;
+      }
+      if (request.method === "GET" && segments[4] === "artifacts" && segments.length >= 6) {
+        const artifactPath = qcService.resolveArtifactPath(segments[3], segments.slice(5).join("/"));
+        await sendFile(request, response, artifactPath);
+        return true;
+      }
+    }
+
+    if (resource === "model-audits" && modelAuditService) {
+      if (request.method === "GET" && segments.length === 3) {
+        sendJson(response, 200, { data: modelAuditService.listAudits(queryFilters(url, ["modelId", "status"])) });
+        return true;
+      }
+      if (request.method === "POST" && segments.length === 3) {
+        if (user) auth.requireRole(user, ["admin", "operator"]);
+        const actor = user?.username || (agentStation ? `agent:${agentStation.id}` : "reporter");
+        const audit = await modelAuditService.createAudit(await readJson(request, { maxBytes: maxReportBodyBytes }), actor);
+        sendJson(response, 201, { data: audit });
+        return true;
+      }
+      if (request.method === "GET" && segments.length === 4) {
+        sendJson(response, 200, { data: await modelAuditService.getAudit(segments[3]) });
+        return true;
+      }
+    }
+
+    if (resource === "eval-runs" && evalService) {
+      if (request.method === "GET" && segments.length === 3) {
+        sendJson(response, 200, { data: evalService.listEvalRuns(queryFilters(url, ["modelId", "mode", "stationId"])) });
+        return true;
+      }
+      if (request.method === "POST" && segments.length === 3) {
+        if (user) auth.requireRole(user, ["admin", "operator"]);
+        const actor = user?.username || (agentStation ? `agent:${agentStation.id}` : "reporter");
+        const evalRun = await evalService.createEvalRun(await readJson(request, { maxBytes: maxReportBodyBytes }), actor);
+        sendJson(response, 201, { data: evalRun });
+        return true;
+      }
+      if (request.method === "GET" && segments.length === 4) {
+        sendJson(response, 200, { data: await evalService.getEvalRun(segments[3]) });
+        return true;
+      }
+      if (request.method === "GET" && segments[4] === "artifacts" && segments.length >= 6) {
+        const artifactPath = evalService.resolveArtifactPath(segments[3], segments.slice(5).join("/"));
+        await sendFile(request, response, artifactPath);
+        return true;
+      }
     }
 
     if (request.method === "GET" && resource === "deployments" && segments.length === 3) {
@@ -605,7 +737,7 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
         return true;
       }
       const file = await storage.getDatasetFile(segments[3], segments.slice(5).join("/"));
-      if (file.filePath) await sendFile(response, file.filePath);
+      if (file.filePath) await sendFile(request, response, file.filePath);
       else sendStream(response, file.stream, { sizeBytes: file.sizeBytes });
       return true;
     }
@@ -613,7 +745,7 @@ export const createApiHandler = (service, auth, storage) => async (request, resp
     if (resource === "datasets" && request.method === "GET" && segments[3] && segments[4] === "archive" && segments.length === 5) {
       if (agentStation && !user) service.assertAgentDatasetAccess(segments[3], agentStation.id);
       const archive = await storage.createDatasetArchive(segments[3]);
-      await sendFile(response, archive.path, { filename: archive.filename, removeAfter: true });
+      await sendFile(request, response, archive.path, { filename: archive.filename, removeAfter: true });
       return true;
     }
 
