@@ -24,3 +24,5 @@ apps/launcher/build/
 apps/launcher/.qtcreator/
 apps/station-launcher/build/
 apps/station-launcher/.qtcreator/
+
+docs/
