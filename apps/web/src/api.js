@@ -55,11 +55,33 @@ const enrollLocalAgentSession = (challenge) => localAgentRequest("/enroll-sessio
   body: JSON.stringify({ challenge }),
 }, { timeoutMs: 15000 });
 
+const browseLocalDirectory = async (path = "") => {
+  const query = path ? `?path=${encodeURIComponent(path)}` : "";
+  try {
+    return await localAgentRequest(`/fs/browse${query}`, { method: "GET" }, { timeoutMs: 4000 });
+  } catch {
+    return request(`/fs/browse${query}`);
+  }
+};
+
+const pickLocalDirectory = async ({ initialPath = "", title = "选择模型权重目录" } = {}) => {
+  try {
+    return await localAgentRequest("/fs/pick-directory", {
+      method: "POST",
+      body: JSON.stringify({ initialPath, title }),
+    }, { timeoutMs: 120000 });
+  } catch {
+    return request("/fs/pick-directory", json("POST", { initialPath, title }));
+  }
+};
+
 export const api = {
   getHealth: () => request("/health"),
   getLocalAgentStatus,
   bindLocalAgentSession,
   enrollLocalAgentSession,
+  browseLocalDirectory,
+  pickLocalDirectory,
   login: (username, password) => request("/auth/login", json("POST", { username, password })),
   register: (body) => request("/auth/register", json("POST", body)),
   getRegistrationStatus: (requestId) => request(`/auth/registration-status?requestId=${encodeURIComponent(requestId)}`),
@@ -88,20 +110,31 @@ export const api = {
   scanHardware: (stationId, body = {}) => request(`/stations/${encodeURIComponent(stationId)}/hardware-discovery`, json("POST", body)),
   getCatalog: () => request("/catalog/robotwin"),
   getLerobotPolicies: () => request("/policies/lerobot"),
-  getTrainingJobs: (params = {}) => {
-    const query = new URLSearchParams(params).toString();
-    return request(`/training${query ? `?${query}` : ""}`);
-  },
-  getTrainingJob: (jobId) => request(`/training/${encodeURIComponent(jobId)}`),
-  getTrainingEvents: (jobId) => request(`/training/${encodeURIComponent(jobId)}/events`),
-  createTraining: (body) => request("/training", json("POST", body)),
-  deleteTraining: (jobId) => request(`/training/${encodeURIComponent(jobId)}`, { method: "DELETE" }),
   getModels: (params = {}) => {
     const query = new URLSearchParams(params).toString();
     return request(`/models${query ? `?${query}` : ""}`);
   },
+  registerModel: (body) => request("/models", json("POST", body)),
   getModel: (modelId) => request(`/models/${encodeURIComponent(modelId)}`),
   deleteModel: (modelId) => request(`/models/${encodeURIComponent(modelId)}`, { method: "DELETE" }),
+  getQcReports: (params = {}) => {
+    const query = new URLSearchParams(params).toString();
+    return request(`/qc-reports${query ? `?${query}` : ""}`);
+  },
+  getQcReport: (reportId) => request(`/qc-reports/${encodeURIComponent(reportId)}`),
+  createQcReport: (body) => request("/qc-reports", json("POST", body)),
+  getModelAudits: (params = {}) => {
+    const query = new URLSearchParams(params).toString();
+    return request(`/model-audits${query ? `?${query}` : ""}`);
+  },
+  getModelAudit: (auditId) => request(`/model-audits/${encodeURIComponent(auditId)}`),
+  createModelAudit: (body) => request("/model-audits", json("POST", body)),
+  getEvalRuns: (params = {}) => {
+    const query = new URLSearchParams(params).toString();
+    return request(`/eval-runs${query ? `?${query}` : ""}`);
+  },
+  getEvalRun: (evalRunId) => request(`/eval-runs/${encodeURIComponent(evalRunId)}`),
+  createEvalRun: (body) => request("/eval-runs", json("POST", body)),
   getDeployments: (params = {}) => {
     const query = new URLSearchParams(params).toString();
     return request(`/deployments${query ? `?${query}` : ""}`);
