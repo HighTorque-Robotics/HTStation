@@ -123,6 +123,10 @@ export const renderAssetManagementPage = () => {
     : selectedEpisodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
   const selectedOwner = selected?.requestedByName || selected?.requestedBy || "--";
   const latestQc = selected ? qcReports.find((item) => item.id === selected.latestQcReportId || item.datasetId === selected.id) : null;
+  const activeConversionJob = selected
+    ? (state.jobs || []).find((job) => job.kind === "dataset.conversion" && job.spec?.sourceDatasetId === selected.id && ["queued", "preparing", "running"].includes(job.status))
+    : null;
+  const canConvert = Boolean(selected && selected.status === "ready" && !isConvertedDataset(selected) && ["admin", "operator"].includes(state.currentUser?.role));
   const filters = [
     ["all", "全部", datasets.length],
     ["ready", "已就绪", readyCount],
@@ -172,6 +176,7 @@ export const renderAssetManagementPage = () => {
           <div class="asset-detail-title"><span class="asset-detail-icon ${assetStatusClass(selected.status)}">${icon("database")}</span><div><h2>${escapeHtml(selected.name)}</h2><p>${escapeHtml(datasetKindLabel(selected))} · ${escapeHtml(selected.taskName || "--")}</p></div></div>
           <div class="asset-detail-grid"><div><small>数据类型</small><strong>${escapeHtml(datasetKindLabel(selected))}</strong></div><div><small>质检状态</small><strong>${escapeHtml(qcStatusLabel(selected.qcStatus))}</strong></div><div><small>采集人</small><strong>${escapeHtml(selectedOwner)}</strong></div><div><small>采集工位</small><strong>${escapeHtml(selected.stationId || "--")}</strong></div><div><small>采集场景</small><strong>${escapeHtml(selected.taskName || "--")}</strong></div><div><small>任务配置</small><strong>${escapeHtml(selected.taskConfig || "--")}</strong></div><div><small>轨迹数量</small><strong>${selected.episodeCount || selectedEpisodes.length}</strong></div><div><small>数据格式</small><strong>${escapeHtml(selected.format || "robotwin-hdf5")}</strong></div><div><small>数据大小</small><strong>${formatBytes(selectedSize)}</strong></div>${isConvertedDataset(selected) ? `<div><small>转换策略</small><strong>${escapeHtml(selected.conversionPolicy || selected.strategy || "--")}</strong></div><div><small>来源数据</small><strong>${escapeHtml(selected.sourceDatasetName || selected.sourceDatasetId || "--")}</strong></div>` : ""}</div>
           ${latestQc ? `<div class="asset-detail-note">${icon("activity")}最新质检 ${escapeHtml(latestQc.id)}：状态 ${escapeHtml(qcStatusLabel(latestQc.status))} · 问题 ${latestQc.issueCount || 0} 项 · 告警 ${latestQc.warningCount || 0} 项。</div>` : ""}
+          ${canConvert ? `<div class="asset-conversion-actions"><button class="primary-button" type="button" data-convert-dataset="${escapeHtml(selected.id)}" ${activeConversionJob ? "disabled" : ""}>${icon("layers")}${activeConversionJob ? `正在转换 ${activeConversionJob.progress?.percent ?? 0}%` : "转换为 LeRobot v2.1"}</button><small>${activeConversionJob ? `转换任务 ${escapeHtml(activeConversionJob.id)} · 已完成 ${activeConversionJob.progress?.completed ?? 0}/${activeConversionJob.progress?.target ?? 1} 条 Episode` : "写入独立 derived-datasets 目录，不修改源 HDF5 数据"}</small></div>` : ""}
           <div class="asset-files-heading"><span>数据文件</span><small>${selectedFiles.length ? `${selectedFiles.length} 个文件` : "暂无文件"}</small></div>
           ${selectedFiles.length ? `<div class="asset-download-card"><span class="asset-download-icon">${icon("archive")}</span><div class="asset-download-copy"><strong>完整数据集</strong><span>${selectedFiles.length} 个文件 · ${formatBytes(selectedSize)}</span><small>包含完整目录结构，已自动排除 .cache 缓存文件</small></div><a class="asset-download-button" href="${api.getDatasetArchiveUrl(selected.id)}" download aria-label="下载完整数据集 ZIP">${icon("download")}<span>下载 ZIP</span></a></div>` : `<div class="asset-file-empty">该数据集暂无可下载文件。</div>`}
           <div class="asset-detail-note">${icon("activity")}${isConvertedDataset(selected) ? `该数据集为转换衍生资产，已保留源数据血缘。` : "采集数据保持只读；支持入库质检、HDF5 → LeRobot v2.1 格式转换与外部训练血缘追踪。"}</div>
@@ -208,7 +213,7 @@ export const renderTrajectoryPage = () => {
   const selectedVideo = videoEntries[state.trajectoryVideoIndex % Math.max(videoEntries.length, 1)] || null;
   const frameCount = Number(episode.frames) || 0;
   const duration = Number(episode.durationSeconds) || 0;
-  const hasTrajectory = Boolean(episode.artifacts?.trajectoryPath || episode.artifacts?.hdf5Path || episode.artifacts?.format === "lerobot-v3");
+  const hasTrajectory = Boolean(episode.artifacts?.trajectoryPath || episode.artifacts?.hdf5Path || ["lerobot-v2.1", "lerobot-v3"].includes(episode.artifacts?.format || dataset?.format));
   const hasVideo = videoFiles.length > 0 || Boolean((episode.artifacts?.videos || []).length || episode.artifacts?.videoPath);
   return `<div class="trajectory-inspection-page" data-trajectory-page="${escapeHtml(episode.id)}">
     <div class="page-heading"><div><span class="eyebrow">TRAJECTORY INSPECTION</span><h1>${escapeHtml(episode.id)}</h1><p>${escapeHtml(dataset?.name || episode.datasetId || "未命名数据集")} · ${escapeHtml(episode.taskName || episode.task || "未命名任务")} · ${escapeHtml(episode.stationId || "未知工位")} · ${trajectorySourceLabel(episode)}</p></div><button class="ghost-button" data-trajectory-back>${icon("chevron")}返回轨迹检查</button></div>

@@ -959,12 +959,16 @@ export class JobService {
   async createDatasetConversion(input, requestedBy = "operator", requestedByName = null) {
     invariant(isPlainObject(input), 400, "INVALID_BODY", "数据转换请求必须是 JSON 对象");
     invariant(nonEmptyString(input.datasetId), 400, "DATASET_REQUIRED", "必须选择源数据集");
-    invariant(nonEmptyString(input.strategy), 400, "POLICY_REQUIRED", "必须选择训练策略");
-    const policy = getPolicy(input.strategy);
-    invariant(policy, 400, "POLICY_NOT_SUPPORTED", `当前版本未登记策略：${input.strategy}`);
+    const strategyId = nonEmptyString(input.strategy) ? input.strategy.trim() : "lerobot_v21";
+    const policy = getPolicy(strategyId);
+    invariant(policy, 400, "POLICY_NOT_SUPPORTED", `当前版本未登记策略：${strategyId}`);
     const fps = input.fps === undefined || input.fps === null || input.fps === "" ? null : Number(input.fps);
     invariant(fps === null || (Number.isInteger(fps) && fps > 0 && fps <= 240), 400, "INVALID_FPS", "fps 必须是 1 到 240 之间的整数");
-    const preflight = await this.storage.inspectDatasetForPolicy(input.datasetId.trim(), policy.id, { fps });
+    const storageMode = input.storageMode ? String(input.storageMode).trim().toLowerCase() : "video";
+    invariant(["video", "image"].includes(storageMode), 400, "INVALID_STORAGE_MODE", "storageMode 仅支持 video 或 image");
+    const cameraProfile = input.cameraProfile ? String(input.cameraProfile).trim().toLowerCase() : "lerobot";
+    invariant(["lerobot", "openpi"].includes(cameraProfile), 400, "INVALID_CAMERA_PROFILE", "cameraProfile 仅支持 lerobot 或 openpi");
+    const preflight = await this.storage.inspectDatasetForPolicy(input.datasetId.trim(), policy.id, { fps, storageMode, cameraProfile });
     invariant(preflight.status === "compatible", 422, preflight.code || "DATASET_NOT_CONVERTIBLE", preflight.message, {
       sourceDatasetId: input.datasetId,
       strategy: policy.id,
@@ -976,24 +980,30 @@ export class JobService {
     const jobId = createId("CON");
     const conversionId = jobId;
     const outputDatasetId = createId("DS");
+    const requestedStationId = nonEmptyString(input.stationId) ? input.stationId.trim().toUpperCase() : null;
     const job = await this.store.transaction((draft) => {
       const source = draft.datasets.find((item) => item.id === input.datasetId);
       invariant(source, 404, "DATASET_NOT_FOUND", `数据集 ${input.datasetId} 不存在`);
       invariant(source.status === "ready", 409, "DATASET_NOT_READY", "只有已就绪数据集可以转换");
+      const stationId = requestedStationId || source.stationId || null;
       const nextJob = {
         id: jobId,
         kind: "dataset.conversion",
-        stationId: null,
+        stationId,
         name: nonEmptyString(input.name) ? input.name.trim() : `${source.name || source.id} → ${policy.label}`,
         requestedBy,
         requestedByName: requesterName(draft, requestedBy, requestedByName),
         status: "queued",
-        progress: { completed: 0, target: 1, percent: 0 },
+        progress: { completed: 0, target: Math.max(1, Number(preflight.episodeCount) || 1), percent: 0 },
         spec: {
           sourceDatasetId: source.id,
           outputDatasetId,
           conversionId,
+          initiatedStationId: stationId,
           strategy: policy.id,
+          targetFormat: preflight.targetFormat || "lerobot-v2.1",
+          storageMode,
+          cameraProfile,
           fps: effectiveFps,
           lerobotPolicy: policy.lerobotPolicy,
           preflight,
@@ -1006,7 +1016,7 @@ export class JobService {
         error: null,
       };
       draft.jobs.push(nextJob);
-      appendEvent(draft, nextJob, { type: "job.created", message: `已通过 ${policy.label} 数据契约检查，等待转换` });
+      appendEvent(draft, nextJob, { type: "job.created", message: `已通过 ${policy.label}（LeRobot v2.1）数据契约检查，等待转换` });
       return nextJob;
     });
     void this.#runDatasetConversion(job);
@@ -1087,16 +1097,24 @@ export class JobService {
 
   async #runDatasetConversion(job) {
     try {
-      await this.reportJobEvent(job.id, { status: "running", message: "正在复制并登记独立的 LeRobot 转换产物" });
+      await this.reportJobEvent(job.id, { status: "running", message: "正在转换为独立 LeRobot v2.1 数据集产物" });
       const dataset = await this.storage.convertDataset({
         sourceDatasetId: job.spec.sourceDatasetId,
         outputDatasetId: job.spec.outputDatasetId,
         conversionId: job.spec.conversionId,
         policyId: job.spec.strategy,
         fps: job.spec.fps,
+        storageMode: job.spec.storageMode || "video",
+        cameraProfile: job.spec.cameraProfile || "lerobot",
         jobId: job.id,
         requestedBy: job.requestedBy,
         requestedByName: job.requestedByName,
+        onProgress: ({ completed, total }) => this.reportJobEvent(job.id, {
+          type: "progress.updated",
+          completed,
+          target: total,
+          message: `正在转换 LeRobot v2.1：已完成 ${completed}/${total} 条 Episode`,
+        }).catch(() => undefined),
       });
       await this.store.transaction((draft) => {
         const current = draft.jobs.find((item) => item.id === job.id);
@@ -1114,7 +1132,9 @@ export class JobService {
   }
 
   getNextAgentJob(stationId) {
-    const job = this.store.snapshot().jobs.find((item) => item.stationId === stationId && item.status === "queued");
+    const job = this.store.snapshot().jobs.find((item) => item.stationId === stationId
+      && item.status === "queued"
+      && item.kind !== "dataset.conversion");
     return job || null;
   }
 
@@ -1283,14 +1303,19 @@ export class JobService {
         }
         if (job.progress.completed >= job.progress.target) setJobStatus(job, "completed");
       } else if (event.type === "progress.updated") {
-        invariant(job.kind === "robotwin.collection", 409, "INVALID_EVENT", "只有采集任务可以上报采集进度");
+        invariant(["robotwin.collection", "dataset.conversion"].includes(job.kind), 409, "INVALID_EVENT", "只有采集或数据转换任务可以上报进度");
         const completed = Number(event.completed);
         const target = Number(event.target ?? job.progress.target);
-        invariant(Number.isInteger(completed) && completed >= 0 && completed <= job.progress.target, 400, "INVALID_PROGRESS", "采集进度无效");
-        invariant(target === job.progress.target, 409, "INVALID_PROGRESS", "采集目标数量与任务不一致");
-        invariant(["preparing", "running", "stopping"].includes(job.status), 409, "INVALID_EVENT", "任务当前不能上报采集进度");
+        if (job.kind === "dataset.conversion" && Number.isInteger(target) && target > 0) {
+          job.progress.target = target;
+        }
+        invariant(Number.isInteger(completed) && completed >= 0 && completed <= job.progress.target, 400, "INVALID_PROGRESS", "任务进度无效");
+        invariant(target === job.progress.target, 409, "INVALID_PROGRESS", "目标数量与任务不一致");
+        invariant(["preparing", "running", "stopping"].includes(job.status), 409, "INVALID_EVENT", "任务当前不能上报进度");
         job.progress.completed = Math.max(job.progress.completed, completed);
-        job.progress.percent = Math.round((job.progress.completed / job.progress.target) * 100);
+        const rawPercent = Math.round((job.progress.completed / job.progress.target) * 100);
+        // 数据转换在全部 Episode 编码完成后还需写 stats.json 与校验扫描，因此未 completed 前最高显示 99%。
+        job.progress.percent = job.kind === "dataset.conversion" ? Math.min(99, rawPercent) : rawPercent;
         job.updatedAt = isoNow();
       } else if (event.type === "upload.progress") {
         const uploadedBytes = Number(event.uploadedBytes);

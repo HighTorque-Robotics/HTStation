@@ -404,6 +404,22 @@ const renderApp = () => {
       </section>
     </div>
 
+    <div class="modal-backdrop hidden" id="conversion-modal" role="dialog" aria-modal="true" aria-label="HDF5 转 LeRobot v2.1">
+      <section class="modal task-modal">
+        <header><div><span class="eyebrow">DATASET CONVERSION</span><h2>转换为 LeRobot v2.1</h2><p id="conversion-subtitle">将 RoboTwin HDF5 转换为标准 LeRobot v2.1 数据集，源数据保持只读不变。</p></div><button class="modal-close" data-close="conversion-modal">${icon("x")}</button></header>
+        <form id="conversion-form">
+          <label><span>目标训练格式 / 策略校验</span><select name="strategy">${(state.lerobotPolicies?.length ? state.lerobotPolicies : [{ id: "lerobot_v21", label: "LeRobot v2.1" }]).map((policy) => `<option value="${escapeHtml(policy.id)}">${escapeHtml(policy.label)}${policy.description ? ` · ${escapeHtml(policy.description)}` : ""}</option>`).join("")}</select></label>
+          <div class="form-row">
+            <label><span>图像存储方式</span><select name="storageMode"><option value="video" selected>MP4 视频（标准 LeRobot v2.1，体积小且支持回放）</option><option value="image">Parquet 内嵌图像（免解码，适合 OpenPi / FluxVLA）</option></select></label>
+            <label><span>相机键命名方案</span><select name="cameraProfile"><option value="lerobot" selected>LeRobot 标准（top / wrist / left_wrist / right_wrist）</option><option value="openpi">OpenPi / ALOHA（cam_high / cam_wrist / cam_left_wrist）</option></select></label>
+          </div>
+          <label><span>帧率 FPS</span><input name="fps" type="number" min="1" max="240" placeholder="自动从仿真视频探测（如 30）" /><small class="field-note">留空则自动探测源视频帧率；若探测失败可手动填写整数 FPS。</small></label>
+          <div class="conversion-preflight" id="conversion-preflight">正在检查数据集字段与帧率...</div>
+          <footer><button type="button" class="secondary-button" data-close="conversion-modal">取消</button><button type="submit" class="primary-button" id="conversion-submit" disabled>${icon("layers")}开始转换</button></footer>
+        </form>
+      </section>
+    </div>
+
     <div class="modal-backdrop hidden" id="preview-modal" role="dialog" aria-modal="true" aria-label="轨迹预览">
       <section class="modal preview-modal"><header><div><span class="eyebrow">TRAJECTORY PREVIEW</span><h2>轨迹预览</h2><p id="preview-subtitle">尚未选择轨迹</p></div><button class="modal-close" data-close="preview-modal">${icon("x")}</button></header><div class="preview-stage"><div class="sim-grid"></div><div class="sim-object object-a"></div><div class="sim-object object-b"></div><div class="robot-arm arm-left"><i></i><b></b></div><div class="robot-arm arm-right"><i></i><b></b></div><span class="camera-label">SAPIEN VIEWER</span><button class="preview-play">${icon("play")}</button><div class="timeline"><i></i></div></div><div class="preview-meta"><span><small>数据帧</small><strong class="preview-frames">--</strong></span><span><small>轨迹时长</small><strong class="preview-duration">--</strong></span><span><small>数据大小</small><strong class="preview-size">--</strong></span><span><small>质量状态</small><strong class="preview-quality">--</strong></span></div></section>
     </div>
@@ -1163,9 +1179,87 @@ const bindInteractions = () => {
 
   document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
     backdrop.addEventListener("click", (event) => {
-      if (["task-modal", "lerobot-task-modal"].includes(backdrop.id)) return;
+      if (["task-modal", "lerobot-task-modal", "conversion-modal"].includes(backdrop.id)) return;
       if (event.target === backdrop) closeModal(backdrop.id);
     });
+  });
+
+  const conversionForm = document.querySelector("#conversion-form");
+  const conversionPreflightBox = document.querySelector("#conversion-preflight");
+  const conversionSubmitBtn = document.querySelector("#conversion-submit");
+  const runConversionPreflight = async () => {
+    const datasetId = state.conversionDatasetId;
+    if (!datasetId || !conversionForm || !conversionPreflightBox || !conversionSubmitBtn) return;
+    const strategy = String(conversionForm.elements.strategy?.value || "lerobot_v21");
+    const storageMode = String(conversionForm.elements.storageMode?.value || "video");
+    const cameraProfile = String(conversionForm.elements.cameraProfile?.value || "lerobot");
+    const fpsRaw = String(conversionForm.elements.fps?.value || "").trim();
+    const fps = fpsRaw ? Number(fpsRaw) : null;
+    conversionSubmitBtn.disabled = true;
+    conversionPreflightBox.innerHTML = "<span>正在执行转换预检查...</span>";
+    try {
+      const preflight = await api.inspectDatasetForPolicy(datasetId, strategy, { fps, storageMode, cameraProfile });
+      if (preflight.fps && !fpsRaw && conversionForm.elements.fps) {
+        conversionForm.elements.fps.value = String(preflight.fps);
+      }
+      const info = preflight.detectedInfo || {};
+      const cameras = (info.cameras || []).join(", ") || "--";
+      const summaryLines = [
+        `<strong>${escapeHtml(preflight.message || "")}</strong>`,
+        `<span>格式：${escapeHtml(preflight.sourceType || "--")} → ${escapeHtml(preflight.targetFormat || "lerobot-v2.1")} · 轨迹：${info.totalEpisodes ?? preflight.episodeCount ?? "--"} 条 · 帧数：${info.totalFrames ?? "--"} · 动作维度：${info.actionDimension ?? "--"} · 相机：${escapeHtml(cameras)}${preflight.fps ? ` · FPS：${preflight.fps}` : ""}</span>`,
+      ];
+      if (preflight.missing?.length) {
+        summaryLines.push(`<small>缺少项：${escapeHtml(preflight.missing.join("；"))}</small>`);
+      }
+      if (preflight.warnings?.length) {
+        summaryLines.push(`<small>提示：${escapeHtml(preflight.warnings.join("；"))}</small>`);
+      }
+      conversionPreflightBox.innerHTML = summaryLines.join("");
+      conversionSubmitBtn.disabled = preflight.status !== "compatible";
+    } catch (error) {
+      conversionPreflightBox.innerHTML = `<small>预检查失败：${escapeHtml(error.message)}</small>`;
+      conversionSubmitBtn.disabled = true;
+    }
+  };
+  document.querySelectorAll("[data-convert-dataset]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const datasetId = button.dataset.convertDataset;
+      const dataset = state.datasets.find((item) => item.id === datasetId);
+      state.conversionDatasetId = datasetId;
+      const subtitle = document.querySelector("#conversion-subtitle");
+      if (subtitle && dataset) {
+        subtitle.textContent = `源数据集：${dataset.name}（${dataset.id}）→ 写入独立 derived-datasets 目录，保留完整血缘。`;
+      }
+      if (conversionForm?.elements.fps) conversionForm.elements.fps.value = "";
+      openModal("conversion-modal");
+      void runConversionPreflight();
+    });
+  });
+  ["strategy", "storageMode", "cameraProfile", "fps"].forEach((field) => {
+    conversionForm?.elements[field]?.addEventListener("change", () => void runConversionPreflight());
+  });
+  conversionForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const datasetId = state.conversionDatasetId;
+    if (!datasetId || !conversionSubmitBtn) return;
+    const formData = new FormData(conversionForm);
+    const fpsRaw = String(formData.get("fps") || "").trim();
+    conversionSubmitBtn.disabled = true;
+    try {
+      const result = await api.createDatasetConversion(datasetId, {
+        strategy: String(formData.get("strategy") || "lerobot_v21"),
+        storageMode: String(formData.get("storageMode") || "video"),
+        cameraProfile: String(formData.get("cameraProfile") || "lerobot"),
+        stationId: state.selectedStationId || state.boundStationId || state.currentUser?.currentStationId || null,
+        ...(fpsRaw ? { fps: Number(fpsRaw) } : {}),
+      });
+      closeModal("conversion-modal");
+      showToast(`已启动 LeRobot v2.1 转换任务 ${result.id}，完成后将出现在数据集列表`);
+      await refreshData({ forceRender: true });
+    } catch (error) {
+      showToast(`创建转换任务失败：${error.message}`);
+      conversionSubmitBtn.disabled = false;
+    }
   });
 
   document.querySelector("#create-task")?.addEventListener("click", openTaskForm);

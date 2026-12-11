@@ -21,7 +21,7 @@ const isoNow = () => new Date().toISOString();
 const execFileAsync = promisify(execFile);
 const episodeInspectScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/robotwin_episode_inspect.py");
 const lerobotEpisodeInspectScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/lerobot_episode_inspect.py");
-const robotwinLerobotV3Script = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/robotwin_lerobot_v3.py");
+const robotwinLerobotV21Script = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/robotwin_lerobot_v21.py");
 const uploadId = () => `UP-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const datasetId = () => `DS-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 8).toUpperCase()}`;
 const safeDatasetId = (value) => {
@@ -195,14 +195,65 @@ export class DataService {
       .filter((item, index, all) => item && all.indexOf(item) === index);
   }
 
-  async #runRobotwinHelper(command, args, { python = this.robotwinPython, timeout = 15 * 60 * 1000 } = {}) {
+  async #runRobotwinHelper(command, args, { python = this.robotwinPython, timeout = 15 * 60 * 1000, onProgress = null } = {}) {
     let lastError = null;
     for (const candidate of this.#pythonCandidates(python)) {
       try {
-        const { stdout } = await execFileAsync(candidate, ["-u", robotwinLerobotV3Script, command, ...args], {
-          timeout,
-          maxBuffer: 32 * 1024 * 1024,
-        });
+        let stdout = "";
+        if (typeof onProgress === "function") {
+          stdout = await new Promise((resolveRun, rejectRun) => {
+            const child = spawn(candidate, ["-u", robotwinLerobotV21Script, command, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+            let outBuf = "";
+            let errBuf = "";
+            let errLineBuf = "";
+            const timer = setTimeout(() => {
+              child.kill("SIGKILL");
+              rejectRun(new Error(`转换脚本执行超时（>${Math.round(timeout / 1000)}s）`));
+            }, timeout);
+            timer.unref?.();
+            child.stdout.on("data", (chunk) => { outBuf += chunk.toString(); });
+            child.stderr.on("data", (chunk) => {
+              const text = chunk.toString();
+              errBuf += text;
+              errLineBuf += text;
+              const lines = errLineBuf.split(/\r?\n/);
+              errLineBuf = lines.pop() || "";
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith("{")) continue;
+                try {
+                  const parsed = JSON.parse(trimmed);
+                  if (parsed?.type === "progress" && Number.isInteger(parsed.completed) && Number.isInteger(parsed.total)) {
+                    void Promise.resolve(onProgress(parsed)).catch(() => undefined);
+                  }
+                } catch {
+                  // non-JSON stderr line
+                }
+              }
+            });
+            child.on("error", (err) => {
+              clearTimeout(timer);
+              rejectRun(err);
+            });
+            child.on("close", (code) => {
+              clearTimeout(timer);
+              if (code === 0) {
+                resolveRun(outBuf);
+                return;
+              }
+              const err = new Error(`转换脚本退出码 ${code}`);
+              err.stdout = outBuf;
+              err.stderr = errBuf;
+              rejectRun(err);
+            });
+          });
+        } else {
+          const result = await execFileAsync(candidate, ["-u", robotwinLerobotV21Script, command, ...args], {
+            timeout,
+            maxBuffer: 32 * 1024 * 1024,
+          });
+          stdout = result.stdout;
+        }
         const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
         return JSON.parse(lines.at(-1));
       } catch (error) {
@@ -716,12 +767,15 @@ export class DataService {
     return this.getUpload(id).manifest.files;
   }
 
-  async inspectDatasetForPolicy(datasetId, policyId, { fps = null } = {}) {
+  async inspectDatasetForPolicy(datasetId, policyId = "lerobot_v21", { fps = null, storageMode = "video", cameraProfile = "lerobot" } = {}) {
     const snapshot = this.store.snapshot();
     const dataset = snapshot.datasets?.find((item) => item.id === datasetId);
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${datasetId} 不存在`);
-    const policy = getPolicy(policyId);
-    if (!policy) return checkPolicyRequirements(policyId, { format: dataset.format, files: dataset.manifest?.files || [] });
+    const resolvedPolicyId = String(policyId || "lerobot_v21").trim() || "lerobot_v21";
+    const resolvedStorageMode = storageMode === "image" ? "image" : "video";
+    const resolvedCameraProfile = cameraProfile === "openpi" ? "openpi" : "lerobot";
+    const policy = getPolicy(resolvedPolicyId);
+    if (!policy) return checkPolicyRequirements(resolvedPolicyId, { format: dataset.format, files: dataset.manifest?.files || [] });
     if (dataset.storage?.backend !== "local") {
       return {
         status: "unsupported",
@@ -739,26 +793,31 @@ export class DataService {
     const rawRobotwin = files.some(({ path }) => /^(?:data\/)?episode\d+\.hdf5$/.test(path) || /^data\/episode\d+\.hdf5$/.test(path));
     if (rawRobotwin) {
       const requestedFps = Number.isInteger(Number(fps)) && Number(fps) > 0 ? Number(fps) : null;
-      const languagePolicy = ["smolvla", "pi0", "pi05", "pi0_fast"].includes(policyId);
+      const languagePolicy = ["smolvla", "pi0", "pi05", "pi0_fast"].includes(resolvedPolicyId);
       let detected;
       try {
         detected = await this.#runRobotwinHelper("inspect", [
           root,
           "--fallback-task",
           dataset.taskName || "",
+          "--camera-profile",
+          resolvedCameraProfile,
           ...(languagePolicy ? ["--require-instruction"] : []),
         ].map(String));
       } catch (error) {
         return {
           status: "unsupported",
           code: "ROBOTWIN_CONVERTER_UNAVAILABLE",
-          message: "未找到可读取 RoboTwin HDF5 并写入 LeRobot v3 的 Python 环境",
-          missing: ["h5py、numpy、LeRobot v0.6.1 转换依赖"],
+          message: "未找到可读取 RoboTwin HDF5 并写入 LeRobot v2.1 的 Python 环境",
+          missing: ["h5py、numpy、opencv、Pillow、pyarrow 转换依赖"],
           warnings: [],
           policy,
           sourceDatasetId: datasetId,
           sourceType: "robotwin-hdf5",
-          adapter: "robotwin-hdf5->lerobot-v3",
+          targetFormat: "lerobot-v2.1",
+          storageMode: resolvedStorageMode,
+          cameraProfile: resolvedCameraProfile,
+          adapter: "robotwin-hdf5->lerobot-v2.1",
           converterError: error?.message || String(error),
         };
       }
@@ -774,13 +833,18 @@ export class DataService {
         code: missing.length
           ? (detected.status !== "compatible" ? "ROBOTWIN_DATA_INVALID" : "FPS_REQUIRED")
           : null,
-        message: missing.length ? `当前 RoboTwin 仿真数据不能转换为 ${policy.label}` : `当前 RoboTwin 仿真数据可以转换为 ${policy.label} 的 LeRobot v3 数据集`,
+        message: missing.length
+          ? `当前 RoboTwin 仿真数据不能转换为 ${policy.label}`
+          : `当前 RoboTwin 仿真数据可以转换为 ${policy.label}（LeRobot v2.1 / ${resolvedStorageMode === "video" ? "MP4 视频" : "Parquet 内嵌图像"}）`,
         missing,
         warnings: detected.warnings || [],
         policy,
         sourceDatasetId: datasetId,
         sourceType: "robotwin-hdf5",
-        adapter: "robotwin-hdf5->lerobot-v3",
+        targetFormat: "lerobot-v2.1",
+        storageMode: resolvedStorageMode,
+        cameraProfile: resolvedCameraProfile,
+        adapter: "robotwin-hdf5->lerobot-v2.1",
         sourceRoot: root,
         requiredFps: true,
         fps: effectiveFps,
@@ -804,17 +868,21 @@ export class DataService {
     } catch {
       // 让统一契约检查返回缺失的 meta/info.json，而不是隐式合成特征。
     }
-    const result = checkPolicyRequirements(policyId, {
-      format: dataset.format || dataset.manifest?.format || null,
+    const detectedFormat = dataset.format || dataset.manifest?.format || (info.codebase_version === "v2.1" ? "lerobot-v2.1" : info.codebase_version === "v3.0" ? "lerobot-v3" : null);
+    const result = checkPolicyRequirements(resolvedPolicyId, {
+      format: detectedFormat,
       info,
       files,
     });
     return {
       ...result,
       sourceDatasetId: datasetId,
-      sourceType: "lerobot-v3",
-      adapter: "lerobot-v3-copy",
-      sourceFormat: dataset.format || dataset.manifest?.format || null,
+      sourceType: detectedFormat || "lerobot-v3",
+      targetFormat: detectedFormat || "lerobot-v2.1",
+      storageMode: resolvedStorageMode,
+      cameraProfile: resolvedCameraProfile,
+      adapter: `${detectedFormat || "lerobot-v3"}-copy`,
+      sourceFormat: detectedFormat,
       sourceRoot: root,
       episodeCount: dataset.episodeCount || 0,
       detectedInfo: {
@@ -824,21 +892,29 @@ export class DataService {
     };
   }
 
-  async convertDataset({ sourceDatasetId, outputDatasetId, conversionId, policyId, jobId, fps = null, requestedBy = null, requestedByName = null }) {
-    const preflight = await this.inspectDatasetForPolicy(sourceDatasetId, policyId, { fps });
+  async convertDataset({ sourceDatasetId, outputDatasetId, conversionId, policyId = "lerobot_v21", jobId, fps = null, storageMode = "video", cameraProfile = "lerobot", requestedBy = null, requestedByName = null, onProgress = null }) {
+    const resolvedPolicyId = String(policyId || "lerobot_v21").trim() || "lerobot_v21";
+    const resolvedStorageMode = storageMode === "image" ? "image" : "video";
+    const resolvedCameraProfile = cameraProfile === "openpi" ? "openpi" : "lerobot";
+    const preflight = await this.inspectDatasetForPolicy(sourceDatasetId, resolvedPolicyId, {
+      fps,
+      storageMode: resolvedStorageMode,
+      cameraProfile: resolvedCameraProfile,
+    });
     invariant(preflight.status === "compatible", 422, preflight.code || "DATASET_NOT_CONVERTIBLE", preflight.message, {
       sourceDatasetId,
-      policyId,
+      policyId: resolvedPolicyId,
       missing: preflight.missing,
       warnings: preflight.warnings,
     });
-    const policy = getPolicy(policyId);
+    const policy = getPolicy(resolvedPolicyId);
     const source = this.store.snapshot().datasets.find((item) => item.id === sourceDatasetId);
     const effectiveFps = preflight.fps || (Number.isInteger(Number(fps)) && Number(fps) > 0 ? Number(fps) : null);
     invariant(!preflight.requiredFps || effectiveFps, 422, "FPS_REQUIRED", "无法从 RoboTwin 仿真视频读取有效帧率，请提供转换 FPS");
     const sourceRoot = this.#resolveDatasetRoot(source);
     const sourceManifest = await scanDatasetDirectory(sourceRoot);
     const rawRobotwin = preflight.sourceType === "robotwin-hdf5";
+    const targetFormat = rawRobotwin ? "lerobot-v2.1" : (preflight.targetFormat || source.format || "lerobot-v3");
     const copyBytes = Number(source.manifest?.totalBytes || sourceManifest.totalBytes || 0);
     await this.#assertFilesystemFree(copyBytes);
     await this.store.transaction((draft) => {
@@ -851,7 +927,7 @@ export class DataService {
     invariant(!(await stat(targetRoot).catch(() => null)), 409, "DERIVED_DATASET_EXISTS", `转换产物目录 ${targetId} 已存在`);
     let converterResult = null;
     if (rawRobotwin) {
-      const languagePolicy = ["smolvla", "pi0", "pi05", "pi0_fast"].includes(policyId);
+      const languagePolicy = ["smolvla", "pi0", "pi05", "pi0_fast"].includes(resolvedPolicyId);
       try {
         converterResult = await this.#runRobotwinHelper("convert", [
           sourceRoot,
@@ -862,8 +938,12 @@ export class DataService {
           String(effectiveFps),
           "--fallback-task",
           source.taskName || "",
+          "--storage-mode",
+          resolvedStorageMode,
+          "--camera-profile",
+          resolvedCameraProfile,
           ...(languagePolicy ? ["--require-instruction"] : []),
-        ].map(String), { python: this.lerobotPython });
+        ].map(String), { python: this.lerobotPython, onProgress });
       } catch (error) {
         await rm(targetRoot, { recursive: true, force: true });
         const cause = error?.message || String(error);
@@ -879,8 +959,8 @@ export class DataService {
     } catch {
       // 二次检查会把复制后缺少 info.json 的异常转换成明确失败。
     }
-    const postflight = checkPolicyRequirements(policyId, {
-      format: "lerobot-v3",
+    const postflight = checkPolicyRequirements(resolvedPolicyId, {
+      format: targetFormat,
       info: copiedInfo,
       files: copiedManifest.files,
     });
@@ -896,13 +976,16 @@ export class DataService {
       warnings: postflight.warnings,
     });
     const conversionManifest = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       conversionId,
       sourceDatasetId,
       outputDatasetId: targetId,
-      strategy: policyId,
+      strategy: resolvedPolicyId,
       lerobotPolicy: policy.lerobotPolicy,
-      policyCatalogVersion: "lerobot-0.6.1",
+      targetFormat,
+      storageMode: resolvedStorageMode,
+      cameraProfile: resolvedCameraProfile,
+      policyCatalogVersion: targetFormat,
       sourceFormat: source.format || source.manifest?.format || null,
       sourceType: preflight.sourceType,
       adapter: preflight.adapter,
@@ -923,23 +1006,24 @@ export class DataService {
     await writeFile(join(targetRoot, "meta", "htstation_conversion.json"), `${JSON.stringify(conversionManifest, null, 2)}\n`, "utf8");
     const manifest = await scanDatasetDirectory(targetRoot);
     const createdAt = isoNow();
+    const convertedEpisodesInfo = converterResult?.sourceInspection?.episodes || [];
     const dataset = {
       id: targetId,
       jobId,
       sourceDatasetId,
       conversionId,
       name: `${source.name || source.taskName || sourceDatasetId} · ${policy.label}`,
-      strategy: policyId,
+      strategy: resolvedPolicyId,
       provider: "lerobot",
-      format: "lerobot-v3",
+      format: targetFormat,
       requestedBy,
       requestedByName,
       status: "ready",
       taskName: source.taskName || null,
-      taskConfig: `converted:${policyId}`,
-      episodeCount: source.episodeCount || 0,
+      taskConfig: `converted:${resolvedPolicyId}`,
+      episodeCount: converterResult?.totalEpisodes ?? source.episodeCount ?? 0,
       storage: { backend: "local", rootPath: targetRoot, class: "derived" },
-      manifest: { ...manifest, format: "lerobot-v3", conversion: conversionManifest },
+      manifest: { ...manifest, format: targetFormat, conversion: conversionManifest },
       createdAt,
       updatedAt: createdAt,
     };
@@ -948,16 +1032,49 @@ export class DataService {
       draft.episodes ||= [];
       draft.datasets.push(dataset);
       const sourceEpisodes = draft.episodes.filter((item) => item.datasetId === sourceDatasetId);
-      for (const episode of sourceEpisodes) {
-        draft.episodes.push({
-          ...structuredClone(episode),
-          id: `${targetId}-EP-${String(episode.sequence).padStart(6, "0")}`,
-          datasetId: targetId,
-          jobId,
-          stationId: null,
-          createdAt,
-          artifacts: { ...(episode.artifacts || {}), derivedFromDatasetId: sourceDatasetId, conversionId, strategy: policyId },
+      const bySequence = new Map(sourceEpisodes.map((item) => [Number(item.sequence), item]));
+      if (rawRobotwin && convertedEpisodesInfo.length) {
+        convertedEpisodesInfo.forEach((epInfo, episodeIndex) => {
+          const sourceEp = bySequence.get(Number(epInfo.sequence)) || {};
+          const convertedFrames = Number(epInfo.convertedFrames) || sourceEp.frames || 0;
+          const durationSeconds = effectiveFps > 0 && convertedFrames > 0 ? Number((convertedFrames / effectiveFps).toFixed(2)) : sourceEp.durationSeconds || null;
+          draft.episodes.push({
+            ...structuredClone(sourceEp),
+            id: `${targetId}-EP-${String(episodeIndex).padStart(6, "0")}`,
+            datasetId: targetId,
+            jobId,
+            stationId: null,
+            sequence: episodeIndex,
+            task: sourceEp.task || source.taskName || null,
+            frames: convertedFrames,
+            durationSeconds,
+            status: "ready",
+            createdAt,
+            artifacts: {
+              format: targetFormat,
+              episodeIndex,
+              sourceSequence: Number(epInfo.sequence),
+              dataChunkIndex: Math.floor(episodeIndex / 1000),
+              storageMode: resolvedStorageMode,
+              cameraProfile: resolvedCameraProfile,
+              derivedFromDatasetId: sourceDatasetId,
+              conversionId,
+              strategy: resolvedPolicyId,
+            },
+          });
         });
+      } else {
+        for (const episode of sourceEpisodes) {
+          draft.episodes.push({
+            ...structuredClone(episode),
+            id: `${targetId}-EP-${String(episode.sequence).padStart(6, "0")}`,
+            datasetId: targetId,
+            jobId,
+            stationId: null,
+            createdAt,
+            artifacts: { ...(episode.artifacts || {}), format: targetFormat, derivedFromDatasetId: sourceDatasetId, conversionId, strategy: resolvedPolicyId },
+          });
+        }
       }
       return dataset;
     });
@@ -973,11 +1090,13 @@ export class DataService {
     if (!dataset || dataset.storage?.backend !== "local") return unavailable;
     const root = resolve(dataset.storage.rootPath || join(this.datasetRoot, dataset.id));
     const candidates = this.#pythonCandidates(python);
-    if (episode.artifacts?.format === "lerobot-v3") {
+    const episodeFormat = episode.artifacts?.format || dataset.format;
+    if (episodeFormat === "lerobot-v3" || episodeFormat === "lerobot-v2.1") {
+      const targetEpisodeIndex = episode.artifacts?.episodeIndex ?? episode.sequence;
       let lastError = null;
       for (const candidate of candidates) {
         try {
-          const { stdout } = await execFileAsync(candidate, ["-u", lerobotEpisodeInspectScript, root, String(episode.sequence)], { timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+          const { stdout } = await execFileAsync(candidate, ["-u", lerobotEpisodeInspectScript, root, String(targetEpisodeIndex)], { timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
           const result = JSON.parse(stdout);
           return { episodeId, ...result, available: Boolean(result.expected?.length || result.actual?.length) };
         } catch (error) {

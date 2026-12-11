@@ -12,18 +12,46 @@ let pointerUpBound = false;
 
 export const episodeVideoFiles = (episode) => {
   const dataset = state.datasets.find((item) => item.id === episode?.datasetId);
-  if (episode?.artifacts?.format === "lerobot-v3") {
-    const chunk = `chunk-${String(episode.artifacts.dataChunkIndex ?? 0).padStart(3, "0")}`;
-    const file = `file-${String(episode.artifacts.dataFileIndex ?? 0).padStart(3, "0")}.mp4`;
+  const format = episode?.artifacts?.format || dataset?.format;
+  if (format === "lerobot-v2.1") {
+    const epIdx = Number(episode?.artifacts?.episodeIndex ?? episode?.sequence ?? 0);
+    const chunk = `chunk-${String(episode?.artifacts?.dataChunkIndex ?? Math.floor(epIdx / 1000)).padStart(3, "0")}`;
+    const file = `episode_${String(epIdx).padStart(6, "0")}.mp4`;
+    return (dataset?.manifest?.files || []).filter((entry) => /\.mp4$/i.test(entry.path || "") && String(entry.path).includes(`/${chunk}/`) && String(entry.path).endsWith(`/${file}`));
+  }
+  if (format === "lerobot-v3") {
+    const chunk = `chunk-${String(episode.artifacts?.dataChunkIndex ?? 0).padStart(3, "0")}`;
+    const file = `file-${String(episode.artifacts?.dataFileIndex ?? 0).padStart(3, "0")}.mp4`;
     return (dataset?.manifest?.files || []).filter((entry) => /.mp4$/i.test(entry.path || "") && String(entry.path).includes(`/${chunk}/${file}`));
   }
   const token = `episode${episode?.sequence}`;
   return (dataset?.manifest?.files || []).filter((file) => /\.mp4$/i.test(file.path || "") && String(file.path).toLowerCase().includes(token));
 };
 
+const lerobotCameraLabel = (filePath, roleLabels) => {
+  const match = /observation\.images\.([^/]+)/.exec(String(filePath || ""));
+  if (!match) return null;
+  const key = match[1];
+  const labels = {
+    top: "顶部相机",
+    cam_high: "顶部相机",
+    wrist: "腕部相机",
+    cam_wrist: "腕部相机",
+    left_wrist: "左腕相机",
+    cam_left_wrist: "左腕相机",
+    right_wrist: "右腕相机",
+    cam_right_wrist: "右腕相机",
+    ...roleLabels,
+  };
+  return { label: labels[key] || key, serial: key };
+};
+
 export const episodeVideoEntries = (episode, videoFiles, cameras, roleLabels) => (cameras.length
   ? cameras.map(({ role, serial }, index) => ({ label: roleLabels[role] || role, serial, file: videoFiles[index] || videoFiles[0] }))
-  : videoFiles.map((file) => ({ label: "仿真视角", serial: file.path, file })));
+  : videoFiles.map((file) => {
+    const parsed = lerobotCameraLabel(file.path, roleLabels);
+    return parsed ? { ...parsed, file } : { label: "仿真视角", serial: file.path, file };
+  }));
 
 const resolveDuration = (episode, video = null) => {
   if (video && Number.isFinite(video.duration) && video.duration > 0) return video.duration;

@@ -699,19 +699,24 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
     }
 
     if (resource === "datasets" && segments[3] && segments[4] === "conversion-preflight" && segments.length === 5 && request.method === "GET") {
-      const strategy = url.searchParams.get("strategy");
-      invariant(strategy, 400, "POLICY_REQUIRED", "必须提供训练策略");
+      const strategy = url.searchParams.get("strategy") || "lerobot_v21";
       const fpsValue = url.searchParams.get("fps");
       const fps = fpsValue === null || fpsValue === "" ? null : Number(fpsValue);
       invariant(fps === null || Number.isInteger(fps), 400, "INVALID_FPS", "fps 必须是整数");
-      sendJson(response, 200, { data: await service.inspectDatasetForPolicy(segments[3], strategy, { fps }) });
+      const storageMode = url.searchParams.get("storageMode") || "video";
+      const cameraProfile = url.searchParams.get("cameraProfile") || "lerobot";
+      sendJson(response, 200, { data: await service.inspectDatasetForPolicy(segments[3], strategy, { fps, storageMode, cameraProfile }) });
       return true;
     }
 
     if (resource === "datasets" && segments[3] && segments[4] === "conversions" && segments.length === 5 && request.method === "POST") {
       auth.requireRole(user, ["admin", "operator"]);
       const body = await readJson(request);
-      const job = await service.createDatasetConversion({ ...body, datasetId: segments[3] }, user.username, user.displayName);
+      const job = await service.createDatasetConversion({
+        ...body,
+        datasetId: segments[3],
+        stationId: body.stationId || user.currentStationId || null,
+      }, user.username, user.displayName);
       sendJson(response, 202, { data: job });
       return true;
     }

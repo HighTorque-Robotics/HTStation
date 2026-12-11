@@ -154,8 +154,8 @@ export const api = {
   getEpisodeInspection: (episodeId) => request(`/episodes/${encodeURIComponent(episodeId)}/inspection`),
   renameDataset: (datasetId, name) => request(`/datasets/${encodeURIComponent(datasetId)}/rename`, json("POST", { name })),
   deleteDataset: (datasetId) => request(`/datasets/${encodeURIComponent(datasetId)}`, { method: "DELETE" }),
-  inspectDatasetForPolicy: (datasetId, strategy, { fps = null } = {}) => {
-    const params = new URLSearchParams({ strategy });
+  inspectDatasetForPolicy: (datasetId, strategy = "lerobot_v21", { fps = null, storageMode = "video", cameraProfile = "lerobot" } = {}) => {
+    const params = new URLSearchParams({ strategy, storageMode, cameraProfile });
     if (fps !== null && fps !== undefined && fps !== "") params.set("fps", String(fps));
     return request(`/datasets/${encodeURIComponent(datasetId)}/conversion-preflight?${params}`);
   },
