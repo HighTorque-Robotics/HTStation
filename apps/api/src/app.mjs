@@ -5,6 +5,8 @@ import { createApiHandler } from "./api.mjs";
 
 const mimeTypes = {
   ".css": "text/css; charset=utf-8",
+  ".glb": "model/gltf-binary",
+  ".gltf": "model/gltf+json",
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
@@ -37,7 +39,7 @@ const serveStatic = (root, request, response) => {
 
   response.writeHead(200, {
     "Cache-Control": pathname.startsWith("/models/") || pathname.startsWith("/vendor/") ? "public, max-age=86400" : "no-store",
-    "Content-Type": mimeTypes[extname(filePath)] || "application/octet-stream",
+    "Content-Type": mimeTypes[extname(filePath).toLowerCase()] || "application/octet-stream",
   });
   const stream = createReadStream(filePath);
   stream.on("error", () => response.destroy());

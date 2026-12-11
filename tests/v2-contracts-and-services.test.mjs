@@ -209,6 +209,20 @@ test("数据集视频文件接口支持 HTTP Range 206 分段拖动", async () =
     assert.equal(partial.headers.get("content-range"), "bytes 4-9/16");
     assert.equal(partial.headers.get("content-length"), "6");
     assert.equal(await partial.text(), "456789");
+
+    const urdfRes = await fetch(`http://127.0.0.1:${port}/models/panthera-ht-v1.1.0/panthera_ht_v1_1_0.urdf`);
+    assert.equal(urdfRes.status, 200);
+    assert.match(urdfRes.headers.get("content-type") || "", /application\/xml/);
+    const urdfXml = await urdfRes.text();
+    assert.match(urdfXml, /Panthera-HT_description_V1\.1\.0\/meshes\/visual\/base_link\.glb/);
+    assert.match(urdfXml, /<joint name="gripper_L_joint" type="prismatic">/);
+    assert.match(urdfXml, /<link name="camera_link">/);
+
+    const glbRes = await fetch(`http://127.0.0.1:${port}/models/panthera-ht-v1.1.0/meshes/visual/link6.glb`);
+    assert.equal(glbRes.status, 200);
+    assert.equal(glbRes.headers.get("content-type"), "model/gltf-binary");
+    const glbBuf = Buffer.from(await glbRes.arrayBuffer());
+    assert.equal(glbBuf.subarray(0, 4).toString("ascii"), "glTF");
   } finally {
     await app.close();
     await rm(root, { recursive: true, force: true });

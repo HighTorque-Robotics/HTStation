@@ -1,8 +1,101 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import URDFLoader from "urdf-loader";
 
-const gripperPosition = (value) => Math.max(0, Math.min(0.04, Number(value) * 0.02));
+const URDF_URL = "/models/panthera-ht-v1.1.0/panthera_ht_v1_1_0.urdf";
+const URDF_PACKAGES = {
+  "Panthera-HT_description_V1.1.0": "/models/panthera-ht-v1.1.0",
+};
+const GRIPPER_MAX_OFFSET = 0.041;
+
+// V1.1.0 URDF 夹爪原点位于张开位置（L=+0.041m, R=-0.041m），闭合向中心移动 0.041m：
+// 数据中的 gripper.pos ∈ [0, 2]（0=闭合, 2=全开）。
+const gripperCloseShift = (value) => {
+  const openOffset = Math.max(0, Math.min(GRIPPER_MAX_OFFSET, Number(value) * (GRIPPER_MAX_OFFSET / 2)));
+  return GRIPPER_MAX_OFFSET - openOffset;
+};
+
+const sharedGltfLoader = new GLTFLoader();
+const glbSceneCache = new Map();
+
+const loadGlbScene = (path) => {
+  if (!glbSceneCache.has(path)) {
+    const promise = new Promise((resolve, reject) => {
+      sharedGltfLoader.load(
+        path,
+        (gltf) => {
+          gltf.scene.traverse((child) => {
+            if (child.isMesh) {
+              child.castShadow = false;
+              child.receiveShadow = false;
+            }
+          });
+          resolve(gltf.scene);
+        },
+        undefined,
+        (error) => {
+          glbSceneCache.delete(path);
+          reject(error);
+        },
+      );
+    });
+    glbSceneCache.set(path, promise);
+  }
+  return glbSceneCache.get(path);
+};
+
+const loadRobotModel = () => new Promise((resolveRobot, rejectRobot) => {
+  const manager = new THREE.LoadingManager();
+  const loader = new URDFLoader(manager);
+  loader.packages = URDF_PACKAGES;
+  loader.loadMeshCb = (path, meshManager, material, done) => {
+    if (/\.(glb|gltf)$/i.test(path)) {
+      meshManager.itemStart(path);
+      loadGlbScene(path).then(
+        (scene) => {
+          done(scene.clone(true));
+          meshManager.itemEnd(path);
+        },
+        (error) => {
+          done(null, error);
+          meshManager.itemError(path);
+          meshManager.itemEnd(path);
+        },
+      );
+      return;
+    }
+    loader.defaultMeshLoader(path, meshManager, material, done);
+  };
+
+  let parsedRobot = null;
+  let allLoaded = false;
+  let settled = false;
+  const finish = () => {
+    if (settled || !parsedRobot || !allLoaded) return;
+    settled = true;
+    resolveRobot(parsedRobot);
+  };
+
+  manager.onLoad = () => {
+    allLoaded = true;
+    finish();
+  };
+  loader.load(
+    URDF_URL,
+    (robot) => {
+      parsedRobot = robot;
+      finish();
+    },
+    undefined,
+    (error) => {
+      if (settled) return;
+      settled = true;
+      rejectRobot(error);
+    },
+  );
+});
 
 const createViewerBackground = () => {
   const canvas = document.createElement("canvas");
@@ -10,8 +103,8 @@ const createViewerBackground = () => {
   canvas.height = 256;
   const context = canvas.getContext("2d");
   const gradient = context.createLinearGradient(0, 0, 0, canvas.height);
-  gradient.addColorStop(0, "#e0e3e5");
-  gradient.addColorStop(1, "#aeb6bb");
+  gradient.addColorStop(0, "#1d2530");
+  gradient.addColorStop(1, "#0f141c");
   context.fillStyle = gradient;
   context.fillRect(0, 0, canvas.width, canvas.height);
   const texture = new THREE.CanvasTexture(canvas);
@@ -28,13 +121,25 @@ export const createPantheraViewer = async (container) => {
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.15;
   container.replaceChildren(renderer.domElement);
 
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x737b80, 1.8));
-  const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
-  keyLight.position.set(2, 2, 3);
+  // 为高金属度（metalness=0.85）的加工银色与缎面黑 GLB 提供 Studio 环境反射。
+  const pmremGenerator = new THREE.PMREMGenerator(renderer);
+  const roomEnv = new RoomEnvironment();
+  const envTarget = pmremGenerator.fromScene(roomEnv, 0.04);
+  roomEnv.dispose();
+  scene.environment = envTarget.texture;
+
+  scene.add(new THREE.HemisphereLight(0xf1f5f9, 0x334155, 1.1));
+  const keyLight = new THREE.DirectionalLight(0xffffff, 1.9);
+  keyLight.position.set(2.2, 2.8, 2.6);
   scene.add(keyLight);
-  const grid = new THREE.GridHelper(1.6, 24, 0x7d878c, 0xaeb4b8);
+  const rimLight = new THREE.DirectionalLight(0xcbd5e1, 0.9);
+  rimLight.position.set(-2.0, 1.4, -2.2);
+  scene.add(rimLight);
+  const grid = new THREE.GridHelper(1.6, 24, 0x3b4a5c, 0x222c38);
   scene.add(grid);
 
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -64,27 +169,11 @@ export const createPantheraViewer = async (container) => {
   observer.observe(container);
   resize();
 
-  const loader = new URDFLoader();
-  const loadRobot = () => new Promise((resolveRobot, rejectRobot) => {
-    loader.load("/models/panthera-6dof/panthera_6dof.urdf", resolveRobot, undefined, rejectRobot);
-  });
-  [leftRobot, rightRobot] = await Promise.all([loadRobot(), loadRobot()]);
+  [leftRobot, rightRobot] = await Promise.all([loadRobotModel(), loadRobotModel()]);
   for (const robot of [leftRobot, rightRobot]) {
     // Match RoboTwin's world convention: the exported URDF is z-up, while
-    // the viewer is y-up; the RobotTwin root pose adds a 90 degree z rotation.
+    // the viewer is y-up; the RoboTwin root pose adds a 90 degree z rotation.
     robot.rotation.set(-Math.PI / 2, 0, Math.PI / 2);
-    robot.traverse((object) => {
-      if (object.isMesh) {
-        object.castShadow = false;
-        object.receiveShadow = false;
-        object.material = object.material?.clone?.() || object.material;
-        if (object.material) {
-          object.material.color.setHex(0x687277);
-          object.material.roughness = 0.62;
-          object.material.metalness = 0.14;
-        }
-      }
-    });
     robotGroup.add(robot);
   }
   rightRobot.visible = false;
@@ -131,9 +220,9 @@ export const createPantheraViewer = async (container) => {
     }
     const gripper = joints[`${prefix}gripper`];
     if (Number.isFinite(gripper)) {
-      const position = gripperPosition(gripper);
-      robot.setJointValue("gripper_L_joint", position);
-      robot.setJointValue("gripper_R_joint", -position);
+      const closeShift = gripperCloseShift(gripper);
+      robot.setJointValue("gripper_L_joint", -closeShift);
+      robot.setJointValue("gripper_R_joint", closeShift);
     }
   };
 
@@ -236,6 +325,8 @@ export const createPantheraViewer = async (container) => {
       observer.disconnect();
       if (animationFrame) cancelAnimationFrame(animationFrame);
       controls.dispose();
+      envTarget.dispose();
+      pmremGenerator.dispose();
       renderer.dispose();
       leftRobot = null;
       rightRobot = null;
