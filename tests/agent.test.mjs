@@ -3,7 +3,7 @@ import test from "node:test";
 import { createAgent, createAgentStatusServer, loadConfig } from "../apps/station-agent/src/agent.mjs";
 import { createHTStation } from "../apps/api/src/server.mjs";
 import { downloadDatasetFile } from "../apps/station-agent/src/uploader.mjs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
@@ -21,6 +21,7 @@ const waitFor = async (predicate, timeoutMs = 1000) => {
 test("Station Agent 从环境读取工位配置", () => {
   const config = loadConfig({
     HTSTATION_AGENT_SERVER_URL: "http://server:4173/",
+    HTSTATION_FLUXVLA_ROOT: "/dev/null",
     HTSTATION_AGENT_STATION_ID: "st-02",
     HTSTATION_AGENT_TOKEN: "sta_test",
     HTSTATION_AGENT_INTERVAL_MS: "1200",
@@ -52,6 +53,14 @@ test("Station Agent 从环境读取工位配置", () => {
     hardwareProbe: false,
     hardwareProbeIntervalMs: 5000,
     hardwareProbeCacheMs: 7000,
+    fluxvlaRoot: null,
+    fluxvlaPython: "python3",
+    fluxvlaStopTimeoutMs: 65000,
+    pantheraPython: "python3",
+    pantheraSdkRoot: null,
+    pantheraHeadCameraSerial: null,
+    pantheraWristCameraSerial: null,
+    cameraRoleDefaults: undefined,
     lerobotPython: "python3",
     pantheraSdkScripts: null,
     pantheraFollowerConfig: null,
@@ -62,7 +71,7 @@ test("Station Agent 从环境读取工位配置", () => {
 });
 
 test("Station Agent 配置了采集能力时自动声明模型部署能力", () => {
-  const config = loadConfig({ HTSTATION_AGENT_CAPABILITIES: "hardware.discovery,lerobot.collection,robotwin.collection" });
+  const config = loadConfig({ HTSTATION_FLUXVLA_ROOT: "/dev/null", HTSTATION_AGENT_CAPABILITIES: "hardware.discovery,lerobot.collection,robotwin.collection" });
   assert.deepEqual(config.capabilities, ["hardware.discovery", "lerobot.collection", "robotwin.collection", "lerobot.deployment"]);
 });
 
@@ -110,6 +119,48 @@ test("Station Agent 在缓存窗口内复用硬件探测结果", async () => {
   }
 });
 
+test("部署任务等待正在进行的探测释放设备，等待期间不提前领取任务", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-agent-probe-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const job = { id: "DEP-PROBE", kind: "model.deployment", spec: { executor: "fluxvla" } };
+  const steps = [];
+  let releaseProbe;
+  const gate = new Promise((resolve) => { releaseProbe = resolve; });
+  const agent = createAgent({
+    config: { serverUrl: "http://server:4173", stationId: "ST-PROBE", token: "sta_test", agentDataRoot: root,
+      intervalMs: 60000, jobPollIntervalMs: 60000, hardwareProbeIntervalMs: 60000, hardwareProbe: true, enableJobPolling: true },
+    hardwareInfo: async () => ({}),
+    hardwareProbeImpl: async () => {
+      steps.push("probe");
+      await gate;
+      steps.push("released");
+      return { devices: [] };
+    },
+    fetchImpl: async (url) => {
+      const next = url.endsWith("/jobs/next");
+      const accept = url.endsWith("/accept");
+      if (next) steps.push("next");
+      if (accept) steps.push("accept");
+      return { ok: true, json: async () => ({ data: accept || (next && !steps.includes("accept")) ? job : null }) };
+    },
+    jobRunner: async () => { steps.push("runner"); },
+  });
+  const startup = agent.start();
+  try {
+    await waitFor(() => steps.includes("probe"));
+    const poll = agent.pollJobs();
+    await waitFor(() => steps.includes("next"));
+    assert.deepEqual(steps, ["probe", "next"]);
+    releaseProbe();
+    await Promise.all([poll, startup]);
+    assert.deepEqual(steps.slice(0, 5), ["probe", "next", "released", "accept", "runner"]);
+  } finally {
+    releaseProbe();
+    await startup;
+    await agent.stop();
+  }
+});
+
 test("Station Agent 提供不含凭证的本机只读状态接口", async () => {
   const agent = createAgent({
     config: {
@@ -137,6 +188,14 @@ test("Station Agent 提供不含凭证的本机只读状态接口", async () => 
     const onlinePayload = await online.json();
     assert.equal(onlinePayload.data.status, "online");
     assert.equal(online.headers.get("access-control-allow-origin"), "http://127.0.0.1:4173");
+    assert.equal(online.headers.get("access-control-allow-private-network"), "true");
+    const preflight = await fetch(`http://127.0.0.1:${address.port}/status`, {
+      method: "OPTIONS",
+      headers: { Origin: "http://localhost:4173", "Access-Control-Request-Method": "GET", "Access-Control-Request-Private-Network": "true" },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("access-control-allow-origin"), "http://localhost:4173");
+    assert.equal(preflight.headers.get("access-control-allow-private-network"), "true");
 
     await agent.stop();
     const afterStop = await fetch(`http://127.0.0.1:${address.port}/status`);
@@ -144,6 +203,47 @@ test("Station Agent 提供不含凭证的本机只读状态接口", async () => 
   } finally {
     await agent.stop();
     await statusServer.close();
+  }
+});
+
+test("Agent 身份跨进程恢复心跳并清除失效凭证", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "htstation-identity-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = { agentDataRoot: join(root, "agent"), intervalMs: 60000 };
+  const identity = { stationId: "ST-01", token: "sta_saved", serverUrl: "http://station.example" };
+  const path = join(config.agentDataRoot, "agent-identity.json");
+  let invalid = false;
+  const heartbeats = [];
+  const create = (overrides = {}) => createAgent({
+    config: { ...config, ...overrides },
+    hardwareInfo: async () => ({}),
+    fetchImpl: async (url, { headers }) => {
+      if (url.endsWith("/agent/enroll")) return Response.json({ data: { station: { id: identity.stationId }, agentToken: identity.token } });
+      heartbeats.push([url, headers["X-HTStation-Agent-Token"]]);
+      return invalid ? Response.json({ error: { code: "INVALID_AGENT_TOKEN" } }, { status: 401 }) : Response.json({ data: {} });
+    },
+  });
+  let agent = create();
+  try {
+    await agent.start();
+    await agent.enrollSession("challenge", identity.serverUrl);
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), identity);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    await agent.stop();
+    agent = create();
+    await agent.start();
+    assert.equal(agent.getStatus().status, "online");
+    assert.equal(agent.getStatus().identityStatus, "registered");
+    assert.deepEqual(heartbeats, Array(2).fill([identity.serverUrl + "/api/v1/stations/ST-01/heartbeat", identity.token]));
+    await agent.stop();
+    invalid = true;
+    agent = create({ serverUrl: "http://configured.example" });
+    await agent.start();
+    assert.deepEqual(heartbeats.at(-1), ["http://configured.example/api/v1/stations/ST-01/heartbeat", identity.token]);
+    assert.equal(agent.getStatus().status, "unregistered");
+    await assert.rejects(stat(path), { code: "ENOENT" });
+  } finally {
+    await agent.stop();
   }
 });
 
@@ -428,4 +528,26 @@ test("Station Agent 停止时会中止当前 Runner", async () => {
   await agent.stop();
   await started;
   assert.equal(aborted, true);
+});
+
+test("Station Agent 在 FluxVLA Runner 未退出时按配置结束等待", { timeout: 3000 }, async () => {
+  const job = { id: "DEP-TIMEOUT", kind: "model.deployment", spec: { executor: "fluxvla" } };
+  let release, runnerSignal;
+  const runner = new Promise((resolve) => { release = resolve; });
+  const agent = createAgent({
+    config: { serverUrl: "http://test", stationId: "ST-STOP", token: "sta-stop", enableJobPolling: true,
+      intervalMs: 1000, fluxvlaStopTimeoutMs: 15, capabilities: [] },
+    fetchImpl: async () => ({ ok: true, json: async () => ({ data: job }) }),
+    hardwareInfo: async () => ({ host: "test" }),
+    jobRunner: ({ signal }) => { runnerSignal = signal; return runner; },
+  });
+  const started = agent.start();
+  try {
+    await waitFor(() => runnerSignal);
+    await agent.stop();
+    assert.ok(runnerSignal.aborted);
+  } finally {
+    release();
+    await started;
+  }
 });

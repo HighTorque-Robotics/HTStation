@@ -5,7 +5,7 @@ import { auditStatusLabel, closeModal, escapeHtml, icon, openModal, showToast } 
 const applySelectedCheckpoint = (form, selectedPath, meta = null) => {
   if (!form || !selectedPath) return;
   const pathInput = form.querySelector("input[name=checkpointPath]");
-  if (pathInput) pathInput.value = selectedPath;
+  if (pathInput) pathInput.value = meta?.suggestedCheckpointPath || selectedPath;
   const nameInput = form.querySelector("input[name=name]");
   if (nameInput && !nameInput.value.trim() && meta?.suggestedName) {
     nameInput.value = meta.suggestedName;
@@ -17,6 +17,11 @@ const applySelectedCheckpoint = (form, selectedPath, meta = null) => {
   const frameworkSelect = form.querySelector("select[name=framework]");
   if (frameworkSelect && meta?.suggestedFramework) {
     frameworkSelect.value = meta.suggestedFramework;
+  }
+  frameworkSelect?.dispatchEvent(new Event("change"));
+  for (const key of ["modelConfig", "normStatsPath"]) {
+    const suggestion = meta?.suggestedFluxvlaSpec?.[key];
+    form.elements[key].placeholder = suggestion || (key === "modelConfig" ? "config.py" : "dataset_statistics.json");
   }
   const hint = form.querySelector("[data-checkpoint-detect-hint]");
   if (hint) {
@@ -49,7 +54,7 @@ export const renderModelsAuditPage = () => {
 
     <section class="panel training-list-panel">
       <div class="panel-heading"><div><span>模型资产与血缘</span><small>支持 FluxVLA / LeRobot / OpenPI 外部训练权重登记</small></div></div>
-      ${modelAssets.length ? `<div class="table-wrap"><table class="training-table"><thead><tr><th>模型版本 / 路径</th><th>框架 / 策略</th><th>基座与步数</th><th>审计状态</th><th>登记时间</th><th>操作</th></tr></thead><tbody>${modelAssets.map((asset) => `<tr><td><strong>${escapeHtml(asset.name)}</strong><small>${escapeHtml(asset.purpose || asset.taskName || asset.checkpointPath || "--")}</small><small>${escapeHtml(asset.id)}</small></td><td><span class="training-model-tag">${escapeHtml(asset.lineage?.framework || asset.lerobotPolicy || asset.strategy || "--")}</span></td><td><strong>${escapeHtml(asset.lineage?.baseModel || "--")}</strong><small>${asset.lineage?.checkpointStep ? `Step ${asset.lineage.checkpointStep}` : escapeHtml(asset.datasetName || asset.datasetId || "--")}</small></td><td><span class="training-status ${asset.auditStatus === "passed" ? "completed" : asset.auditStatus === "failed" ? "failed" : "queued"}"><i></i>${escapeHtml(auditStatusLabel(asset.auditStatus))}</span></td><td>${escapeHtml(asset.createdAt ? new Date(asset.createdAt).toLocaleString("zh-CN", { hour12: false }) : "--")}</td><td>${canManage ? `<button class="table-action danger" data-model-delete="${escapeHtml(asset.id)}">${icon("trash")}删除</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : `<div class="training-empty"><span>${icon("layers")}</span><h2>暂无已登记模型</h2><p>可通过下方表单选择本地权重目录或填写远端 URI，也可以通过训练机 CLI 自动上报。</p></div>`}
+      ${modelAssets.length ? `<div class="table-wrap"><table class="training-table"><thead><tr><th>模型版本 / 路径</th><th>框架 / 策略</th><th>基座与步数</th><th>审计状态</th><th>登记时间</th><th>操作</th></tr></thead><tbody>${modelAssets.map((asset) => `<tr><td><strong>${escapeHtml(asset.name)}</strong><small>${escapeHtml(asset.purpose || asset.taskName || asset.checkpointPath || "--")}</small><small>${escapeHtml(asset.id)}</small></td><td><span class="training-model-tag">${escapeHtml(asset.lineage?.framework || asset.lerobotPolicy || asset.strategy || "--")}</span></td><td><strong>${escapeHtml(asset.lineage?.baseModel || "--")}</strong><small>${asset.lineage?.checkpointStep ? `Step ${asset.lineage.checkpointStep}` : escapeHtml(asset.datasetName || asset.datasetId || "--")}</small></td><td><span class="training-status ${asset.auditStatus === "passed" ? "completed" : asset.auditStatus === "failed" ? "failed" : "queued"}"><i></i>${escapeHtml(auditStatusLabel(asset.auditStatus))}</span></td><td>${escapeHtml(asset.createdAt ? new Date(asset.createdAt).toLocaleString("zh-CN", { hour12: false }) : "--")}</td><td>${asset.status === "ready" ? `<button class="table-action" data-open-cockpit="${escapeHtml(asset.id)}">去推理执行舱</button>` : ""}${canManage ? `<button class="table-action danger" data-model-delete="${escapeHtml(asset.id)}">${icon("trash")}删除</button>` : ""}</td></tr>`).join("")}</tbody></table></div>` : `<div class="training-empty"><span>${icon("layers")}</span><h2>暂无已登记模型</h2><p>可通过下方表单选择本地权重目录或填写远端 URI，也可以通过训练机 CLI 自动上报。</p></div>`}
     </section>
 
     ${canManage ? `<section class="panel training-list-panel">
@@ -69,6 +74,21 @@ export const renderModelsAuditPage = () => {
           <label><span>训练框架</span><select name="framework"><option value="fluxvla">FluxVLA</option><option value="lerobot">LeRobot</option><option value="openpi">OpenPI</option><option value="other">其他</option></select></label>
           <label><span>策略 / 基座模型</span><input name="baseModel" placeholder="例如：pi05_base" /></label>
           <label><span>Checkpoint 步数</span><input name="checkpointStep" type="number" min="0" placeholder="例如：20000" /></label>
+        </div>
+        <div data-fluxvla-fields>
+          <label><span>部署 Profile (YAML)</span><input name="profile" list="fluxvla-profiles" placeholder="deploy/configs/openpi_panthera_15000_async.yaml" /></label>
+          <datalist id="fluxvla-profiles">${["openpi_panthera_15000_async_kernel", "openpi_panthera_15000_async", "lingbot_v2_panthera_30k_local", "openpi_panthera_15000_dagger"].map((name) => `<option value="deploy/configs/${name}.yaml"></option>`).join("")}</datalist>
+          <details data-fluxvla-overrides><summary>高级参数覆盖（可选，留空则完全跟随 YAML Profile）</summary><div class="training-params-grid">
+            <label><span>模型类型（policy.model）</span><input name="modelClass" list="fluxvla-model-classes" placeholder="自动识别" /></label>
+            <datalist id="fluxvla-model-classes"><option value="PI05FlowMatchingRTCInference"></option><option value="PI05FlowMatchingInference"></option><option value="LingBotVLAInference"></option></datalist>
+            <label><span>默认 RTC VJP</span><select name="defaultRtcUseVjp"><option value="">使用 Profile</option><option value="true">开启</option><option value="false">关闭</option></select></label>
+            <label><span>模型配置</span><input name="modelConfig" placeholder="config.py" /></label>
+            <label><span>归一化统计量</span><input name="normStatsPath" placeholder="dataset_statistics.json" /></label>
+            <label><span>Tokenizer 目录</span><input name="tokenizerRoot" /></label>
+            <label><span>Kernel 后端</span><select name="kernelBackend"><option value="">跟随 YAML</option>${["cublas", "triton_legacy", "fp8", "fp8_prefill", "mxfp8", "nvfp4"].map((name) => `<option value="${name}">${name}</option>`).join("")}</select></label>
+            <label><span>推理服务位置</span><select name="serveMode"><option value="">跟随 YAML / 平台默认</option><option value="remote_tcp">远程推理（TCP）</option><option value="local_ipc">本机推理（IPC）</option></select></label>
+            <label><span>TCP 推理地址（可选）</span><input name="endpoint" placeholder="tcp://gpu-host:15550" /></label>
+          </div></details>
         </div>
         <label><span>用途说明</span><input name="purpose" placeholder="例如：水果抓放 18 组 Sim+Real 混合微调" /></label>
         <footer><button type="submit" class="primary-button">${icon("plus")}登记模型</button></footer>
@@ -108,8 +128,25 @@ export const renderModelsAuditPage = () => {
   </div>`;
 };
 
-export const bindModelsAuditEvents = ({ refreshData }) => {
+export const bindModelsAuditEvents = ({ refreshData, navigateToView }) => {
+  document.querySelectorAll("[data-open-cockpit]").forEach((button) => button.onclick = () => {
+    sessionStorage.setItem(`htstation.explicitDeploymentModel.${state.currentUser.id}`, button.dataset.openCockpit);
+    navigateToView("eval");
+  });
   const form = document.querySelector("#model-register-form");
+  if (form && state.currentUser) {
+    api.getFluxvlaProfiles().catch(() => ({ profiles: [] })).then(({ profiles }) => {
+      const list = form.querySelector("#fluxvla-profiles");
+      const paths = new Set([...list.options].map((item) => item.value));
+      for (const { profile } of profiles) {
+        if (!paths.has(profile)) list.append(new Option("", profile));
+        paths.add(profile);
+      }
+    });
+  }
+  form?.elements.framework.addEventListener("change", () => {
+    form.querySelector("[data-fluxvla-fields]").hidden = form.elements.framework.value !== "fluxvla";
+  });
   let currentBrowseData = null;
 
   const renderBrowseListing = (data) => {
@@ -236,12 +273,20 @@ export const bindModelsAuditEvents = ({ refreshData }) => {
     submit.disabled = true;
     try {
       const stepValue = String(data.get("checkpointStep") || "").trim();
+      const flux = data.get("framework") === "fluxvla";
+      const fields = ["profile", "modelClass", "modelConfig", "tokenizerRoot", "kernelBackend", "serveMode", "endpoint"];
+      const statistics = String(data.get("normStatsPath") || "").trim() || null;
       const created = await api.registerModel({
         name: String(data.get("name") || "").trim(),
         checkpointPath: String(data.get("checkpointPath") || "").trim(),
         purpose: String(data.get("purpose") || "").trim(),
         storageMode: "external",
+        ...(flux && { executor: "fluxvla", fluxvlaSpec: {
+          ...Object.fromEntries(fields.map((name) => [name, String(data.get(name) || "").trim() || null])), statistics,
+          defaultRtcUseVjp: data.get("defaultRtcUseVjp") ? data.get("defaultRtcUseVjp") === "true" : null,
+        } }),
         lineage: {
+          ...(flux && { normStatsPath: statistics }),
           framework: String(data.get("framework") || "fluxvla"),
           baseModel: String(data.get("baseModel") || "").trim() || null,
           checkpointStep: stepValue ? Number(stepValue) : null,

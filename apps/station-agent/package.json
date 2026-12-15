@@ -5,5 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node src/agent.mjs"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
   }
 }

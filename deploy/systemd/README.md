@@ -128,3 +128,13 @@ sudo systemctl stop htstation.service
 - `/etc/htstation/htstation.env` 不进入 Git，权限保持 `640 root:htstation`。
 - 备份目录不能与数据目录位于同一块物理磁盘；条件允许时再增加一份离线或异机副本。
 - 当前方案是单机生产基线，不提供数据库主从、API 多实例或跨机自动故障切换。
+
+## FluxVLA 推理服务
+
+在 `htstation.env` 中按拓扑启用示例变量。中心托管模式使用 `remote_tcp`，需要将 `HTSTATION_FLUXVLA_ADVERTISE_HOST` 设为工位可访问的地址，并向工位网段开放配置的 TCP 端口池。通过服务 drop-in 设置 `SupplementaryGroups=video render`，在环境文件中指定 `CUDA_VISIBLE_DEVICES` 和 FluxVLA Python。服务账号需能读取仓库、权重、模型配置和 Tokenizer。将允许读取的外部模型根目录写入 `HTSTATION_FLUXVLA_MODEL_ALLOWLIST`，使用冒号分隔。
+
+TCP 统一使用 `remote_tcp`。在执行舱、模型登记或 `HTSTATION_FLUXVLA_TCP_ENDPOINT` 中指定可从中心和工位访问的地址，也可以使用 YAML 的 `policy.endpoint`。平台先探测并复用权重、类型匹配的服务。中心主机端口空闲时可在该端口创建进程，独立主机需先自行启动。未指定地址时，平台尝试发现已有服务，再从端口池分配端口。老配置 `external_tcp` 和 `HTSTATION_FLUXVLA_EXTERNAL_ENDPOINT` 仍可读取。中心的探针解释器需要安装 pyzmq 和 msgpack。
+
+工位本机托管使用 `local_ipc`。Agent 启动的服务可以跨回合复用，在显式停止或 Agent 退出时回收。工位侧的解释器、SDK 与双相机序列号配置见根目录的 `.env.example`。
+
+Serve 和 Runner 日志通过同源 SSE 推送。使用反向代理时，请对 `/api/v1/model-services/{logId}/logs` 和 `/api/v1/jobs/{jobId}/logs` 关闭响应缓冲，并允许长连接。复用的外部进程仍在原主机输出日志。

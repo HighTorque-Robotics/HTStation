@@ -4,9 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#07100d" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'nonce-htstation-importmap'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:4174 ws://127.0.0.1:4174; object-src 'none'; base-uri 'self'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'nonce-htstation-importmap'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:4174 ws://127.0.0.1:4174 http://localhost:4174 ws://localhost:4174; object-src 'none'; base-uri 'self'" />
     <title>HTStation · 具身数据工作站</title>
-    <link rel="stylesheet" href="/src/styles.css" />
+    <link rel="stylesheet" href="/src/styles.css?v=20261215e" />
     <script type="importmap" nonce="htstation-importmap">
       {
         "imports": {
@@ -19,6 +19,6 @@
   </head>
   <body>
     <div id="app"></div>
-    <script type="module" src="/src/app.js"></script>
+    <script type="module" src="/src/app.js?v=20261215e"></script>
   </body>
 </html>

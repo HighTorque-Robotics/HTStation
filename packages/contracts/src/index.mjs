@@ -1,3 +1,5 @@
+import { normalizeFluxvlaConfigOverrides, SERVE_OVERRIDE_KEYS } from "./fluxvla-overrides.mjs";
+export * from "./fluxvla-overrides.mjs";
 export const CONTRACTS_SCHEMA_VERSION = 2;
 
 export const ROLES = Object.freeze(["admin", "operator", "viewer"]);
@@ -48,6 +50,10 @@ const stringList = (value, max = 64) => (Array.isArray(value)
   ? [...new Set(value.filter(nonEmptyString).map((item) => item.trim()))].slice(0, max)
   : []);
 
+export const normalizeCameraRoleDefaults = (value) => Object.fromEntries(
+  ["head", "top", "wrist"].filter((key) => nonEmptyString(value?.[key])).map((key) => [key, value[key].trim().slice(0, 128)]),
+);
+
 export const normalizeStationRoles = (roles, capabilities = []) => {
   const valid = new Set(STATION_ROLES);
   const explicit = Array.isArray(roles)
@@ -58,7 +64,7 @@ export const normalizeStationRoles = (roles, capabilities = []) => {
   const inferred = [];
   if (caps.has("robotwin.collection") || caps.has("robotwin.replay")) inferred.push("sim");
   if (caps.has("lerobot.collection")) inferred.push("real-collect");
-  if (caps.has("lerobot.deployment") || caps.has("lerobot.rollout")) inferred.push("eval");
+  if (caps.has("lerobot.deployment") || caps.has("lerobot.rollout") || caps.has("fluxvla.deployment")) inferred.push("eval");
   if (caps.has("fluxvla.dagger") || caps.has("dagger.collection")) inferred.push("dagger");
   return inferred;
 };
@@ -186,4 +192,56 @@ export const normalizeEvalRun = (input) => {
     daggerDatasetId: nonEmptyString(input.daggerDatasetId) ? input.daggerDatasetId.trim() : null,
     rollouts,
   };
+};
+
+export const FLUXVLA_SERVE_MODES = Object.freeze(["remote_tcp", "local_ipc"]);
+// Keep old registrations and clients readable without exposing a third topology.
+export const normalizeFluxvlaServeMode = (value) => value === "external_tcp" ? "remote_tcp" : value;
+export const FLUXVLA_INFERENCE_MODES = Object.freeze(["sync", "async"]);
+export const FLUXVLA_RTC_METHODS = Object.freeze(["none", "prefix", "guidance"]);
+
+export const normalizeFluxvlaSpec = (input = {}, lineage = {}) => {
+  const spec = isPlainObject(input) ? input : {};
+  const text = (key) => nonEmptyString(spec[key]) ? spec[key].trim() : null;
+  const configOverrides = normalizeFluxvlaConfigOverrides(spec.configOverrides);
+  const serveMode = normalizeFluxvlaServeMode(spec.serveMode);
+  return {
+    ...(spec.cockpitSession === true && { cockpitSession: true }),
+    ...(Object.keys(configOverrides).length > 0 && { configOverrides }),
+    profile: text("profile"),
+    modelClass: text("modelClass"),
+    modelConfig: text("modelConfig"),
+    statistics: text("statistics") || lineage?.normStatsPath || null,
+    tokenizerRoot: text("tokenizerRoot"),
+    kernelBackend: text("kernelBackend"),
+    moeBackend: text("moeBackend"),
+    serveMode: FLUXVLA_SERVE_MODES.includes(serveMode) ? serveMode : null,
+    endpoint: text("endpoint") || text("externalEndpoint"),
+    defaultInferenceMode: FLUXVLA_INFERENCE_MODES.includes(spec.defaultInferenceMode) ? spec.defaultInferenceMode : null,
+    defaultRtcMethod: FLUXVLA_RTC_METHODS.includes(spec.defaultRtcMethod) ? spec.defaultRtcMethod : null,
+    defaultRtcUseVjp: typeof spec.defaultRtcUseVjp === "boolean" ? spec.defaultRtcUseVjp : null,
+    returnToZeroOnExit: spec.returnToZeroOnExit !== false,
+    multiTurn: spec.multiTurn === true,
+    dryRun: spec.dryRun === true,
+    mode: spec.mode === "dagger" ? "dagger" : "rollout",
+  };
+};
+
+export const fluxvlaProfile = (spec) => spec.profile || (spec.mode === "dagger" && !spec.dryRun
+  ? "deploy/configs/openpi_panthera_15000_dagger.yaml" : "deploy/configs/openpi_panthera_15000_async.yaml");
+
+export const buildFluxvlaServeArgs = ({ checkpointPath, policyEndpoint, device = "cuda:0", fluxvlaSpec = {}, normStatsPath = null }) => {
+  const args = ["-u", "-m", "deploy.panthera.serve", "--config", fluxvlaProfile(fluxvlaSpec), "--device", device || "cuda:0"];
+  const policy = {
+    checkpoint: checkpointPath, endpoint: policyEndpoint, model: fluxvlaSpec.modelClass,
+    model_config: fluxvlaSpec.modelConfig, statistics: fluxvlaSpec.statistics || normStatsPath,
+    tokenizer_root: fluxvlaSpec.tokenizerRoot, kernel_backend: fluxvlaSpec.kernelBackend, moe_backend: fluxvlaSpec.moeBackend,
+  };
+  for (const [key, value] of Object.entries(policy)) {
+    if (value) args.push("--set", `policy.${key}=${value}`);
+  }
+  for (const [key, value] of Object.entries(normalizeFluxvlaConfigOverrides(fluxvlaSpec.configOverrides))) {
+    if (SERVE_OVERRIDE_KEYS.includes(key)) args.push("--set", `${key}=${value}`);
+  }
+  return args;
 };

@@ -20,6 +20,46 @@ const sendJson = (response, status, payload, headers = {}) => {
   response.end(body);
 };
 
+// Send bounded snapshots, not an unbounded line queue. Reconnecting EventSource
+// clients receive the latest tail even if the connection dropped mid-warmup.
+const streamLogTail = (response, events, channel, read) => {
+  const initial = read();
+  invariant(initial, 404, "LOG_NOT_FOUND", "日志来源已关闭");
+  response.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no",
+  });
+  let timer, previous;
+  const close = () => response.end();
+  const write = (lines) => {
+    if (!lines) return close();
+    const data = JSON.stringify(lines);
+    if (previous !== data) response.write(`data: ${data}\n\n`);
+    previous = data;
+  };
+  const update = () => {
+    if (timer || response.writableNeedDrain) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (!response.destroyed && !response.writableEnded) write(read());
+    }, 75);
+  };
+  const keepAlive = setInterval(() => {
+    if (!response.writableNeedDrain) response.write(": ping\n\n");
+  }, 15000);
+  const expiry = setTimeout(close, 300000); // Recheck the session on reconnect.
+  events.on(channel, update);
+  events.once("shutdown", close);
+  response.on("drain", update);
+  response.once("close", () => {
+    clearInterval(keepAlive);
+    clearTimeout(expiry);
+    clearTimeout(timer);
+    events.off(channel, update);
+    events.off("shutdown", close);
+  });
+  write(initial);
+};
+
 const contentTypes = {
   ".json": "application/json; charset=utf-8",
   ".hdf5": "application/x-hdf5",
@@ -136,7 +176,9 @@ const parseCookies = (request) => Object.fromEntries(
     }),
 );
 
-const sessionTokenFrom = (request) => parseCookies(request)[sessionCookieName] || null;
+export const sessionTokenFrom = (request) => parseCookies(request)[sessionCookieName] || null;
+export const colocatedAgentUrl = () => process.env.HTSTATION_COLOCATED_AGENT_URL || "http://127.0.0.1:4174";
+export const agentProxyOrigin = "http://127.0.0.1:4173";
 const agentTokenFrom = (request) => {
   const token = request.headers["x-htstation-agent-token"];
   return typeof token === "string" && token.trim() ? token.trim() : null;
@@ -346,6 +388,30 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
       return true;
     }
 
+    if (resource === "local-agent" && process.env.HTSTATION_COLOCATED_AGENT !== "false") {
+      auth.requireRole(user, ["admin", "operator"]);
+      const action = segments[3];
+      const posting = request.method === "POST" && ["bind-session", "enroll-session"].includes(action);
+      if (segments.length !== 4 || !(posting || (request.method === "GET" && action === "status"))) routeNotFound();
+      const headers = { Origin: agentProxyOrigin };
+      let body;
+      if (posting) {
+        const { challenge } = await readJson(request);
+        const serverUrl = process.env.HTSTATION_AGENT_SERVER_URL || `http://127.0.0.1:${request.socket.localPort || process.env.PORT || 4173}`;
+        body = JSON.stringify(action === "enroll-session" ? { challenge, serverUrl } : { challenge });
+        headers["Content-Type"] = "application/json";
+      }
+      try {
+        const upstream = await fetch(new URL(`/${action}`, colocatedAgentUrl()), {
+          method: request.method, headers, body, redirect: "error", signal: AbortSignal.timeout(15000),
+        });
+        sendJson(response, upstream.status, await upstream.json());
+      } catch {
+        throw new ServiceError(503, "LOCAL_AGENT_UNAVAILABLE", "无法连接同机 Station Agent");
+      }
+      return true;
+    }
+
     if (resource === "fs") {
       invariant(user, 401, "AUTH_REQUIRED", "请先登录");
       auth.requireRole(user, ["admin", "operator"]);
@@ -426,7 +492,7 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
     if (request.method === "GET" && resource === "stations" && segments.length === 3) {
       sendJson(response, 200, {
         data: service.listStations({
-          includeHardware: user?.role === "admin" || user?.role === "operator",
+          includeHardware: user?.role === "admin" || (user?.role === "operator" && !!user.currentStationId),
           hardwareStationId: user?.role === "operator" ? user.currentStationId : null,
         }),
       });
@@ -434,7 +500,8 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
     }
 
     if (request.method === "POST" && resource === "stations" && segments[4] === "hardware-discovery" && segments.length === 5) {
-      auth.requireRole(user, ["admin"]);
+      auth.requireRole(user, ["admin", "operator"]);
+      requireJobStationAccess(user, { stationId: segments[3] });
       const body = await readJson(request);
       const job = await service.createHardwareDiscovery({ ...body, stationId: segments[3] }, user.username, user.displayName);
       sendJson(response, 202, { data: job });
@@ -591,8 +658,24 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
       return true;
     }
 
+    if (request.method === "GET" && resource === "fluxvla" && segments[3] === "profiles" && segments.length === 4) {
+      invariant(service.fluxvlaServing, 503, "SERVING_UNAVAILABLE", "推理服务未配置");
+      sendJson(response, 200, { data: await service.fluxvlaServing.profiles(url.searchParams.get("profile"), service.listModelAssets({})) });
+      return true;
+    }
+
     if (request.method === "GET" && resource === "models" && segments.length === 3) {
-      sendJson(response, 200, { data: service.listModelAssets(queryFilters(url, ["status", "strategy"])) });
+      const models = service.listModelAssets(queryFilters(url, ["status", "strategy"]));
+      if (url.searchParams.get("deploymentDefaults") === "1" && service.fluxvlaServing) {
+        for (const model of models) {
+          if (model.status === "ready" && (model.executor === "fluxvla" || model.lineage?.framework === "fluxvla")) {
+            model.servingDefaults = { serveMode: service.fluxvlaServing.defaultServeMode, endpoint: service.fluxvlaServing.tcpEndpoint };
+            model.deploymentProfile = await service.fluxvlaServing.getDeploymentProfile?.(model) ?? null;
+            model.deploymentDefaults = await service.fluxvlaServing.getDeploymentDefaults(model);
+          }
+        }
+      }
+      sendJson(response, 200, { data: models });
       return true;
     }
 
@@ -681,6 +764,32 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
         await sendFile(request, response, artifactPath);
         return true;
       }
+    }
+
+    if (request.method === "GET" && segments.length === 5 && segments[4] === "logs" && ["model-services", "jobs"].includes(resource)) {
+      auth.requireRole(user, ["admin", "operator"]);
+      invariant(service.fluxvlaServing, 503, "SERVING_UNAVAILABLE", "推理服务未配置");
+      const id = segments[3];
+      if (resource === "jobs") {
+        const job = service.getJob(id);
+        requireJobStationAccess(user, job);
+        invariant(job.kind === "model.deployment", 400, "INVALID_JOB_KIND", "仅支持部署任务日志");
+        streamLogTail(response, service.fluxvlaServing.liveLogs, `job:${id}`, () => service.deploymentLogs(id));
+      } else {
+        streamLogTail(response, service.fluxvlaServing.liveLogs, `serve:${id}`, () => service.modelServiceLogs(id));
+      }
+      return true;
+    }
+
+    if (request.method === "POST" && resource === "model-services" && segments.length === 4 && ["start", "status", "stop"].includes(segments[3])) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const input = await readJson(request);
+      if (segments[3] === "start" && input?.fluxvlaSpec?.profile) {
+        invariant(user.currentStationId && input.stationId === user.currentStationId, 403, "STATION_BINDING_MISMATCH", "覆盖部署 Profile 需绑定目标工位");
+      }
+      const result = await service.modelService(input, { background: true, start: segments[3] === "start", stop: segments[3] === "stop" });
+      sendJson(response, result.state === "loading" ? 202 : 200, { data: result });
+      return true;
     }
 
     if (request.method === "GET" && resource === "deployments" && segments.length === 3) {
@@ -778,6 +887,11 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
         sendJson(response, 202, { data: job });
         return true;
       }
+    }
+
+    if (request.method === "GET" && resource === "jobs" && segments[4] === "events" && segments.length === 5) {
+      sendJson(response, 200, { data: service.listJobEvents(segments[3]).slice(-100) });
+      return true;
     }
 
     if (request.method === "GET" && resource === "jobs" && segments.length === 4) {

@@ -12,6 +12,9 @@ EnvironmentFile=-/etc/htstation/htstation.env
 ExecStart=/usr/bin/node /opt/htstation/apps/api/src/server.mjs
 Restart=on-failure
 RestartSec=5s
+TimeoutStopSec=90
+# For a managed GPU node, enable these device groups in a systemd drop-in.
+# SupplementaryGroups=video render
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true

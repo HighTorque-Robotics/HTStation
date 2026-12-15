@@ -25,35 +25,42 @@ const request = async (path, options = {}) => {
 
 const json = (method, body) => ({ method, body: JSON.stringify(body) });
 
-const localAgentRequest = async (path, options = {}, { timeoutMs = 1200 } = {}) => {
-  const controller = new AbortController();
-  const timeout = globalThis.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(`http://127.0.0.1:4174${path}`, {
-      ...options,
-      mode: "cors",
-      cache: "no-store",
-      headers: { Accept: "application/json", "Content-Type": "application/json", ...(options.headers || {}) },
-      signal: controller.signal,
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload?.error?.message || `本机 Agent 返回 HTTP ${response.status}`);
-    return payload.data;
-  } finally {
-    globalThis.clearTimeout(timeout);
+const localAgentRequest = async (path, options = {}, { timeoutMs = 1200, proxy = false } = {}) => {
+  const pageHost = globalThis.location?.hostname || "";
+  const isLoopbackPage = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(pageHost);
+  if (proxy && pageHost && !isLoopbackPage) {
+    try {
+      return await request(`/local-agent${path}`, options);
+    } catch (proxyError) {
+      // 若服务端未开启同机 Agent，再尝试回退浏览器本机回环端口。
+      void proxyError;
+    }
   }
+  const hosts = pageHost === "localhost" ? ["localhost", "127.0.0.1"] : ["127.0.0.1"];
+  let lastError;
+  for (const host of hosts) {
+    try {
+      const response = await fetch(`http://${host}:4174${path}`, {
+        ...options,
+        mode: "cors",
+        cache: "no-store",
+        headers: { Accept: "application/json", ...(options.body !== undefined && { "Content-Type": "application/json" }), ...options.headers },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new ApiError(response.status, payload);
+      return payload.data;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (proxy) return request(`/local-agent${path}`, options);
+  throw lastError;
 };
 
-const getLocalAgentStatus = () => localAgentRequest("/status", { method: "GET" });
-const bindLocalAgentSession = (challenge) => localAgentRequest("/bind-session", {
-  method: "POST",
-  body: JSON.stringify({ challenge }),
-});
-
-const enrollLocalAgentSession = (challenge) => localAgentRequest("/enroll-session", {
-  method: "POST",
-  body: JSON.stringify({ challenge }),
-}, { timeoutMs: 15000 });
+const getLocalAgentStatus = () => localAgentRequest("/status", {}, { proxy: true });
+const bindLocalAgentSession = (challenge) => localAgentRequest("/bind-session", json("POST", { challenge }), { proxy: true });
+const enrollLocalAgentSession = (challenge) => localAgentRequest("/enroll-session", json("POST", { challenge }), { timeoutMs: 15000, proxy: true });
 
 const browseLocalDirectory = async (path = "") => {
   const query = path ? `?path=${encodeURIComponent(path)}` : "";
@@ -110,6 +117,7 @@ export const api = {
   scanHardware: (stationId, body = {}) => request(`/stations/${encodeURIComponent(stationId)}/hardware-discovery`, json("POST", body)),
   getCatalog: () => request("/catalog/robotwin"),
   getLerobotPolicies: () => request("/policies/lerobot"),
+  getFluxvlaProfiles: (params = {}) => request("/fluxvla/profiles?" + new URLSearchParams(params)),
   getModels: (params = {}) => {
     const query = new URLSearchParams(params).toString();
     return request(`/models${query ? `?${query}` : ""}`);
@@ -139,10 +147,13 @@ export const api = {
     const query = new URLSearchParams(params).toString();
     return request(`/deployments${query ? `?${query}` : ""}`);
   },
+  modelService: (action, body) => request(`/model-services/${action}`, json("POST", body)),
   createDeployment: (body) => request("/deployments", json("POST", body)),
   updateCatalog: (body) => request("/catalog/robotwin", json("PUT", body)),
   getJobs: () => request("/jobs"),
-  getJob: (jobId) => request(`/jobs/${encodeURIComponent(jobId)}`),
+  logStream: (resource, id) => new EventSource(`/api/v1/${resource}/${encodeURIComponent(id)}/logs`),
+  getJobEvents: (id) => request(`/jobs/${encodeURIComponent(id)}/events`),
+  getJob: (jobId, options) => request(`/jobs/${encodeURIComponent(jobId)}`, options),
   getDatasets: (params = {}) => {
     const query = new URLSearchParams(params).toString();
     return request(`/datasets${query ? `?${query}` : ""}`);
@@ -188,7 +199,7 @@ export const api = {
   completeUpload: (uploadId, { signal } = {}) => request(`/uploads/${encodeURIComponent(uploadId)}/complete`, { method: "POST", signal }),
   createCollection: (body) => request("/jobs", json("POST", { kind: "robotwin.collection", ...body })),
   createLerobotCollection: (body) => request("/jobs", json("POST", { kind: "lerobot.collection", ...body })),
-  controlLerobotJob: (jobId, command) => request(`/jobs/${encodeURIComponent(jobId)}/control`, json("POST", { command })),
+  controlLerobotJob: (jobId, command, extra = {}) => request(`/jobs/${encodeURIComponent(jobId)}/control`, json("POST", { command, ...extra })),
   stopJob: (jobId) => request(`/jobs/${encodeURIComponent(jobId)}/stop`, { method: "POST" }),
   createReplay: (body) => request("/replays", json("POST", body)),
   stopReplay: (jobId) => request(`/replays/${encodeURIComponent(jobId)}/stop`, { method: "POST" }),

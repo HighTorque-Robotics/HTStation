@@ -7,6 +7,8 @@
 
 # Dependencies
 node_modules/
+__pycache__/
+*.pyc
 
 # Environment and secrets
 .env
@@ -25,4 +27,5 @@ apps/launcher/.qtcreator/
 apps/station-launcher/build/
 apps/station-launcher/.qtcreator/
 
-docs/
+/docs/*
+!/docs/api.md

@@ -21,6 +21,7 @@ import {
   trajectorySourceLabel,
 } from "../ui-helpers.js";
 import { renderStationHealth } from "./fleet.js";
+import { openPreviewSocket } from "../preview-socket.js";
 
 let captureSocket = null;
 let captureViewer = null;
@@ -200,17 +201,17 @@ export const startCaptureRuntime = async () => {
     });
   }
   if (["completed", "cancelled", "failed"].includes(job?.status)) return;
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  captureSocket = new WebSocket(`${protocol}//127.0.0.1:4174/preview?jobId=${encodeURIComponent(jobId)}`);
-  captureSocket.addEventListener("open", () => {
-    const status = document.querySelector("[data-preview-status]");
-    if (status) status.textContent = "已连接，等待画面";
-  });
-  captureSocket.addEventListener("message", (event) => {
-    try { applyCapturePreview(JSON.parse(event.data)); } catch { /* 忽略损坏的单帧。 */ }
-  });
-  captureSocket.addEventListener("close", () => {
-    const status = document.querySelector("[data-preview-status]");
-    if (status) status.textContent = "预览暂不可用";
+  captureSocket = openPreviewSocket(jobId, {
+    onOpen() {
+      const status = document.querySelector("[data-preview-status]");
+      if (status) status.textContent = "已连接，等待画面";
+    },
+    onMessage(event) {
+      try { applyCapturePreview(JSON.parse(event.data)); } catch { /* 忽略损坏的单帧。 */ }
+    },
+    onClose() {
+      const status = document.querySelector("[data-preview-status]");
+      if (status) status.textContent = "预览暂不可用";
+    },
   });
 };

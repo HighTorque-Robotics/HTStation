@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { normalizeCameraRoleDefaults } from "../../../packages/contracts/src/index.mjs";
 import { invariant } from "./errors.mjs";
 
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
@@ -348,6 +349,7 @@ export class AuthService {
     gpu = null,
     gpuCount = 0,
     capabilities = [],
+    cameraRoleDefaults,
   } = {}) {
     invariant(typeof challenge === "string" && challenge.trim(), 400, "STATION_BINDING_CHALLENGE_REQUIRED", "工位绑定挑战缺失");
     invariant(typeof hardwareFingerprint === "string" && /^[a-f0-9]{64}$/i.test(hardwareFingerprint), 400, "HARDWARE_FINGERPRINT_REQUIRED", "Agent 未提供有效的硬件指纹");
@@ -404,6 +406,7 @@ export class AuthService {
         station.availability = "offline";
         station.lastSeenAt = null;
       }
+      if (cameraRoleDefaults) station.cameraRoleDefaults = normalizeCameraRoleDefaults(cameraRoleDefaults);
       session.stationId = station.id;
       audit(draft, matched ? "station.auto_matched" : "station.auto_registered", binding.userId, station.id);
       const { agentTokenHash, hardwareFingerprintHash: ignoredFingerprint, ...safeStation } = station;

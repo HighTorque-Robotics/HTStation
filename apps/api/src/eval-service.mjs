@@ -38,14 +38,23 @@ export class EvalService {
     } catch (error) {
       invariant(false, 400, "INVALID_CONTRACT", error.message);
     }
-    const model = (this.store.snapshot().modelAssets || []).find((item) => item.id === normalized.modelId);
+    const snapshot = this.store.snapshot();
+    const model = (snapshot.modelAssets || []).find((item) => item.id === normalized.modelId);
     invariant(model, 404, "MODEL_NOT_FOUND", `模型 ${normalized.modelId} 不存在`);
+    const deploymentJobId = normalized.parameters.deploymentJobId;
+    const effectiveConfig = deploymentJobId && snapshot.jobs?.find((job) => job.id === deploymentJobId)?.spec?.effectiveConfig;
+    if (effectiveConfig) {
+      normalized.parameters.profilePath ??= effectiveConfig.profilePath;
+      normalized.parameters.profileSha256 ??= effectiveConfig.profileSha256;
+    }
     const id = createId();
     const createdAt = isoNow();
     const totalRollouts = normalized.rollouts.length;
     const successCount = normalized.rollouts.filter((item) => item.success).length;
     const zeroInterventionCount = normalized.rollouts.filter((item) => item.zeroInterventionSuccess).length;
-    await this.reports.writeJson(REPORT_STORAGE_DIRS.eval, id, "report.json", { id, createdAt, createdBy: actorId, ...normalized });
+    await this.reports.writeJson(REPORT_STORAGE_DIRS.eval, id, "report.json", {
+      id, createdAt, createdBy: actorId, ...normalized, ...(effectiveConfig && { effectiveConfig }),
+    });
     const record = {
       id,
       schemaVersion: normalized.schemaVersion,

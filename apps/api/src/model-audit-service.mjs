@@ -3,6 +3,7 @@ import {
   REPORT_STORAGE_DIRS,
   normalizeModelAuditReport,
   normalizeModelLineage,
+  normalizeFluxvlaSpec,
 } from "../../../packages/contracts/src/index.mjs";
 import { invariant } from "./errors.mjs";
 import { ReportStorage } from "./report-storage.mjs";
@@ -25,7 +26,22 @@ export class ModelAuditService {
     const createdAt = isoNow();
     const id = createId("MDL");
     const lineage = normalizeModelLineage(input.lineage || input);
+    const executor = input.executor === "fluxvla" || lineage.framework === "fluxvla" ? "fluxvla" : "lerobot-rollout-v0.6.1";
+    let fluxvlaSpec;
+    if (executor === "fluxvla") {
+      try {
+        fluxvlaSpec = normalizeFluxvlaSpec(input.fluxvlaSpec, lineage);
+      } catch (error) {
+        invariant(false, 400, "INVALID_FLUXVLA_SPEC", error.message);
+      }
+    }
+    if (fluxvlaSpec) {
+      lineage.framework = "fluxvla";
+      lineage.normStatsPath ||= fluxvlaSpec.statistics || null;
+    }
     const asset = {
+      executor,
+      ...(fluxvlaSpec && { fluxvlaSpec }),
       id,
       name: input.name.trim(),
       version: nonEmptyString(input.version) ? input.version.trim() : "v1",

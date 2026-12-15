@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-const CHECKPOINT_FILE_RE = /^(config\.json|norm_stats\.json|dataset_statistics\.json|model\.safetensors|params|SHA256SUMS|.*\.(safetensors|pt|pth|ckpt|onnx))$/i;
+const CHECKPOINT_FILE_RE = /^(config\.(?:py|json)|norm_stats\.json|dataset_statistics\.json|model\.safetensors(?:\.index\.json)?|params|SHA256SUMS|.*\.(safetensors|pt|pth|ckpt|onnx))$/i;
 
 const parseStepFromSegment = (segment) => {
   const value = String(segment || "").trim();
@@ -43,6 +43,17 @@ export const inspectCheckpointDirectory = async (dirPath) => {
       // 忽略非标准 config.json
     }
   }
+  const nearby = async (...names) => {
+    for (const dir of [resolved, dirname(resolved)]) {
+      for (const name of names) {
+        const candidate = join(dir, name);
+        if ((await stat(candidate).catch(() => null))?.isFile()) return candidate;
+      }
+    }
+    return null;
+  };
+  const modelConfig = markers.length ? await nearby("config.py") : null;
+  if (modelConfig || fileNames.includes("dataset_statistics.json")) suggestedFramework = "fluxvla";
   if (!suggestedFramework) {
     if (fileNames.includes("norm_stats.json") || dirNames.includes("params")) {
       suggestedFramework = /openpi/i.test(resolved) ? "openpi" : "fluxvla";
@@ -64,6 +75,11 @@ export const inspectCheckpointDirectory = async (dirPath) => {
     markers: markers.slice(0, 12),
     policyType,
     suggestedFramework,
+    ...(suggestedFramework === "fluxvla" && {
+      suggestedCheckpointPath: fileNames.includes("model.safetensors") && !fileNames.includes("model.safetensors.index.json")
+        ? join(resolved, "model.safetensors") : resolved,
+      suggestedFluxvlaSpec: { modelConfig, normStatsPath: await nearby("dataset_statistics.json", "norm_stats.json") },
+    }),
     suggestedStep,
     suggestedName,
   };

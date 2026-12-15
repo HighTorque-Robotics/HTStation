@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { access, mkdir, rename } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
-import { normalizeStationRoles } from "../../../packages/contracts/src/index.mjs";
+import { buildFluxvlaServeArgs, FLUXVLA_INFERENCE_MODES, FLUXVLA_RTC_METHODS, FLUXVLA_SERVE_MODES, fluxvlaProfile, normalizeCameraRoleDefaults, normalizeFluxvlaConfigOverrides, normalizeFluxvlaServeMode, normalizeFluxvlaSpec, normalizeStationRoles } from "../../../packages/contracts/src/index.mjs";
+import { isYamlProfilePath } from "../../../packages/fluxvla/profile-path.mjs";
 import { invariant } from "./errors.mjs";
 import { createAgentToken, hashAgentToken } from "./auth-service.mjs";
 import { getPolicy, listPolicies } from "./policy-catalog.mjs";
@@ -9,7 +10,7 @@ import { getPolicy, listPolicies } from "./policy-catalog.mjs";
 export const activeJobStatuses = new Set(["queued", "preparing", "running", "uploading", "stopping"]);
 const stoppableJobStatuses = new Set(["queued", "preparing", "running", "stopping"]);
 const lerobotPhases = new Set(["connecting", "ready", "recording", "saving", "resetting", "finalizing"]);
-const lerobotControlCommands = new Set(["start_episode", "end_episode", "rerecord_episode", "stop_recording", "stop_deployment"]);
+const lerobotControlCommands = new Set(["start_episode", "end_episode", "rerecord_episode", "stop_recording", "stop_deployment", "update_task", "emergency_hold"]);
 
 const allowedTransitions = {
   queued: new Set(["preparing", "running", "stopping", "cancelled", "failed"]),
@@ -88,19 +89,20 @@ const normalizeRobotwinOverrides = (value) => {
   validateOverrideValue(overrides);
   return structuredClone(overrides);
 };
-const normalizeCameraMapping = (value) => {
+const normalizeCameraMapping = (value, fluxvla = false) => {
   if (value === undefined || value === null) return {};
   invariant(isPlainObject(value), 400, "INVALID_CAMERA_MAPPING", "相机映射必须是 JSON 对象");
-  const allowedRoles = new Set(["left_wrist", "right_wrist", "wrist", "top", "side"]);
+  const allowedRoles = new Set(["left_wrist", "right_wrist", "wrist", "top", "head", "side"]);
   const entries = Object.entries(value);
   invariant(entries.length <= 8, 400, "INVALID_CAMERA_MAPPING", "相机数量不能超过 8 个");
   const result = {};
   for (const [role, serial] of entries) {
     invariant(allowedRoles.has(role), 400, "INVALID_CAMERA_MAPPING", `不支持的相机视角：${role}`);
+    if (fluxvla && (serial === "" || serial === null)) continue;
     invariant(nonEmptyString(serial) && serial.trim().length <= 128, 400, "INVALID_CAMERA_MAPPING", `相机 ${role} 缺少有效序列号`);
     result[role] = serial.trim();
   }
-  invariant(new Set(Object.values(result)).size === Object.values(result).length, 400, "INVALID_CAMERA_MAPPING", "同一相机不能分配给多个视角");
+  invariant(fluxvla || new Set(Object.values(result)).size === Object.values(result).length, 400, "INVALID_CAMERA_MAPPING", "同一相机不能分配给多个视角");
   return result;
 };
 const requesterName = (draft, requestedBy, requestedByName) => (
@@ -147,7 +149,7 @@ const decorateDataset = (dataset, jobsById, datasetsById) => {
 };
 
 const publicStation = (station, { includeHardware = false } = {}) => {
-  const { agentTokenHash, hardwareFingerprintHash, hardwareSnapshot, hardwareSummary, ...safeStation } = station;
+  const { agentTokenHash, hardwareFingerprintHash, hardwareSnapshot, hardwareSummary, modelService, ...safeStation } = station;
   if (includeHardware) {
     safeStation.hardwareSummary = hardwareSummary || null;
     safeStation.hardwareDevices = (hardwareSnapshot?.devices || []).map((device) => ({
@@ -160,7 +162,11 @@ const publicStation = (station, { includeHardware = false } = {}) => {
       connected: device.connected === true,
       ready: device.ready === true,
       frameVerified: device.frameVerified === true,
+      motorCount: Number.isInteger(device.motorCount) ? device.motorCount : null,
+      ...(device.error ? { error: device.error } : {}),
     }));
+    safeStation.hardwareErrors = Array.isArray(hardwareSnapshot?.errors)
+      ? hardwareSnapshot.errors.map(({ code, message }) => ({ code, message })) : [];
   }
   return safeStation;
 };
@@ -184,6 +190,10 @@ const validateHardwareReport = (hardware) => {
       ready: device.ready,
       motorCount: Number.isInteger(device.motorCount) ? device.motorCount : null,
       frameVerified: typeof device.frameVerified === "boolean" ? device.frameVerified : null,
+      error: isPlainObject(device.error) ? {
+        code: nonEmptyString(device.error.code) ? device.error.code.trim().slice(0, 128) : "DEVICE_ERROR",
+        message: nonEmptyString(device.error.message) ? device.error.message.trim().slice(0, 512) : "设备状态异常",
+      } : null,
       jointNames: Array.isArray(device.jointNames) ? device.jointNames.filter(nonEmptyString).slice(0, 32) : [],
     };
   });
@@ -255,13 +265,86 @@ const setJobStatus = (job, status) => {
   if (["completed", "cancelled", "failed"].includes(status)) job.endedAt = job.updatedAt;
 };
 
+const policyFields = { model: "modelClass", model_config: "modelConfig", statistics: "statistics", tokenizer_root: "tokenizerRoot",
+  kernel_backend: "kernelBackend", moe_backend: "moeBackend" };
+
+const mergeFluxvlaDeployment = (model, overrides) => {
+  invariant(isPlainObject(overrides), 400, "INVALID_FLUXVLA_SPEC", "推理规格必须是 JSON 对象");
+  const profile = typeof overrides.profile === "string" ? overrides.profile.trim() : overrides.profile;
+  const registered = fluxvlaProfile(model.fluxvlaSpec || {});
+  const switched = profile && profile !== registered;
+  const fx = switched ? normalizeFluxvlaSpec() : normalizeFluxvlaSpec(model.fluxvlaSpec, model.lineage);
+  if (overrides.profile) fx.profile = profile;
+  invariant(fx.profile === null || isYamlProfilePath(fx.profile),
+    422, "MODEL_PATH_UNSAFE", "部署 Profile 路径必须指向 .yaml 或 .yml 文件");
+  for (const [key, choices, fallback] of [
+    ["inferenceMode", FLUXVLA_INFERENCE_MODES, fx.defaultInferenceMode],
+    ["rtcMethod", FLUXVLA_RTC_METHODS, fx.defaultRtcMethod],
+    ["mode", ["rollout", "dagger"], fx.mode],
+  ]) {
+    const value = overrides[key] ?? fallback;
+    invariant(value === null || choices.includes(value), 400, "INVALID_FLUXVLA_SPEC", `无效的 ${key}`);
+    fx[key] = value;
+  }
+  fx.rtcUseVjp = fx.defaultRtcUseVjp;
+  for (const key of ["rtcUseVjp", "returnToZeroOnExit", "multiTurn", "dryRun"]) {
+    if (overrides[key] === undefined || (key === "rtcUseVjp" && overrides[key] === null)) continue;
+    invariant(typeof overrides[key] === "boolean", 400, "INVALID_FLUXVLA_SPEC", `${key} 必须为布尔值`);
+    fx[key] = overrides[key];
+  }
+  fx.cockpitSession = overrides.cockpitSession === true;
+  if (overrides.configOverrides !== undefined) {
+    let config;
+    try {
+      config = normalizeFluxvlaConfigOverrides(overrides.configOverrides);
+    } catch (error) {
+      invariant(false, 400, "INVALID_FLUXVLA_SPEC", error.message);
+    }
+    if (Object.keys(config).length) fx.configOverrides = config;
+    else delete fx.configOverrides;
+    fx.returnToZeroOnExit = config["robot.return_to_zero_on_exit"] ?? fx.returnToZeroOnExit;
+    invariant(fx.mode !== "dagger" || fx.dryRun || !config["robot.control_hz"] || config["robot.control_hz"] === 30,
+      400, "INVALID_FPS", "DAgger 使用 30 Hz");
+  }
+  return fx;
+};
+
+const captureEffectiveConfig = (spec, profile, capturedAt) => {
+  const { fluxvlaSpec: fx, serveMode, policyEndpoint, device, checkpointPath, resolvedCameras, fps, duration, task } = spec;
+  const configOverrides = { ...fx.configOverrides };
+  const sections = structuredClone(profile?.sections || null);
+  if (sections) {
+    const values = {
+      "policy.checkpoint": checkpointPath, "policy.endpoint": policyEndpoint,
+      "session.instruction": task, "session.max_steps": Math.max(1, Math.round(duration * fps)),
+      "robot.control_hz": fps, "robot.return_to_zero_on_exit": fx.returnToZeroOnExit,
+      "cameras.head_serial": resolvedCameras.head, "cameras.wrist_serial": resolvedCameras.wrist,
+      "trajectory.inference_mode": fx.inferenceMode, "trajectory.rtc_method": fx.rtcMethod,
+      "trajectory.rtc_use_vjp": fx.rtcUseVjp, "dagger.enabled": fx.mode === "dagger" && !fx.dryRun,
+      ...(fx.dryRun && { "robot.simulated": true, "cameras.simulated": true }),
+    };
+    for (const [field, key] of Object.entries(policyFields)) if (fx[key]) values[`policy.${field}`] = fx[key];
+    for (const [key, value] of Object.entries({ ...values, ...configOverrides })) {
+      if (value == null && !Object.hasOwn(configOverrides, key)) continue;
+      const [group, field] = key.split(".");
+      (sections[group] ??= {})[field] = value;
+    }
+  }
+  return {
+    capturedAt, profilePath: profile?.relativePath || fluxvlaProfile(fx), profileSha256: profile?.sha256 || null,
+    serveMode, policyEndpoint, device, checkpointPath, resolvedCameras: { ...resolvedCameras }, configOverrides, sections,
+  };
+};
+
 export class JobService {
-  constructor({ store, adapter, catalog, systemInfo, storage = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData") }) {
+  constructor({ store, adapter, catalog, systemInfo, storage = null, fluxvlaServing = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData") }) {
     this.store = store;
     this.adapter = adapter;
     this.catalog = catalog;
     this.systemInfo = systemInfo;
     this.storage = storage;
+    this.fluxvlaServing = fluxvlaServing;
+    this.warmingStations = new Set();
     this.estimatedEpisodeBytes = Number.isSafeInteger(Number(estimatedEpisodeBytes)) ? Number(estimatedEpisodeBytes) : 0;
     this.executionMode = executionMode;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
@@ -395,6 +478,7 @@ export class JobService {
         gpuCount: Number.isInteger(input.gpuCount) ? input.gpuCount : 0,
         load: null,
         capabilities,
+        ...(input.cameraRoleDefaults && { cameraRoleDefaults: normalizeCameraRoleDefaults(input.cameraRoleDefaults) }),
         roles: normalizeStationRoles(input.roles, capabilities),
         agentTokenHash: hashAgentToken(token),
         agentTokenHint: `...${token.slice(-6)}`,
@@ -449,7 +533,7 @@ export class JobService {
 
   async heartbeat(stationId, payload, agentToken = null) {
     invariant(isPlainObject(payload), 400, "INVALID_BODY", "心跳请求必须是 JSON 对象");
-    return this.store.transaction((draft) => {
+    const result = await this.store.transaction((draft) => {
       const station = draft.stations.find((item) => item.id === stationId);
       invariant(station, 404, "STATION_NOT_FOUND", `工位 ${stationId} 不存在`);
       invariant(!station.deletedAt, 404, "STATION_NOT_FOUND", `工位 ${stationId} 不存在`);
@@ -461,6 +545,7 @@ export class JobService {
       if (Array.isArray(payload.capabilities)) {
         station.capabilities = payload.capabilities.filter(nonEmptyString);
       }
+      if (payload.cameraRoleDefaults) station.cameraRoleDefaults = normalizeCameraRoleDefaults(payload.cameraRoleDefaults);
       if (Array.isArray(payload.roles)) {
         station.roles = normalizeStationRoles(payload.roles, station.capabilities);
       } else if (!Array.isArray(station.roles) || !station.roles.length) {
@@ -505,8 +590,26 @@ export class JobService {
       }
       station.availability = "online";
       station.lastSeenAt = isoNow();
-      return publicStation(station);
+      const service = station.modelService;
+      if (service && service.id === payload.modelService?.id) {
+        const report = payload.modelService;
+        const ready = report.state === "ready" && typeof report.endpoint === "string" && /^ipc:\/\/\/[^\x00-\x1f]+$/.test(report.endpoint);
+        service.logs = Array.isArray(report.logs) ? report.logs.slice(-30).map((line) => String(line).slice(-2000)) : [];
+        service.managed = report.managed !== false;
+        service.startedAt = report.startedAt || null;
+        service.state = ["stopping", "stopped"].includes(report.state) ? report.state : ready ? "ready" : report.state === "loading" ? "loading" : "failed";
+        service.endpoint = ready ? report.endpoint : null;
+        service.modelClass = ready ? report.modelClass : null;
+        service.message = typeof report.message === "string" ? report.message.slice(-1200) : null;
+        delete service.request;
+      } else if (service && !service.request) {
+        delete station.modelService;
+      }
+      return { ...publicStation(station), ...(station.modelService?.request && { modelServiceRequest: station.modelService.request }) };
+
     });
+    if (payload.modelService?.id) this.fluxvlaServing?.liveLogs?.emit(`serve:${payload.modelService.id}`);
+    return result;
   }
 
   async updateStationHardware(stationId, payload, agentToken = null) {
@@ -532,6 +635,9 @@ export class JobService {
 
   listModelAssets(filters = {}) {
     let assets = (this.store.snapshot().modelAssets || []).map((asset) => structuredClone(asset));
+    for (const asset of assets) {
+      if (asset.fluxvlaSpec) asset.fluxvlaSpec = normalizeFluxvlaSpec(asset.fluxvlaSpec, asset.lineage);
+    }
     if (filters.status) assets = assets.filter((asset) => asset.status === filters.status);
     if (filters.strategy) assets = assets.filter((asset) => asset.strategy === filters.strategy);
     assets.sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")));
@@ -836,15 +942,42 @@ export class JobService {
       invariant(job, 404, "JOB_NOT_FOUND", `任务 ${jobId} 不存在`);
       invariant(["lerobot.collection", "model.deployment"].includes(job.kind), 409, "INVALID_JOB_KIND", "该任务不是可控制的 LeRobot 任务");
       invariant(["preparing", "running"].includes(job.status), 409, "JOB_NOT_ACTIVE", "LeRobot 任务当前不可控制");
-      if (job.kind === "model.deployment") {
+      const cockpit = job.kind === "model.deployment" && job.spec?.executor === "fluxvla" && job.spec.fluxvlaSpec?.cockpitSession === true;
+      if (cockpit) {
+        const phases = { start_episode: ["standby"], end_episode: ["running", "homing", "standby"],
+          emergency_hold: ["running", "homing", "standby"] };
+        if (Object.hasOwn(phases, input.command)) {
+          invariant(phases[input.command].includes(job.runtime?.phase), 409, "INVALID_DEPLOYMENT_PHASE", "当前阶段不能执行此操作");
+        } else invariant(["update_task", "stop_deployment"].includes(input.command), 400, "INVALID_DEPLOYMENT_CONTROL", "不支持的会话命令");
+        if (input.command === "start_episode") {
+          invariant(input.maxSteps === undefined || Number.isSafeInteger(input.maxSteps) && input.maxSteps >= 1 && input.maxSteps <= 108000,
+            400, "INVALID_MAX_STEPS", "每轮步数必须在 1 到 108000 之间");
+          for (const k of ["returnToZeroOnExit", "openGripperOnStart"]) {
+            invariant(input[k] === undefined || typeof input[k] === "boolean", 400, "INVALID_DEPLOYMENT_CONTROL", "回合选项必须为布尔值");
+          }
+        }
+      } else if (input.command === "update_task") {
+        invariant(job.kind === "model.deployment" && job.spec?.executor === "fluxvla" && job.spec.fluxvlaSpec?.multiTurn,
+          400, "INVALID_DEPLOYMENT_CONTROL", "更新指令需要多轮 FluxVLA 部署");
+        invariant(job.spec.fluxvlaSpec.mode !== "dagger" || job.spec.fluxvlaSpec.dryRun, 400, "INVALID_DEPLOYMENT_CONTROL", "DAgger 输入用于回合标注");
+      } else if (job.kind === "model.deployment" || input.command === "emergency_hold") {
         invariant(input.command === "stop_deployment", 400, "INVALID_DEPLOYMENT_CONTROL", "模型部署只支持停止命令");
       }
-      invariant(!job.runtime?.pendingControl, 409, "LEROBOT_CONTROL_PENDING", "上一条控制命令仍在处理中");
+      if (input.command === "update_task" || (cockpit && input.command === "start_episode" && input.task !== undefined)) {
+        invariant(nonEmptyString(input.task) && input.task.length <= 512 && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(input.task)
+          && (cockpit || !["q", "quit"].includes(input.task.trim().toLowerCase())), 400, "INVALID_TASK", "请输入单行任务指令（最多 512 字符）");
+      }
+      invariant(!job.runtime?.pendingControl || cockpit && ["emergency_hold", "stop_deployment"].includes(input.command),
+        409, "LEROBOT_CONTROL_PENDING", "上一条控制命令仍在处理中");
       const phase = job.runtime?.phase;
       if (job.kind === "lerobot.collection" && input.command === "start_episode") invariant(phase === "ready", 409, "LEROBOT_NOT_READY", "当前不能开始 Episode");
       if (job.kind === "lerobot.collection" && ["end_episode", "rerecord_episode"].includes(input.command)) invariant(phase === "recording", 409, "LEROBOT_NOT_RECORDING", "当前没有正在录制的 Episode");
       const sequence = Number(job.controls?.at(-1)?.sequence || 0) + 1;
       const control = { sequence, command: input.command, requestedBy, createdAt: isoNow() };
+      if (cockpit && input.command === "start_episode") {
+        for (const k of ["task", "maxSteps", "returnToZeroOnExit", "openGripperOnStart"]) if (input[k] !== undefined) control[k] = input[k];
+      }
+      if (input.command === "update_task") control.task = input.task.trim();
       job.controls ||= [];
       job.controls.push(control);
       if (job.controls.length > 100) job.controls.splice(0, job.controls.length - 100);
@@ -1013,6 +1146,101 @@ export class JobService {
     return { ...job, preflight };
   }
 
+  async #servingSpec(model, input) {
+    const overrides = input.fluxvlaSpec || {};
+    const fx = mergeFluxvlaDeployment(model, overrides);
+    const profile = await this.fluxvlaServing?.getDeploymentProfile?.({ fluxvlaSpec: fx });
+    // Legacy registrations can supply runner defaults for a station-only YAML.
+    if (!profile && fx.profile && !model.fluxvlaSpec?.profile) {
+      const legacy = normalizeFluxvlaSpec(model.fluxvlaSpec);
+      fx.inferenceMode ??= legacy.defaultInferenceMode;
+      fx.rtcMethod ??= legacy.defaultRtcMethod;
+      fx.rtcUseVjp ??= legacy.defaultRtcUseVjp;
+      fx.multiTurn = overrides.multiTurn ?? legacy.multiTurn;
+    }
+    // Never turn a YAML value into a registration-derived --set argument.
+    for (const [field, key] of Object.entries(policyFields)) {
+      if (profile?.explicitPolicyKeys?.includes(field)) fx[key] = null;
+      if (nonEmptyString(overrides[key])) fx[key] = overrides[key].trim();
+    }
+    const dtype = fx.configOverrides?.["policy.param_dtype"];
+    const modelClass = fx.modelClass || profile?.sections?.policy?.model;
+    invariant(!dtype || !(modelClass?.startsWith("PI05") && dtype === "bf16" || modelClass === "LingBotVLAV2" && dtype === "checkpoint"),
+      400, "INVALID_FLUXVLA_SPEC", "精度与模型类型不兼容");
+    const yamlMode = !fx.profile && (fx.endpoint || fx.serveMode) ? null
+      : profile?.tcpEndpoint ? "remote_tcp" : profile?.yamlEndpoint?.startsWith("ipc://") ? "local_ipc" : null;
+    if (yamlMode) fx.endpoint = profile.tcpEndpoint || null;
+    const endpoint = input.endpoint ?? overrides.endpoint;
+    if (endpoint !== undefined) {
+      invariant(typeof endpoint === "string", 422, "INVALID_TCP_ENDPOINT", "推理地址必须为 TCP 地址");
+      fx.endpoint = endpoint.trim() || null;
+    }
+    const serveMode = normalizeFluxvlaServeMode(input.serveMode || overrides.serveMode || (endpoint && "remote_tcp") || yamlMode || fx.serveMode || (fx.endpoint && "remote_tcp")
+      || this.fluxvlaServing?.defaultServeMode || "local_ipc");
+    fx.serveMode = serveMode;
+    invariant(FLUXVLA_SERVE_MODES.includes(serveMode), 400, "INVALID_SERVE_MODE", "不支持的推理拓扑");
+    const device = nonEmptyString(input.device) && input.device.trim().toLowerCase() !== "auto" ? input.device.trim() : null;
+    const spec = { checkpointPath: model.checkpointPath, fluxvlaSpec: fx, device, normStatsPath: fx.statistics };
+    const key = JSON.stringify([model.id, device, buildFluxvlaServeArgs(spec)]);
+    const selected = { ...model, fluxvlaSpec: fx, lineage: { ...model.lineage, normStatsPath: fx.statistics } };
+    return { spec, serveMode, key, selected, profile };
+  }
+
+  modelServiceLogs(id) {
+    const central = this.fluxvlaServing.logsFor(id);
+    if (central) return central;
+    const station = this.store.snapshot().stations.find((item) => item.modelService?.id === id);
+    return station ? station.modelService.logs || [] : null;
+  }
+
+  deploymentLogs(jobId) {
+    return this.store.snapshot().events.filter((event) => event.jobId === jobId).slice(-100)
+      .map((event) => event.message || event.type);
+  }
+
+  async modelService(input, { start = false, stop = false, background = false } = {}) {
+    invariant(isPlainObject(input) && nonEmptyString(input.modelId), 400, "MODEL_REQUIRED", "请选择模型版本");
+    const model = this.getModelAsset(input.modelId);
+    invariant(model.status === "ready" && (model.executor === "fluxvla" || model.lineage?.framework === "fluxvla"),
+      409, "MODEL_NOT_READY", "请选择已就绪的 FluxVLA 模型");
+    const { spec, serveMode, key, selected } = await this.#servingSpec(model, input);
+    if (serveMode === "local_ipc") {
+      const request = (draft) => {
+        const station = draft.stations.find((item) => item.id === input.stationId && !item.deletedAt);
+        invariant(station && station.lastSeenAt && Date.now() - Date.parse(station.lastSeenAt) <= this.heartbeatTimeoutMs && station.availability !== "offline",
+          409, "STATION_OFFLINE", "请选择在线工位");
+        invariant(station.capabilities?.includes("fluxvla.serving"), 409, "CAPABILITY_UNAVAILABLE", "工位 Agent 尚未启用独立模型服务");
+        const current = station.modelService;
+        if (stop) {
+          if (current?.modelId && current.modelId !== model.id) return { state: "stopped", serveMode };
+          invariant(!draft.jobs.some((j) => j.kind === "model.deployment" && j.stationId === station.id && activeJobStatuses.has(j.status)),
+            409, "MODEL_SERVICE_IN_USE", "工位仍有活动的部署任务");
+          if (!current || current.state === "stopped") return { state: "stopped", serveMode };
+          if (current.state !== "stopping") {
+            const id = randomUUID();
+            station.modelService = { id, modelId: model.id, key: current.key, state: "stopping", request: { id, action: "stop" } };
+          }
+          return { state: "stopping", serveMode };
+        }
+        if (current?.key === key && (!start || ["ready", "loading"].includes(current.state))) return { state: current.state, managed: current.managed, logId: current.id, message: current.message, serveMode, device: spec.device, endpoint: current.endpoint, modelClass: current.modelClass, startedAt: current.startedAt, logs: current.logs || [] };
+        if (!start) return { state: "stopped" };
+        this.#assertStationAvailable(draft, station.id);
+        invariant(!["loading", "stopping"].includes(current?.state), 409, "POLICY_LOADING", "工位正在加载另一个模型，请等待加载结束");
+        const id = randomUUID();
+        station.modelService = { id, modelId: model.id, key, state: "loading", request: { id, ...spec } };
+        return { state: "loading", serveMode, logId: id };
+      };
+      return start || stop ? this.store.transaction(request) : request(this.store.snapshot());
+    }
+    invariant(this.fluxvlaServing, 503, "SERVING_UNAVAILABLE", "推理服务未配置");
+    const options = { serveMode, device: spec.device };
+    if (stop) return this.fluxvlaServing.stopServing(selected, options);
+    if (!start) return this.fluxvlaServing.inspectServing(selected, options);
+    const identity = await this.fluxvlaServing.resolveServing(selected, { ...options, background });
+    if (background || !identity.managed) return { serveMode, ...identity };
+    return this.fluxvlaServing.inspectServing(selected, options);
+  }
+
   async createModelDeployment(input, requestedBy = "operator", requestedByName = null) {
     invariant(isPlainObject(input), 400, "INVALID_BODY", "模型部署请求必须是 JSON 对象");
     invariant(nonEmptyString(input.modelId), 400, "MODEL_REQUIRED", "必须选择一个模型版本");
@@ -1022,32 +1250,86 @@ export class JobService {
     const model = this.getModelAsset(input.modelId.trim());
     invariant(model.status === "ready", 409, "MODEL_NOT_READY", "当前模型版本不可部署");
     invariant(nonEmptyString(model.checkpointPath), 422, "MODEL_ARTIFACT_MISSING", "当前模型未登记有效权重路径");
-    if (model.storageMode !== "external") {
+    const isFlux = model.executor === "fluxvla" || model.lineage?.framework === "fluxvla";
+    const servingSpec = isFlux ? await this.#servingSpec(model, input) : null;
+    if (model.storageMode !== "external" && servingSpec?.serveMode !== "remote_tcp") {
       invariant(isPathWithin(resolve(model.checkpointPath), this.dataRoot), 422, "MODEL_PATH_UNSAFE", "本地模型权重路径不在平台数据目录内");
       await access(model.checkpointPath).catch(() => invariant(false, 409, "MODEL_ARTIFACT_MISSING", "模型权重文件已不存在，请重新登记模型"));
     }
     const stationId = input.stationId.trim().toUpperCase();
     const task = input.task.trim().slice(0, 512);
     const duration = Number(input.duration ?? 60);
-    const fps = Number(input.fps ?? 30);
+    const overrideHz = isFlux ? input.fluxvlaSpec?.configOverrides?.["robot.control_hz"] : undefined;
+    const fps = Number(overrideHz ?? input.fps ?? 30);
     const device = nonEmptyString(input.device) && input.device.trim().toLowerCase() !== "auto" ? input.device.trim() : null;
     invariant(Number.isFinite(duration) && duration >= 1 && duration <= 3600, 400, "INVALID_DURATION", "部署时长必须为 1 到 3600 秒");
     invariant(Number.isFinite(fps) && fps >= 1 && fps <= 60, 400, "INVALID_FPS", "部署帧率必须为 1 到 60");
-    const cameraMapping = normalizeCameraMapping(input.cameraMapping);
+    const fx = servingSpec?.spec.fluxvlaSpec;
+    const serveMode = servingSpec?.serveMode;
+    if (fx) {
+      invariant(Number.isInteger(fps) && 180 % fps === 0 && (fx.dryRun || fx.mode !== "dagger" || fps === 30),
+        400, "INVALID_FPS", "控制频率必须整除 180 Hz，DAgger 使用 30 Hz");
+    }
+    const cameraMapping = normalizeCameraMapping(input.cameraMapping, isFlux);
     const createdAt = isoNow();
     const jobId = createId("DEP");
-    return this.store.transaction((draft) => {
+    const checkStation = (draft) => {
+      invariant(!this.warmingStations.has(stationId), 409, "STATION_OCCUPIED", `工位 ${stationId} 正在准备部署任务`);
       const station = draft.stations.find((item) => item.id === stationId && !item.deletedAt);
       invariant(station, 404, "STATION_NOT_FOUND", `工位 ${stationId} 不存在`);
       const heartbeatActive = station.lastSeenAt && Date.now() - new Date(station.lastSeenAt).getTime() <= this.heartbeatTimeoutMs;
       invariant(station.availability !== "offline" && heartbeatActive, 409, "STATION_OFFLINE", `工位 ${stationId} 当前离线`);
-      invariant(station.capabilities.includes("lerobot.deployment") || station.capabilities.includes("lerobot.rollout"), 409, "CAPABILITY_UNAVAILABLE", "该工位不支持 LeRobot 模型部署");
+      const capabilities = station.capabilities || [];
+      invariant(capabilities.includes("lerobot.deployment") || capabilities.includes("lerobot.rollout")
+        || (isFlux && capabilities.includes("fluxvla.deployment")), 409, "CAPABILITY_UNAVAILABLE", "该工位不支持所选模型部署");
+      if (fx) this.#assertStationAvailable(draft, stationId);
+      if (fx?.dryRun) return {};
       invariant(station.hardwareSummary?.checkedAt && Date.now() - new Date(station.hardwareSummary.checkedAt).getTime() <= 60000, 409, "HARDWARE_STATUS_STALE", "硬件状态已过期，请等待 Agent 重新检测");
       const follower = station.hardwareSnapshot?.devices?.find((item) => item.kind === "robot" && item.role === "follower");
       const cameras = station.hardwareSnapshot?.devices?.filter((item) => item.kind === "camera" && item.ready) || [];
       invariant(follower?.ready, 409, "FOLLOWER_NOT_READY", "Panthera Follower 尚未就绪，不能部署模型");
+      if (fx) {
+        if (fx.mode === "dagger") {
+          invariant(capabilities.includes("fluxvla.dagger") && station.hardwareSnapshot.devices.some((item) =>
+            item.kind === "robot" && item.role === "leader" && item.ready), 409, "LEADER_NOT_READY", "DAgger 需要已就绪的主臂和纠偏能力");
+        }
+        const defaults = station.cameraRoleDefaults || {};
+        const head = cameraMapping.head || cameraMapping.top || defaults.head || defaults.top;
+        const wrist = cameraMapping.wrist || defaults.wrist;
+        const serials = new Set(cameras.map((camera) => camera.serialNumber).filter(Boolean));
+        invariant(cameras.length >= 2 && head !== wrist && serials.has(head) && serials.has(wrist),
+          422, "CAMERA_MAPPING_REQUIRED", "请选择两台不同的就绪相机并绑定头部和手腕序列号");
+        return { head, wrist };
+      }
       invariant(cameras.length > 0, 409, "CAMERA_NOT_READY", "没有可用相机，不能部署模型");
       this.#assertStationAvailable(draft, stationId);
+    };
+    let policyEndpoint = null;
+    let releaseInstance;
+    if (fx && serveMode !== "local_ipc") {
+      checkStation(this.store.snapshot());
+      invariant(this.fluxvlaServing, 503, "SERVING_UNAVAILABLE", "FluxVLA 推理服务未配置");
+      this.warmingStations.add(stationId);
+      try {
+        const retainUntil = new Promise((done) => { releaseInstance = done; });
+        const serving = await this.fluxvlaServing.resolveServing(servingSpec.selected, { serveMode, device, retainUntil, readyOnly: true });
+        policyEndpoint = serving.endpoint;
+        fx.modelClass ||= serving.modelClass;
+      } finally {
+        this.warmingStations.delete(stationId);
+      }
+    }
+    return this.store.transaction((draft) => {
+      const resolvedCameras = checkStation(draft);
+      if (serveMode === "local_ipc") {
+        const resident = draft.stations.find((item) => item.id === stationId)?.modelService;
+        invariant(resident?.key === servingSpec.key && resident.state === "ready" && resident.endpoint,
+          409, "POLICY_NOT_READY", "请先启动所选模型的模型服务，等待就绪后再启动机械臂");
+        policyEndpoint = resident.endpoint;
+        fx.modelClass ||= resident.modelClass;
+      }
+      invariant(draft.modelAssets.some((item) => item.id === model.id && item.status === "ready"),
+        409, "MODEL_NOT_READY", "模型已不可用");
       const job = {
         id: jobId,
         kind: "model.deployment",
@@ -1068,7 +1350,8 @@ export class JobService {
           device,
           cameraMapping,
           motionAuthorized: true,
-          executor: "lerobot-rollout-v0.6.1",
+          executor: isFlux ? "fluxvla" : "lerobot-rollout-v0.6.1",
+          ...(fx && { serveMode, policyEndpoint, normStatsPath: fx.statistics, resolvedCameras, fluxvlaSpec: fx }),
         },
         runtime: { phase: "queued", executorStatus: "queued", updatedAt: createdAt },
         controls: [],
@@ -1079,10 +1362,11 @@ export class JobService {
         endedAt: null,
         error: null,
       };
+      if (fx) job.spec.effectiveConfig = captureEffectiveConfig(job.spec, servingSpec.profile, createdAt);
       draft.jobs.push(job);
       appendEvent(draft, job, { type: "deployment.created", message: `已选择模型 ${model.name}，等待工位 Agent 启动` });
       return job;
-    });
+    }).finally(() => releaseInstance?.());
   }
 
   async #runDatasetConversion(job) {
@@ -1141,6 +1425,12 @@ export class JobService {
       const current = draft.jobs.find((item) => item.id === jobId);
       invariant(current, 404, "JOB_NOT_FOUND", `任务 ${jobId} 不存在`);
       invariant(stoppableJobStatuses.has(current.status), 409, "JOB_NOT_ACTIVE", "任务当前不处于可停止状态");
+      if (current.spec?.executor === "fluxvla" && current.status === "queued") {
+        setJobStatus(current, "cancelled");
+        current.runtime.phase = "cancelled";
+        appendEvent(draft, current, { type: "job.stop_requested", message: "已取消尚未领取的部署任务" });
+        return current;
+      }
       if (current.kind === "model.deployment" && current.status !== "stopping") {
         const sequence = Number(current.controls?.at(-1)?.sequence || 0) + 1;
         const control = { sequence, command: "stop_deployment", requestedBy: "platform", createdAt: isoNow() };
@@ -1200,6 +1490,9 @@ export class JobService {
       // 适配器停止时，已经进入终态的任务可能仍有一个在途事件；终态任务不再接受后续进度或失败事件。
       if (["completed", "cancelled", "failed"].includes(job.status)) return job;
 
+      if (job.runtime?.pendingControl && Number.isSafeInteger(event.controlAckSequence)
+        && event.controlAckSequence >= job.controls?.at(-1)?.sequence) job.runtime.pendingControl = null;
+
       if (job.kind === "model.deployment" && isPlainObject(event.runtime)) {
         job.runtime = { ...(job.runtime || {}), ...structuredClone(event.runtime), updatedAt: isoNow() };
         job.updatedAt = job.runtime.updatedAt;
@@ -1256,10 +1549,27 @@ export class JobService {
         job.progress.percent = Math.round((job.progress.completed / job.progress.target) * 100);
         job.runtime = { ...(job.runtime || {}), phase: job.progress.completed >= job.progress.target ? "finalizing" : "ready", episodeIndex: job.progress.completed, episodeStartedAt: null, pendingControl: null, updatedAt: isoNow() };
         job.updatedAt = job.runtime.updatedAt;
+      } else if (event.type === "deployment.episode.finished") {
+        invariant(job.spec?.fluxvlaSpec?.cockpitSession && Number.isSafeInteger(event.episodeIndex) && event.episodeIndex > 0,
+          400, "INVALID_EVENT", "无效的部署回合");
+        const episodes = job.runtime.episodes || [];
+        if (event.episodeIndex > (episodes.at(-1)?.episodeIndex || 0)) {
+          const { episodeIndex, task, steps, durationS, parked, emergency, directory } = event;
+          job.runtime.episodes = [...episodes, { episodeIndex, task, steps, durationS, parked, emergency, directory, ...(Number.isSafeInteger(event.humanSteps) && { humanSteps: event.humanSteps }), finishedAt: isoNow() }].slice(-100);
+          job.progress.completed = job.runtime.episodes.length;
+        }
       } else if (event.type === "deployment.phase.updated") {
         invariant(job.kind === "model.deployment", 409, "INVALID_EVENT", "只有模型部署任务可以上报部署阶段");
-        invariant(["preflight", "connecting", "running", "stopping", "completed"].includes(event.phase), 400, "INVALID_DEPLOYMENT_PHASE", "模型部署阶段无效");
+        invariant(["warming_up", "preflight", "connecting", "standby", "running", "homing", "stopping", "completed"].includes(event.phase), 400, "INVALID_DEPLOYMENT_PHASE", "模型部署阶段无效");
+        if (job.spec?.executor === "fluxvla" && event.status === "running" && job.status === "preparing") setJobStatus(job, "running");
         job.runtime = { ...(job.runtime || {}), phase: event.phase, updatedAt: isoNow(), pendingControl: event.phase === "stopping" ? null : job.runtime?.pendingControl || null };
+        if (event.phase === "running" && job.spec.fluxvlaSpec?.cockpitSession) {
+          const start = job.controls?.findLast(c => c.command === "start_episode");
+          if (start) {
+            const { maxSteps, returnToZeroOnExit, openGripperOnStart } = start;
+            job.runtime.episodeOptions = { maxSteps, returnToZeroOnExit, openGripperOnStart };
+          }
+        }
         job.updatedAt = job.runtime.updatedAt;
       } else if (event.type === "hardware.discovery.completed") {
         invariant(job.kind === "hardware.discovery", 409, "INVALID_EVENT", "只有硬件识别任务可以上报硬件结果");
@@ -1326,7 +1636,7 @@ export class JobService {
           if (job.kind === "lerobot.collection") {
             job.progress.percent = Math.round((job.progress.completed / job.progress.target) * 100);
           } else {
-            job.progress.completed = job.progress.target;
+            if (!job.spec?.fluxvlaSpec?.cockpitSession) job.progress.completed = job.progress.target;
             job.progress.percent = 100;
           }
         }
@@ -1348,6 +1658,7 @@ export class JobService {
       appendEvent(draft, job, event);
       return job;
     });
+    if (result.kind === "model.deployment") this.fluxvlaServing?.liveLogs?.emit(`job:${jobId}`);
     if (["completed", "cancelled", "failed"].includes(result.status) && ["robotwin.collection", "lerobot.collection"].includes(result.kind)) {
       await this.storage?.releaseJobCapacity(result.id);
     }

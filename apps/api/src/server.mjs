@@ -1,12 +1,13 @@
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { existsSync, readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { loadDotEnv } from "../../../scripts/load-env.mjs";
 import { createAppServer } from "./app.mjs";
 import { MockRoboTwinAdapter } from "./adapters/robotwin.mjs";
 import { AuthService } from "./auth-service.mjs";
 import { DataService } from "./data-service.mjs";
 import { EvalService } from "./eval-service.mjs";
+import { FluxvlaServingManager } from "./fluxvla-serving-manager.mjs";
 import { JobService } from "./job-service.mjs";
 import { ModelAuditService } from "./model-audit-service.mjs";
 import { QcService } from "./qc-service.mjs";
@@ -19,22 +20,7 @@ const moduleRoot = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(moduleRoot, "../../..");
 const defaultDataRoot = join(repositoryRoot, "HTStationData");
 
-const loadDotEnv = (filePath) => {
-  if (!existsSync(filePath)) return;
-  for (const rawLine of readFileSync(filePath, "utf8").split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const separator = line.indexOf("=");
-    if (separator <= 0) continue;
-    const key = line.slice(0, separator).trim();
-    let value = line.slice(separator + 1).trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
-    if (process.env[key] === undefined) process.env[key] = value;
-  }
-};
-
-// 本地开发和直接运行 server.mjs 时也读取仓库根目录配置；显式环境变量优先。
-loadDotEnv(join(repositoryRoot, ".env"));
+loadDotEnv();
 
 export const createHTStation = async ({
   root = join(repositoryRoot, "apps", "web"),
@@ -44,6 +30,7 @@ export const createHTStation = async ({
   importStateFile = process.env.HTSTATION_IMPORT_STATE_FILE || null,
   executionMode = process.env.HTSTATION_EXECUTION_MODE || "server_mock",
   adapterOptions = {},
+  fluxvlaOptions = {},
   recoverInterrupted = true,
   quotaBytes = process.env.HTSTATION_STORAGE_QUOTA_BYTES || null,
   minFreeBytes = process.env.HTSTATION_STORAGE_MIN_FREE_BYTES || 0,
@@ -133,7 +120,9 @@ export const createHTStation = async ({
       secretAccessKey: s3.secretAccessKey || process.env.HTSTATION_S3_SECRET_ACCESS_KEY,
     },
   });
+  const fluxvlaServing = new FluxvlaServingManager({ ...fluxvlaOptions, store, dataRoot });
   const service = new JobService({
+    fluxvlaServing,
     store,
     adapter,
     catalog: robotwinCatalog,
@@ -157,6 +146,7 @@ export const createHTStation = async ({
     adapter,
     auth,
     evalService,
+    fluxvlaServing,
     modelAuditService,
     qcService,
     server,
@@ -165,7 +155,9 @@ export const createHTStation = async ({
     store,
     async close() {
       if (lifecycleTimer) clearInterval(lifecycleTimer);
+      await fluxvlaServing.shutdown();
       await adapter.shutdown();
+      server.closePreviews();
       if (server.listening) {
         await new Promise((resolveClose, rejectClose) => {
           server.close((error) => (error ? rejectClose(error) : resolveClose()));
@@ -182,6 +174,9 @@ const isEntryPoint = process.argv[1]
 if (isEntryPoint) {
   const port = Number(process.env.PORT || 4173);
   const app = await createHTStation();
+  const stop = () => void app.close().catch((error) => { console.error(error); process.exitCode = 1; });
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
   app.server.listen(port, "0.0.0.0", () => {
     console.log(`HTStation is running at http://127.0.0.1:${port}`);
   });

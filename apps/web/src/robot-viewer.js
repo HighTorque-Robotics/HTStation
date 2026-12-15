@@ -25,8 +25,25 @@ export const createPantheraViewer = async (container) => {
   scene.background = backgroundTexture;
   const camera = new THREE.PerspectiveCamera(42, 1, 0.01, 20);
   camera.position.set(0.75, 0.55, 0.55);
-  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+  const isSoftwareRenderer = (() => {
+    try {
+      const probe = document.createElement("canvas");
+      const gl = probe.getContext("webgl2") || probe.getContext("webgl");
+      if (!gl) return false;
+      const debugExt = gl.getExtension("WEBGL_debug_renderer_info");
+      const info = String(debugExt ? gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) || "");
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      return /swiftshader|llvmpipe|software|basic render/i.test(info);
+    } catch {
+      return false;
+    }
+  })();
+  const renderer = new THREE.WebGLRenderer({
+    antialias: !isSoftwareRenderer,
+    alpha: false,
+    powerPreference: "high-performance",
+  });
+  renderer.setPixelRatio(isSoftwareRenderer ? 0.75 : Math.min(window.devicePixelRatio || 1, 1.5));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   container.replaceChildren(renderer.domElement);
 
@@ -40,6 +57,12 @@ export const createPantheraViewer = async (container) => {
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
   controls.target.set(0, 0, 0.25);
+  let needsRender = true;
+  let lastRenderAt = 0;
+  const minFrameMs = isSoftwareRenderer ? 160 : 0;
+  controls.addEventListener("change", () => {
+    needsRender = true;
+  });
 
   let leftRobot = null;
   let rightRobot = null;
@@ -59,6 +82,7 @@ export const createPantheraViewer = async (container) => {
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
     if (leftRobot) fitView();
+    needsRender = true;
   };
   const observer = new ResizeObserver(resize);
   observer.observe(container);
@@ -77,11 +101,15 @@ export const createPantheraViewer = async (container) => {
       if (object.isMesh) {
         object.castShadow = false;
         object.receiveShadow = false;
-        object.material = object.material?.clone?.() || object.material;
-        if (object.material) {
-          object.material.color.setHex(0x687277);
-          object.material.roughness = 0.62;
-          object.material.metalness = 0.14;
+        if (isSoftwareRenderer) {
+          object.material = new THREE.MeshLambertMaterial({ color: 0x687277 });
+        } else {
+          object.material = object.material?.clone?.() || object.material;
+          if (object.material) {
+            object.material.color.setHex(0x687277);
+            object.material.roughness = 0.62;
+            object.material.metalness = 0.14;
+          }
         }
       }
     });
@@ -173,15 +201,28 @@ export const createPantheraViewer = async (container) => {
     if (smoothJoints && Object.keys(targetJointValues).length) {
       const alpha = 1 - Math.exp(-18 * deltaSeconds);
       const next = { ...currentJointValues };
+      let moving = false;
       for (const [name, target] of Object.entries(targetJointValues)) {
         const current = Number.isFinite(next[name]) ? next[name] : target;
-        next[name] = current + (target - current) * alpha;
+        const updated = current + (target - current) * alpha;
+        if (Math.abs(target - updated) > 1e-4) {
+          next[name] = updated;
+          moving = true;
+        } else {
+          next[name] = target;
+        }
       }
       currentJointValues = next;
       applyJointValues(next);
+      needsRender = true;
+      if (!moving) smoothJoints = false;
     }
     controls.update();
-    renderer.render(scene, camera);
+    if (needsRender && now - lastRenderAt >= minFrameMs) {
+      renderer.render(scene, camera);
+      lastRenderAt = now;
+      needsRender = false;
+    }
     animationFrame = requestAnimationFrame(animate);
   };
   animate();
@@ -190,6 +231,14 @@ export const createPantheraViewer = async (container) => {
     setJoints(joints = {}, { smooth = false } = {}) {
       if (!leftRobot) return;
       const values = normalizeJointValues(joints);
+      let changed = false;
+      for (const [name, value] of Object.entries(values)) {
+        if (!Number.isFinite(targetJointValues[name]) || Math.abs(targetJointValues[name] - value) > 1e-3) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed && !poseFitPending) return;
       if (smooth) {
         targetJointValues = { ...targetJointValues, ...values };
         if (!Object.keys(currentJointValues).length) currentJointValues = { ...targetJointValues };
@@ -206,6 +255,7 @@ export const createPantheraViewer = async (container) => {
         robotGroup.updateMatrixWorld(true);
         fitView();
       }
+      needsRender = true;
     },
     setTrajectory(points = []) {
       trajectoryLine?.geometry?.dispose?.();
@@ -220,6 +270,7 @@ export const createPantheraViewer = async (container) => {
       scene.add(trajectoryLine);
       trajectoryMarker.visible = true;
       trajectoryMarker.position.copy(vectors[0]);
+      needsRender = true;
     },
     setFrame(frame = 0) {
       if (!trajectoryLine?.geometry?.attributes?.position) return;
@@ -227,10 +278,12 @@ export const createPantheraViewer = async (container) => {
       const index = Math.max(0, Math.min(positions.count - 1, Number(frame) || 0));
       trajectoryMarker.visible = true;
       trajectoryMarker.position.set(positions.getX(index), positions.getY(index), positions.getZ(index));
+      needsRender = true;
     },
     resetView() {
       poseFitPending = false;
       fitView();
+      needsRender = true;
     },
     dispose() {
       observer.disconnect();

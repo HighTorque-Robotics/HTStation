@@ -222,18 +222,28 @@ test("本机预览 WebSocket 校验来源并在重新进入页面时发送最新
   const server = createServer((request, response) => response.end("ok"));
   const hub = createPreviewHub();
   hub.setActiveJob("LRC-PREVIEW");
-  const webSocketServer = hub.attach(server, { allowedOrigin: "http://127.0.0.1:4173" });
+  let allowedOrigin = "http://localhost:4173";
+  const webSocketServer = hub.attach(server, { allowedOrigin: () => allowedOrigin });
   await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
   const { port } = server.address();
   hub.publish("LRC-PREVIEW", { type: "preview", joints: { "joint1.pos": 0.5 }, cameras: { wrist: "jpeg" } });
+  const snapshot = (origin, jobId = "LRC-PREVIEW") => new Promise((resolveMessage, rejectMessage) => {
+    const client = new WebSocket(`ws://127.0.0.1:${port}/preview?jobId=${jobId}`, { origin });
+    client.once("message", (data) => { resolveMessage(JSON.parse(data.toString())); client.close(); });
+    client.once("error", rejectMessage);
+  });
   try {
-    const message = await new Promise((resolveMessage, rejectMessage) => {
-      const client = new WebSocket(`ws://127.0.0.1:${port}/preview?jobId=LRC-PREVIEW`, { origin: "http://127.0.0.1:4173" });
-      client.once("message", (data) => { resolveMessage(JSON.parse(data.toString())); client.close(); });
-      client.once("error", rejectMessage);
-    });
+    const message = await snapshot("http://127.0.0.1:4173");
     assert.equal(message.cameras.wrist, "jpeg");
     assert.equal(message.joints["joint1.pos"], 0.5);
+    allowedOrigin = "http://127.0.0.1:4173";
+    assert.deepEqual(await snapshot("http://localhost:4173"), message);
+    await assert.rejects(snapshot("http://localhost:4173", "OLD-JOB"), /403/);
+    await assert.rejects(snapshot("http://localhost:4175"), /403/);
+    await assert.rejects(snapshot(undefined), /403/);
+    allowedOrigin = "https://console.example";
+    await assert.rejects(snapshot("http://localhost:4173"), /403/);
+    assert.deepEqual(await snapshot(allowedOrigin), message);
   } finally {
     webSocketServer.clients.forEach((client) => client.close());
     webSocketServer.close();

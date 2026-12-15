@@ -105,6 +105,8 @@ Agent 状态地址是 `http://127.0.0.1:4174/status`。工位电脑上的 `127.0
 
 ### 本地开发
 
+同机运行中心服务和 Agent 时，在仓库根目录执行 `npm run start:all`。它和 `npm run agent` 都会读取根目录的 `.env`，命令行指定的变量优先。修改配置后重启进程，刷新已登录的页面以重新绑定工位。真机探测需要 `HTSTATION_AGENT_HARDWARE_PROBE=true` 和已安装 `pyrealsense2` 的 `HTSTATION_LEROBOT_PYTHON` 环境。
+
 ```bash
 npm install
 npm run dev

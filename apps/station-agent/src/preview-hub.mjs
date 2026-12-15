@@ -1,5 +1,11 @@
 import { WebSocketServer, WebSocket } from "ws";
 
+const localConsoleOrigins = new Set(["http://127.0.0.1:4173", "http://localhost:4173"]);
+
+const matchesConsoleOrigin = (origin, expected) => Boolean(origin) && (
+  origin === expected || (localConsoleOrigins.has(expected) && localConsoleOrigins.has(origin))
+);
+
 export const createPreviewHub = () => {
   const listeners = new Set();
   let activeJobId = null;
@@ -31,7 +37,9 @@ export const createPreviewHub = () => {
         const origin = request.headers.origin || "";
         const jobId = url.searchParams.get("jobId");
         const expectedOrigin = typeof allowedOrigin === "function" ? allowedOrigin() : allowedOrigin;
-        if (url.pathname !== "/preview" || !jobId || jobId !== activeJobId || origin !== expectedOrigin) {
+        // The loopback relay authenticates the console session, even when the Agent uses a LAN server URL.
+        const fromProxy = origin === "http://127.0.0.1:4173" && request.headers["x-htstation-preview-proxy"] === "1";
+        if (url.pathname !== "/preview" || !jobId || jobId !== activeJobId || !(fromProxy || matchesConsoleOrigin(origin, expectedOrigin))) {
           socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
           socket.destroy();
           return;

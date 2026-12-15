@@ -1,6 +1,7 @@
 export const activeJobStatuses = new Set(["queued", "preparing", "running", "uploading", "stopping"]);
 
-const initialView = window.location.hash.replace(/^#/, "");
+const initialView = globalThis.window?.location?.hash?.replace(/^#/, "") || "";
+const storageGet = (key) => globalThis.sessionStorage?.getItem(key) || "";
 const initialCaptureJobId = initialView.startsWith("capture/") ? initialView.slice("capture/".length) : "";
 const initialTrajectoryDatasetId = initialView.startsWith("trajectory/dataset/")
   ? decodeURIComponent(initialView.slice("trajectory/dataset/".length))
@@ -24,7 +25,7 @@ export const state = {
   catalog: { collection: { tasks: [] } },
   lerobotPolicies: { version: "lerobot-0.6.1", policies: [] },
   system: { storage: null, resources: null },
-  selectedStationId: sessionStorage.getItem("htstation.station") || "",
+  selectedStationId: storageGet("htstation.station"),
   currentView: initialCaptureJobId
     ? "capture"
     : (initialTrajectoryId || initialTrajectoryDatasetId || initialView === "trajectory")
@@ -37,16 +38,16 @@ export const state = {
   trajectoryDatasetId: initialTrajectoryDatasetId,
   trajectoryInspection: null,
   trajectoryVideoIndex: 0,
-  captureCamera: sessionStorage.getItem("htstation.captureCamera") || "wrist",
+  captureCamera: storageGet("htstation.captureCamera") || "wrist",
   lerobotMode: "manual_teaching",
-  stationDetailId: sessionStorage.getItem("htstation.station") || "",
+  stationDetailId: storageGet("htstation.station"),
   datasets: [],
   assetFilter: "all",
   assetSearch: "",
   assetPage: 1,
   assetPageSize: 20,
   assetPageData: { items: [], total: 0, page: 1, pageSize: 20 },
-  assetDetailId: sessionStorage.getItem("htstation.asset") || "",
+  assetDetailId: storageGet("htstation.asset"),
   assetFiles: [],
   assetEpisodes: null,
   assetUploading: false,
