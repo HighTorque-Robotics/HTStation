@@ -133,19 +133,20 @@ export const createHTStation = async ({
       secretAccessKey: s3.secretAccessKey || process.env.HTSTATION_S3_SECRET_ACCESS_KEY,
     },
   });
+  const qcService = new QcService({ store, dataRoot });
+  const modelAuditService = new ModelAuditService({ store, dataRoot });
+  const evalService = new EvalService({ store, dataRoot });
   const service = new JobService({
     store,
     adapter,
     catalog: robotwinCatalog,
     systemInfo,
     storage,
+    qcService,
     estimatedEpisodeBytes: Number(process.env.HTSTATION_ESTIMATED_EPISODE_BYTES || 0),
     executionMode,
     dataRoot,
   });
-  const qcService = new QcService({ store, dataRoot });
-  const modelAuditService = new ModelAuditService({ store, dataRoot });
-  const evalService = new EvalService({ store, dataRoot });
   const lifecycleTimer = lifecycleIntervalMs > 0
     ? setInterval(() => storage.cleanupExpired().catch(() => undefined), lifecycleIntervalMs)
     : null;

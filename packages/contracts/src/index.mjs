@@ -80,14 +80,21 @@ export const normalizeDatasetQcReport = (input) => {
   if (!isPlainObject(input)) throw new Error("DatasetQcReport 必须是 JSON 对象");
   if (!nonEmptyString(input.datasetId)) throw new Error("DatasetQcReport 缺少 datasetId");
   const status = QC_STATUSES.includes(input.status) ? input.status : "passed";
+  const domain = ["sim", "real"].includes(input.domain) ? input.domain : "sim";
   return {
     schemaVersion: Number(input.schemaVersion) || CONTRACTS_SCHEMA_VERSION,
     datasetId: input.datasetId.trim(),
+    domain,
     status,
     actionHorizon: Number.isInteger(Number(input.actionHorizon)) ? Number(input.actionHorizon) : null,
     summary: isPlainObject(input.summary) ? {
       episodeCount: finiteNumberOrNull(input.summary.episodeCount),
+      cleanEpisodeCount: finiteNumberOrNull(input.summary.cleanEpisodeCount),
+      warnEpisodeCount: finiteNumberOrNull(input.summary.warnEpisodeCount),
+      failedEpisodeCount: finiteNumberOrNull(input.summary.failedEpisodeCount),
       flaggedEpisodeCount: finiteNumberOrNull(input.summary.flaggedEpisodeCount),
+      usableRate: finiteNumberOrNull(input.summary.usableRate),
+      cleanPassRate: finiteNumberOrNull(input.summary.cleanPassRate),
       passRate: finiteNumberOrNull(input.summary.passRate),
       validAnchorRate: finiteNumberOrNull(input.summary.validAnchorRate),
       boundaryClampRate: finiteNumberOrNull(input.summary.boundaryClampRate),
@@ -98,6 +105,7 @@ export const normalizeDatasetQcReport = (input) => {
     labels: isPlainObject(input.labels) ? structuredClone(input.labels) : {},
     distribution: isPlainObject(input.distribution) ? structuredClone(input.distribution) : {},
     kinematics: isPlainObject(input.kinematics) ? structuredClone(input.kinematics) : {},
+    telemetry: isPlainObject(input.telemetry) ? structuredClone(input.telemetry) : {},
     actionChunk: isPlainObject(input.actionChunk) ? structuredClone(input.actionChunk) : {},
     normStatsAudit: isPlainObject(input.normStatsAudit) ? structuredClone(input.normStatsAudit) : {},
     visualContactSheet: isPlainObject(input.visualContactSheet) ? structuredClone(input.visualContactSheet) : {},

@@ -721,6 +721,26 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
       return true;
     }
 
+    if (resource === "datasets" && segments[3] && segments[4] === "qc-runs" && segments.length === 5 && request.method === "POST") {
+      auth.requireRole(user, ["admin", "operator"]);
+      const body = await readJson(request);
+      const job = await service.createDatasetQcJob({
+        ...body,
+        datasetId: segments[3],
+        stationId: body.stationId || user.currentStationId || null,
+      }, user.username, user.displayName);
+      sendJson(response, 202, { data: job });
+      return true;
+    }
+
+    if (resource === "datasets" && segments[3] && segments[4] === "qc-review" && segments.length === 5 && request.method === "PUT" && qcService) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const body = await readJson(request);
+      const review = await qcService.updateDatasetReview(segments[3], body, user.username);
+      sendJson(response, 200, { data: review });
+      return true;
+    }
+
     if (request.method === "DELETE" && resource === "episodes" && segments.length === 4) {
       auth.requireRole(user, ["admin", "operator"]);
       const result = await storage.deleteEpisode(segments[3], user.username);

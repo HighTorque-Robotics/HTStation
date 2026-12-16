@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { mkdir, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   REPORT_STORAGE_DIRS,
   normalizeDatasetQcReport,
@@ -8,11 +12,95 @@ import { ReportStorage } from "./report-storage.mjs";
 
 const isoNow = () => new Date().toISOString();
 const createId = () => `QC-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 6).toUpperCase()}`;
+const datasetQcScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/dataset_qc.py");
 
 export class QcService {
-  constructor({ store, dataRoot }) {
+  constructor({
+    store,
+    dataRoot,
+    python = process.env.HTSTATION_LEROBOT_PYTHON || process.env.HTSTATION_ROBOTWIN_PYTHON || process.env.PYTHON || "python3",
+  }) {
     this.store = store;
+    this.dataRoot = resolve(dataRoot);
+    this.python = python;
     this.reports = new ReportStorage(dataRoot);
+  }
+
+  #pythonCandidates(preferred = null) {
+    return [
+      preferred,
+      this.python,
+      process.env.HTSTATION_LEROBOT_PYTHON,
+      process.env.HTSTATION_ROBOTWIN_PYTHON,
+      process.env.PYTHON,
+      "python3",
+    ].filter((item, index, all) => item && all.indexOf(item) === index);
+  }
+
+  async #runQcScript(args, { python = null, timeout = 15 * 60 * 1000, onProgress = null } = {}) {
+    let lastError = null;
+    for (const candidate of this.#pythonCandidates(python)) {
+      try {
+        const stdout = await new Promise((resolveRun, rejectRun) => {
+          const child = spawn(candidate, ["-u", datasetQcScript, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+          let outBuf = "";
+          let errBuf = "";
+          let errLineBuf = "";
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            rejectRun(new Error(`质检脚本执行超时（>${Math.round(timeout / 1000)}s）`));
+          }, timeout);
+          timer.unref?.();
+          child.stdout.on("data", (chunk) => { outBuf += chunk.toString(); });
+          child.stderr.on("data", (chunk) => {
+            const text = chunk.toString();
+            errBuf += text;
+            errLineBuf += text;
+            const lines = errLineBuf.split(/\r?\n/);
+            errLineBuf = lines.pop() || "";
+            if (typeof onProgress === "function") {
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith("{")) continue;
+                try {
+                  const parsed = JSON.parse(trimmed);
+                  if (parsed?.type === "progress" && Number.isInteger(parsed.completed) && Number.isInteger(parsed.total)) {
+                    void Promise.resolve(onProgress(parsed)).catch(() => undefined);
+                  }
+                } catch {
+                  // ignore non-JSON stderr line
+                }
+              }
+            }
+          });
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            rejectRun(err);
+          });
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            if (code === 0) {
+              resolveRun(outBuf);
+              return;
+            }
+            const err = new Error(`质检脚本退出码 ${code}`);
+            err.stdout = outBuf;
+            err.stderr = errBuf;
+            rejectRun(err);
+          });
+        });
+        const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+        return JSON.parse(lines.at(-1));
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (lastError) {
+      const detail = String(lastError.stderr || lastError.stdout || "").trim().split(/\r?\n/).filter(Boolean).slice(-6).join(" ");
+      if (detail) lastError.message = `${lastError.message}：${detail}`;
+      throw lastError;
+    }
+    throw new Error("未找到可运行 dataset_qc.py 的 Python 环境");
   }
 
   listReports(filters = {}) {
@@ -30,7 +118,7 @@ export class QcService {
     return detail ? { ...structuredClone(index), detail } : structuredClone(index);
   }
 
-  async createReport(input, actorId = "system") {
+  async createReport(input, actorId = "system", { presetId = null } = {}) {
     let normalized;
     try {
       normalized = normalizeDatasetQcReport(input);
@@ -39,18 +127,19 @@ export class QcService {
     }
     const dataset = (this.store.snapshot().datasets || []).find((item) => item.id === normalized.datasetId);
     invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${normalized.datasetId} 不存在`);
-    const id = createId();
+    const id = presetId || createId();
     const createdAt = isoNow();
     await this.reports.writeJson(REPORT_STORAGE_DIRS.qc, id, "report.json", { id, createdAt, createdBy: actorId, ...normalized });
     const record = {
       id,
       schemaVersion: normalized.schemaVersion,
       datasetId: normalized.datasetId,
+      domain: normalized.domain,
       status: normalized.status,
       actionHorizon: normalized.actionHorizon,
       summary: normalized.summary,
-      issueCount: normalized.issues.length,
-      warningCount: normalized.warnings.length,
+      issueCount: normalized.summary?.issueCount ?? normalized.issues.length,
+      warningCount: normalized.summary?.warningCount ?? normalized.warnings.length,
       reportFile: "report.json",
       createdBy: actorId,
       createdAt,
@@ -65,6 +154,129 @@ export class QcService {
         targetDataset.updatedAt = createdAt;
       }
       return record;
+    });
+  }
+
+  async #resolveReferenceStatsPath(referenceDatasetId, tempDir) {
+    if (!referenceDatasetId) return null;
+    const snapshot = this.store.snapshot();
+    const refDataset = (snapshot.datasets || []).find((item) => item.id === referenceDatasetId);
+    invariant(refDataset, 404, "REFERENCE_DATASET_NOT_FOUND", `对照数据集 ${referenceDatasetId} 不存在`);
+    if (refDataset.storage?.backend === "local" && refDataset.storage?.rootPath) {
+      const directStats = join(resolve(refDataset.storage.rootPath), "meta", "stats.json");
+      if (await stat(directStats).then((s) => s.isFile()).catch(() => false)) {
+        return directStats;
+      }
+    }
+    // 回退读取对照数据集最近一次质检报告中的 normStatsAudit.current
+    const refReportIndex = (snapshot.qcReports || [])
+      .filter((item) => item.datasetId === referenceDatasetId)
+      .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))[0];
+    if (refReportIndex) {
+      const detail = await this.reports.readJson(REPORT_STORAGE_DIRS.qc, refReportIndex.id, "report.json").catch(() => null);
+      if (detail?.normStatsAudit?.current?.["observation.state"]) {
+        const tempStats = join(tempDir, "_ref_stats.json");
+        await writeFile(tempStats, JSON.stringify(detail.normStatsAudit.current), "utf8");
+        return tempStats;
+      }
+    }
+    return null;
+  }
+
+  async runDatasetQc(datasetId, options = {}, actorId = "system") {
+    const snapshot = this.store.snapshot();
+    const dataset = (snapshot.datasets || []).find((item) => item.id === datasetId);
+    invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${datasetId} 不存在`);
+    invariant(dataset.storage?.backend === "local", 422, "SOURCE_STORAGE_UNSUPPORTED", "当前质检引擎仅支持本地存储数据集");
+    const rootPath = resolve(dataset.storage.rootPath || join(this.dataRoot, "datasets", dataset.id));
+    const actionHorizon = Number.isInteger(Number(options.actionHorizon)) && Number(options.actionHorizon) > 0
+      ? Number(options.actionHorizon)
+      : 50;
+    const validGraspMin = Number.isFinite(Number(options.validGraspMin)) ? Number(options.validGraspMin) : 0.75;
+    const validGraspMax = Number.isFinite(Number(options.validGraspMax)) ? Number(options.validGraspMax) : 1.30;
+    const emptyCloseThreshold = Number.isFinite(Number(options.emptyCloseThreshold)) ? Number(options.emptyCloseThreshold) : 0.50;
+    const unclosedThreshold = Number.isFinite(Number(options.unclosedThreshold)) ? Number(options.unclosedThreshold) : 1.30;
+
+    const inferredDomain = (() => {
+      if (["sim", "real"].includes(options.domain)) return options.domain;
+      if (["real", "dagger"].includes(dataset.sourceType)) return "real";
+      if (dataset.sourceType === "sim" || dataset.format === "robotwin-hdf5") return "sim";
+      if (dataset.manifest?.conversion?.sourceType === "robotwin-hdf5") return "sim";
+      if (dataset.provider === "lerobot" || dataset.format === "lerobot-v3") return "real";
+      return "auto";
+    })();
+
+    const id = createId();
+    const reportDir = this.reports.dirFor(REPORT_STORAGE_DIRS.qc, id);
+    await mkdir(reportDir, { recursive: true });
+    let tempRefStatsPath = null;
+    try {
+      const refPath = await this.#resolveReferenceStatsPath(options.referenceDatasetId || null, reportDir);
+      if (refPath && refPath.startsWith(reportDir)) tempRefStatsPath = refPath;
+      const cliArgs = [
+        rootPath,
+        "--dataset-id", dataset.id,
+        "--artifacts-dir", reportDir,
+        "--domain", inferredDomain,
+        "--action-horizon", String(actionHorizon),
+        "--valid-grasp-min", String(validGraspMin),
+        "--valid-grasp-max", String(validGraspMax),
+        "--empty-close-threshold", String(emptyCloseThreshold),
+        "--unclosed-threshold", String(unclosedThreshold),
+        ...(refPath ? ["--reference-stats", refPath] : []),
+      ];
+      const report = await this.#runQcScript(cliArgs, {
+        python: options.python || null,
+        onProgress: options.onProgress || null,
+      });
+      if (options.referenceDatasetId && report.normStatsAudit) {
+        report.normStatsAudit.referenceDatasetId = options.referenceDatasetId;
+      }
+      if (tempRefStatsPath) await rm(tempRefStatsPath, { force: true }).catch(() => undefined);
+      return await this.createReport(report, actorId, { presetId: id });
+    } catch (error) {
+      await rm(reportDir, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async updateDatasetReview(datasetId, input = {}, actorId = "operator") {
+    invariant(input && typeof input === "object" && !Array.isArray(input), 400, "INVALID_BODY", "人工复核参数必须是 JSON 对象");
+    const rawExcluded = Array.isArray(input.excludedEpisodes) ? input.excludedEpisodes : [];
+    const excludedEpisodes = [...new Set(rawExcluded.map((item) => Number(item)).filter((n) => Number.isInteger(n) && n >= 0))].sort((a, b) => a - b);
+    const notes = input.notes && typeof input.notes === "object" && !Array.isArray(input.notes)
+      ? Object.fromEntries(
+        Object.entries(input.notes)
+          .filter(([key, value]) => /^\d+$/.test(String(key)) && typeof value === "string" && value.trim())
+          .map(([key, value]) => [String(key), value.trim().slice(0, 256)]),
+      )
+      : {};
+    const updatedAt = isoNow();
+    return this.store.transaction((draft) => {
+      const dataset = draft.datasets?.find((item) => item.id === datasetId);
+      invariant(dataset, 404, "DATASET_NOT_FOUND", `数据集 ${datasetId} 不存在`);
+      dataset.excludedEpisodes = excludedEpisodes;
+      dataset.qcReview = {
+        excludedEpisodes,
+        notes,
+        updatedBy: actorId,
+        updatedAt,
+      };
+      dataset.updatedAt = updatedAt;
+      draft.auditLogs ||= [];
+      draft.auditLogs.push({
+        id: randomUUID(),
+        action: "dataset.qc_review.updated",
+        actorId,
+        targetId: datasetId,
+        createdAt: updatedAt,
+        data: { excludedCount: excludedEpisodes.length },
+      });
+      return {
+        datasetId,
+        excludedEpisodes,
+        qcReview: dataset.qcReview,
+      };
     });
   }
 
