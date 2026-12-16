@@ -256,12 +256,13 @@ const setJobStatus = (job, status) => {
 };
 
 export class JobService {
-  constructor({ store, adapter, catalog, systemInfo, storage = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData") }) {
+  constructor({ store, adapter, catalog, systemInfo, storage = null, qcService = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData") }) {
     this.store = store;
     this.adapter = adapter;
     this.catalog = catalog;
     this.systemInfo = systemInfo;
     this.storage = storage;
+    this.qcService = qcService;
     this.estimatedEpisodeBytes = Number.isSafeInteger(Number(estimatedEpisodeBytes)) ? Number(estimatedEpisodeBytes) : 0;
     this.executionMode = executionMode;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
@@ -968,6 +969,8 @@ export class JobService {
     invariant(["video", "image"].includes(storageMode), 400, "INVALID_STORAGE_MODE", "storageMode 仅支持 video 或 image");
     const cameraProfile = input.cameraProfile ? String(input.cameraProfile).trim().toLowerCase() : "lerobot";
     invariant(["lerobot", "openpi"].includes(cameraProfile), 400, "INVALID_CAMERA_PROFILE", "cameraProfile 仅支持 lerobot 或 openpi");
+    const trimIdle = input.trimIdle === true;
+    const taskOverride = nonEmptyString(input.taskOverride) ? input.taskOverride.trim().slice(0, 512) : null;
     const preflight = await this.storage.inspectDatasetForPolicy(input.datasetId.trim(), policy.id, { fps, storageMode, cameraProfile });
     invariant(preflight.status === "compatible", 422, preflight.code || "DATASET_NOT_CONVERTIBLE", preflight.message, {
       sourceDatasetId: input.datasetId,
@@ -1004,6 +1007,8 @@ export class JobService {
           targetFormat: preflight.targetFormat || "lerobot-v2.1",
           storageMode,
           cameraProfile,
+          trimIdle,
+          taskOverride,
           fps: effectiveFps,
           lerobotPolicy: policy.lerobotPolicy,
           preflight,
@@ -1106,6 +1111,8 @@ export class JobService {
         fps: job.spec.fps,
         storageMode: job.spec.storageMode || "video",
         cameraProfile: job.spec.cameraProfile || "lerobot",
+        trimIdle: job.spec.trimIdle === true,
+        taskOverride: job.spec.taskOverride || null,
         jobId: job.id,
         requestedBy: job.requestedBy,
         requestedByName: job.requestedByName,
@@ -1131,10 +1138,99 @@ export class JobService {
     }
   }
 
+  async createDatasetQcJob(input, requestedBy = "operator", requestedByName = null) {
+    invariant(this.qcService, 503, "QC_SERVICE_UNAVAILABLE", "质检服务尚未就绪");
+    invariant(isPlainObject(input), 400, "INVALID_BODY", "质检请求必须是 JSON 对象");
+    invariant(nonEmptyString(input.datasetId), 400, "DATASET_REQUIRED", "必须选择待质检数据集");
+    const datasetId = input.datasetId.trim();
+    const actionHorizon = input.actionHorizon === undefined || input.actionHorizon === null || input.actionHorizon === ""
+      ? 50
+      : Number(input.actionHorizon);
+    invariant(Number.isInteger(actionHorizon) && actionHorizon >= 1 && actionHorizon <= 500, 400, "INVALID_HORIZON", "actionHorizon 必须是 1 到 500 之间的整数");
+    const referenceDatasetId = nonEmptyString(input.referenceDatasetId) ? input.referenceDatasetId.trim() : null;
+    const requestedStationId = nonEmptyString(input.stationId) ? input.stationId.trim().toUpperCase() : null;
+    const createdAt = isoNow();
+    const jobId = createId("QCJ");
+    const job = await this.store.transaction((draft) => {
+      const source = draft.datasets.find((item) => item.id === datasetId);
+      invariant(source, 404, "DATASET_NOT_FOUND", `数据集 ${datasetId} 不存在`);
+      invariant(source.status === "ready", 409, "DATASET_NOT_READY", "只有已就绪数据集可以执行入库质检");
+      if (referenceDatasetId) {
+        const ref = draft.datasets.find((item) => item.id === referenceDatasetId);
+        invariant(ref, 404, "REFERENCE_DATASET_NOT_FOUND", `对照数据集 ${referenceDatasetId} 不存在`);
+      }
+      const stationId = requestedStationId || source.stationId || null;
+      const nextJob = {
+        id: jobId,
+        kind: "dataset.qc",
+        stationId,
+        name: `${source.name || source.id} · 入库质检`,
+        requestedBy,
+        requestedByName: requesterName(draft, requestedBy, requestedByName),
+        status: "queued",
+        progress: { completed: 0, target: Math.max(1, Number(source.episodeCount) || 1), percent: 0 },
+        spec: {
+          datasetId,
+          referenceDatasetId,
+          actionHorizon,
+          validGraspMin: input.validGraspMin ?? 0.75,
+          validGraspMax: input.validGraspMax ?? 1.30,
+          emptyCloseThreshold: input.emptyCloseThreshold ?? 0.50,
+          unclosedThreshold: input.unclosedThreshold ?? 1.30,
+          initiatedStationId: stationId,
+        },
+        datasetId,
+        qcReportId: null,
+        createdAt,
+        updatedAt: createdAt,
+        startedAt: null,
+        endedAt: null,
+        error: null,
+      };
+      draft.jobs.push(nextJob);
+      appendEvent(draft, nextJob, { type: "job.created", message: `已创建入库质检任务（H=${actionHorizon}）` });
+      return nextJob;
+    });
+    void this.#runDatasetQcJob(job);
+    return job;
+  }
+
+  async #runDatasetQcJob(job) {
+    try {
+      await this.reportJobEvent(job.id, { status: "running", message: "正在运行 L1–L4 数据质检并生成 Contact Sheet" });
+      const report = await this.qcService.runDatasetQc(job.spec.datasetId, {
+        actionHorizon: job.spec.actionHorizon,
+        referenceDatasetId: job.spec.referenceDatasetId,
+        validGraspMin: job.spec.validGraspMin,
+        validGraspMax: job.spec.validGraspMax,
+        emptyCloseThreshold: job.spec.emptyCloseThreshold,
+        unclosedThreshold: job.spec.unclosedThreshold,
+        onProgress: ({ completed, total }) => this.reportJobEvent(job.id, {
+          type: "progress.updated",
+          completed,
+          target: total,
+          message: `正在质检：已扫描 ${completed}/${total} 条 Episode`,
+        }).catch(() => undefined),
+      }, job.requestedBy || "operator");
+      await this.store.transaction((draft) => {
+        const current = draft.jobs.find((item) => item.id === job.id);
+        if (current) current.qcReportId = report.id;
+        return current;
+      });
+      await this.reportJobEvent(job.id, { status: "completed", message: `质检完成，生成报告 ${report.id}（状态：${report.status}）` });
+    } catch (error) {
+      await this.reportJobEvent(job.id, {
+        status: "failed",
+        code: error.code || "DATASET_QC_FAILED",
+        message: error.message || String(error),
+      }).catch(() => undefined);
+    }
+  }
+
   getNextAgentJob(stationId) {
     const job = this.store.snapshot().jobs.find((item) => item.stationId === stationId
       && item.status === "queued"
-      && item.kind !== "dataset.conversion");
+      && !["dataset.conversion", "dataset.qc"].includes(item.kind));
     return job || null;
   }
 
@@ -1303,10 +1399,10 @@ export class JobService {
         }
         if (job.progress.completed >= job.progress.target) setJobStatus(job, "completed");
       } else if (event.type === "progress.updated") {
-        invariant(["robotwin.collection", "dataset.conversion"].includes(job.kind), 409, "INVALID_EVENT", "只有采集或数据转换任务可以上报进度");
+        invariant(["robotwin.collection", "dataset.conversion", "dataset.qc"].includes(job.kind), 409, "INVALID_EVENT", "只有采集、数据转换或质检任务可以上报进度");
         const completed = Number(event.completed);
         const target = Number(event.target ?? job.progress.target);
-        if (job.kind === "dataset.conversion" && Number.isInteger(target) && target > 0) {
+        if (["dataset.conversion", "dataset.qc"].includes(job.kind) && Number.isInteger(target) && target > 0) {
           job.progress.target = target;
         }
         invariant(Number.isInteger(completed) && completed >= 0 && completed <= job.progress.target, 400, "INVALID_PROGRESS", "任务进度无效");
@@ -1314,8 +1410,8 @@ export class JobService {
         invariant(["preparing", "running", "stopping"].includes(job.status), 409, "INVALID_EVENT", "任务当前不能上报进度");
         job.progress.completed = Math.max(job.progress.completed, completed);
         const rawPercent = Math.round((job.progress.completed / job.progress.target) * 100);
-        // 数据转换在全部 Episode 编码完成后还需写 stats.json 与校验扫描，因此未 completed 前最高显示 99%。
-        job.progress.percent = job.kind === "dataset.conversion" ? Math.min(99, rawPercent) : rawPercent;
+        // 数据转换与质检在全部 Episode 扫描后还需落盘与汇总，未 completed 前最高显示 99%。
+        job.progress.percent = ["dataset.conversion", "dataset.qc"].includes(job.kind) ? Math.min(99, rawPercent) : rawPercent;
         job.updatedAt = isoNow();
       } else if (event.type === "upload.progress") {
         const uploadedBytes = Number(event.uploadedBytes);

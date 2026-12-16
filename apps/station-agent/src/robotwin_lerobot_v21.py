@@ -246,12 +246,18 @@ def inspect_source(
     fallback_task: str | None = None,
     require_instruction: bool = False,
     camera_profile: str = "lerobot",
+    exclude_episodes: set[int] | None = None,
 ) -> dict:
-    files = _episode_files(root)
+    all_files = _episode_files(root)
+    excluded = set(exclude_episodes or ())
+    files = [(seq, path) for seq, path in all_files if seq not in excluded]
+    skipped_sequences = [seq for seq, _ in all_files if seq in excluded]
     strict_instruction_dir = _has_instruction_dir(root)
     scene_info = _load_scene_info(root)
     issues: list[str] = []
     warnings: list[str] = []
+    if skipped_sequences:
+        warnings.append(f"已按质检排除清单跳过 {len(skipped_sequences)} 条轨迹：{skipped_sequences}")
     episodes = []
     expected_dimension = None
     expected_cameras = None
@@ -261,7 +267,7 @@ def inspect_source(
     instruction_fallbacks = 0
     scene_info_checked = 0
     if not files:
-        issues.append("缺少 data/episode*.hdf5")
+        issues.append("缺少可转换的 data/episode*.hdf5（或全部轨迹已被排除）")
     for sequence, path in files:
         try:
             with h5py.File(path, "r") as handle:
@@ -341,6 +347,7 @@ def inspect_source(
         "instructionFiles": instruction_files,
         "instructionFallbacks": instruction_fallbacks,
         "sceneInfoChecked": scene_info_checked,
+        "excludedSequences": skipped_sequences,
         "episodes": episodes,
         "stateSemantics": "current_joint_action_target",
         "actionSemantics": "next_joint_action_target",
@@ -610,12 +617,19 @@ def convert(
     storage_mode: str = "video",
     camera_profile: str = "lerobot",
     workers: int | None = None,
+    exclude_episodes: set[int] | None = None,
 ) -> dict:
     if fps <= 0:
         raise ValueError("fps 必须是正整数")
     if storage_mode not in ("video", "image"):
         raise ValueError(f"不支持的存储模式：{storage_mode}（仅支持 video 或 image）")
-    inspection = inspect_source(root, fallback_task, require_instruction, camera_profile=camera_profile)
+    inspection = inspect_source(
+        root,
+        fallback_task,
+        require_instruction,
+        camera_profile=camera_profile,
+        exclude_episodes=exclude_episodes,
+    )
     if inspection["status"] != "compatible":
         raise ValueError("；".join(inspection["issues"]))
     if output.exists():
@@ -977,6 +991,7 @@ def main() -> None:
     inspect_parser.add_argument("--fallback-task", default="")
     inspect_parser.add_argument("--require-instruction", action="store_true")
     inspect_parser.add_argument("--camera-profile", default="lerobot", choices=sorted(CAMERA_PROFILES))
+    inspect_parser.add_argument("--exclude-episodes", default="")
 
     convert_parser = subparsers.add_parser("convert")
     convert_parser.add_argument("source", type=Path)
@@ -988,18 +1003,26 @@ def main() -> None:
     convert_parser.add_argument("--storage-mode", default="video", choices=("video", "image"))
     convert_parser.add_argument("--camera-profile", default="lerobot", choices=sorted(CAMERA_PROFILES))
     convert_parser.add_argument("--workers", type=int, default=0)
+    convert_parser.add_argument("--exclude-episodes", default="")
 
     validate_parser = subparsers.add_parser("validate")
     validate_parser.add_argument("output", type=Path)
     validate_parser.add_argument("--source", type=Path, default=None)
 
     args = parser.parse_args()
+    excluded_set: set[int] = set()
+    if getattr(args, "exclude_episodes", ""):
+        for token in str(args.exclude_episodes).split(","):
+            token = token.strip()
+            if token:
+                excluded_set.add(int(token))
     if args.command == "inspect":
         result = inspect_source(
             args.source.resolve(),
             args.fallback_task,
             args.require_instruction,
             camera_profile=args.camera_profile,
+            exclude_episodes=excluded_set,
         )
     elif args.command == "convert":
         result = convert(
@@ -1012,6 +1035,7 @@ def main() -> None:
             storage_mode=args.storage_mode,
             camera_profile=args.camera_profile,
             workers=args.workers or None,
+            exclude_episodes=excluded_set,
         )
     else:
         result = validate_output(args.output.resolve(), source_root=args.source.resolve() if args.source else None)
