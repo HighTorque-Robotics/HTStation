@@ -95,11 +95,591 @@ export const updateBrowserUploadNotice = () => {
   if (bar) bar.style.setProperty("--progress-ratio", String(Math.max(0, Math.min(100, progress.percent)) / 100));
 };
 
+const pct = (value) => (Number.isFinite(Number(value)) ? `${(Number(value) * 100).toFixed(1)}%` : "--");
+const clamp01 = (value) => Math.max(0, Math.min(1, Number.isFinite(Number(value)) ? Number(value) : 0));
+
+const graspOutcomeLabel = (outcome) => ({
+  valid_grasp: "有效夹持",
+  empty_close: "空合",
+  unclosed: "未闭合",
+  unknown: "未知",
+}[outcome] || outcome || "未知");
+
+const gripperScaleLabel = (kinematics) => {
+  const scale = kinematics?.gripperScale;
+  const range = Array.isArray(kinematics?.gripperObservedRange)
+    ? `[${kinematics.gripperObservedRange[0]}, ${kinematics.gripperObservedRange[1]}]`
+    : "";
+  if (scale === "real_rad_0_2") return `真机 [0, 2] rad${range ? ` (实测 ${range})` : ""}`;
+  if (scale === "real_adaptive") return `真机自适应${range ? ` ${range}` : ""}`;
+  return `仿真归一化 [0, 1]${range ? ` (实测 ${range})` : ""}`;
+};
+
+const domainBadge = (domain) => (domain === "real"
+  ? `<span class="qc-domain-pill real">真机规则</span>`
+  : `<span class="qc-domain-pill sim">仿真规则</span>`);
+
+const renderJointRangeTrack = (joint) => {
+  const urdfLow = Number(joint.urdfLower);
+  const urdfHigh = Number(joint.urdfUpper);
+  const obsMin = Number(joint.min);
+  const obsMax = Number(joint.max);
+  const q01 = Number(joint.q01);
+  const q99 = Number(joint.q99);
+  const mean = Number(joint.mean);
+  const hasUrdf = Number.isFinite(urdfLow) && Number.isFinite(urdfHigh) && urdfHigh > urdfLow;
+  const domainLow = hasUrdf ? Math.min(urdfLow, obsMin) : obsMin - 0.1;
+  const domainHigh = hasUrdf ? Math.max(urdfHigh, obsMax) : obsMax + 0.1;
+  const span = Math.max(domainHigh - domainLow, 1e-4);
+  const toPct = (v) => (clamp01((v - domainLow) / span) * 100).toFixed(2);
+  const minLeft = toPct(obsMin);
+  const minWidth = Math.max(1.2, ((clamp01((obsMax - domainLow) / span) - clamp01((obsMin - domainLow) / span)) * 100)).toFixed(2);
+  const qLeft = toPct(q01);
+  const qWidth = Math.max(1.2, ((clamp01((q99 - domainLow) / span) - clamp01((q01 - domainLow) / span)) * 100)).toFixed(2);
+  const meanLeft = toPct(mean);
+  return `
+    <div class="qc-joint-row ${joint.nearLimit ? "alert" : ""}">
+      <div class="qc-joint-name">
+        <strong>${escapeHtml(joint.name)}</strong>
+        ${joint.priorityMonitor ? `<em class="qc-focus-tag">重点</em>` : ""}
+      </div>
+      <div class="qc-joint-track-cell">
+        <span class="qc-track-bound">${hasUrdf ? urdfLow.toFixed(2) : domainLow.toFixed(2)}</span>
+        <div class="qc-joint-track" title="URDF [${hasUrdf ? `${urdfLow}, ${urdfHigh}` : "--"}] · 实测 [${obsMin}, ${obsMax}] · q01-q99 [${q01}, ${q99}] · mean ${mean}">
+          <span class="qc-track-minmax" style="left:${minLeft}%;width:${minWidth}%"></span>
+          <span class="qc-track-iqr" style="left:${qLeft}%;width:${qWidth}%"></span>
+          <span class="qc-track-mean" style="left:${meanLeft}%"></span>
+        </div>
+        <span class="qc-track-bound right">${hasUrdf ? urdfHigh.toFixed(2) : domainHigh.toFixed(2)}</span>
+      </div>
+      <div class="qc-joint-nums">
+        <span><small>q01–q99</small> ${joint.q01} ~ ${joint.q99}</span>
+        <span><small>μ ± σ</small> ${joint.mean} ± ${joint.std}</span>
+      </div>
+      <div class="qc-joint-status">
+        ${joint.nearLimit ? `<span class="qc-badge-warn">贴近限位</span>` : `<span class="qc-badge-ok">正常</span>`}
+      </div>
+    </div>
+  `;
+};
+
+const renderQcReportTab = (selected, latestQc, qcDetail, activeQcJob, canEdit, otherDatasets) => {
+  const excludedSet = new Set((selected.excludedEpisodes || []).map((n) => Number(n)));
+  const reportDomain = qcDetail?.domain || latestQc?.domain || (selected.format === "robotwin-hdf5" ? "sim" : (selected.provider === "lerobot" || selected.format === "lerobot-v3" ? "real" : "sim"));
+  const isReal = reportDomain === "real";
+  const runToolbar = `
+    <div class="ds-wb-toolbar">
+      <div class="ds-wb-toolbar-info">
+        ${latestQc
+          ? `<strong>报告 ${escapeHtml(latestQc.id)}</strong>${domainBadge(reportDomain)}<span class="ds-meta-dot"></span><small>格式 ${escapeHtml(qcDetail?.structural?.format || selected.format || "--")} · H=${qcDetail?.actionHorizon || 50} · 夹爪 ${escapeHtml(gripperScaleLabel(qcDetail?.kinematics))}</small>`
+          : `<strong>入库质检配置</strong>${domainBadge(reportDomain)}<small>${isReal ? "真机规则：检测时间戳掉帧、主从跟随误差、首尾静止死区、URDF 限位与 AV1 Contact Sheet" : "仿真规则：检测指令/scene_info 对齐、{A}×{color} 覆盖、夹爪/URDF 限位、Action-Chunk 与 Contact Sheet"}</small>`}
+      </div>
+      ${canEdit ? `<div class="ds-wb-toolbar-controls">
+        <label class="qc-inline-field"><span>Action Horizon</span><input type="number" min="1" max="500" value="${Number(state.qcActionHorizon) || 50}" data-qc-horizon /></label>
+        <label class="qc-inline-field"><span>对照集 (norm_stats)</span><select data-qc-ref-dataset><option value="">不对比</option>${otherDatasets.map((item) => `<option value="${escapeHtml(item.id)}" ${state.qcReferenceDatasetId === item.id ? "selected" : ""}>${escapeHtml(item.name || item.id)} (${escapeHtml(item.format || "hdf5")})</option>`).join("")}</select></label>
+        <button type="button" class="primary-button" data-run-qc="${escapeHtml(selected.id)}" ${activeQcJob || selected.status !== "ready" ? "disabled" : ""}>${icon("activity")}${activeQcJob ? `质检中 ${activeQcJob.progress?.percent ?? 0}%` : (latestQc ? "重新质检" : "运行入库质检")}</button>
+      </div>` : ""}
+    </div>
+  `;
+
+  if (!latestQc) {
+    return `${runToolbar}<section class="panel ds-wb-empty-panel"><div class="qc-empty-state"><span>${icon("activity")}</span><h3>尚未运行入库质检</h3><p>点击上方「运行入库质检」，系统将按${isReal ? "真机" : "仿真"}规则自动扫描所有 Episode，生成 L1–L3 指标、URDF 关节限位分布以及 L4 视觉 Contact Sheet。</p></div></section>`;
+  }
+  if (!qcDetail) {
+    return `${runToolbar}<section class="panel ds-wb-empty-panel"><div class="qc-empty-state"><span>${icon("activity")}</span><h3>正在加载质检报告 ${escapeHtml(latestQc.id)}...</h3></div></section>`;
+  }
+
+  const summary = qcDetail.summary || latestQc.summary || {};
+  const labels = qcDetail.labels || {};
+  const distribution = qcDetail.distribution || {};
+  const kinematics = qcDetail.kinematics || {};
+  const telemetry = qcDetail.telemetry || {};
+  const tsTel = telemetry.timestamp || {};
+  const trackTel = telemetry.trackingError || {};
+  const idleTel = telemetry.idleDeadtime || {};
+  const chunk = qcDetail.actionChunk || {};
+  const normAudit = qcDetail.normStatsAudit || {};
+  const outcomes = kinematics.graspOutcomeCounts || {};
+  const joints = kinematics.joints || [];
+  const combos = distribution.taskCombinations || [];
+  const armSides = distribution.armSideCoverage || {};
+  const labelErrorCount = (labels.placeholderErrors || 0) + (labels.sceneInfoMismatches || 0);
+  const realPromptWarnings = labels.trivialPromptWarnings || 0;
+
+  const outcomeTotal = Math.max(1, (outcomes.valid_grasp || 0) + (outcomes.empty_close || 0) + (outcomes.unclosed || 0) + (outcomes.unknown || 0));
+  const validPct = ((outcomes.valid_grasp || 0) / outcomeTotal * 100).toFixed(1);
+  const emptyPct = ((outcomes.empty_close || 0) / outcomeTotal * 100).toFixed(1);
+  const unclosedPct = ((outcomes.unclosed || 0) / outcomeTotal * 100).toFixed(1);
+  const unknownPct = ((outcomes.unknown || 0) / outcomeTotal * 100).toFixed(1);
+
+  const validAnchorPct = (clamp01(chunk.validAnchorRate ?? summary.validAnchorRate ?? 0) * 100).toFixed(1);
+  const clampPct = (clamp01(chunk.boundaryClampRate ?? summary.boundaryClampRate ?? 0) * 100).toFixed(1);
+  const graspTermPct = (clamp01(chunk.graspTerminalCompletionRate ?? 0) * 100).toFixed(1);
+  const placeTermPct = (clamp01(chunk.placeTerminalCompletionRate ?? 0) * 100).toFixed(1);
+  const totalEpCount = Number(summary.episodeCount ?? 0);
+  const failedEpCount = Number(summary.failedEpisodeCount ?? 0);
+  const warnEpCount = Number(summary.warnEpisodeCount ?? Math.max(0, (summary.flaggedEpisodeCount ?? 0) - failedEpCount));
+  const cleanEpCount = Number(summary.cleanEpisodeCount ?? Math.max(0, totalEpCount - failedEpCount - warnEpCount));
+  const usableRate = summary.usableRate ?? (totalEpCount ? (totalEpCount - failedEpCount) / totalEpCount : 0);
+  const cleanBarPct = totalEpCount ? (cleanEpCount / totalEpCount * 100).toFixed(1) : "0";
+  const warnBarPct = totalEpCount ? (warnEpCount / totalEpCount * 100).toFixed(1) : "0";
+  const deadtimePct = (clamp01(idleTel.deadtimeRate ?? 0) * 100).toFixed(1);
+  const epLen = telemetry.episodeLength || {};
+  const pvSummary = kinematics.physicsValidation || {};
+  const endposeZ = kinematics.endposeZRange;
+  const dropAlert = (tsTel.dropFrameCount || 0) > 0 || (tsTel.nonMonotonicCount || 0) > 0;
+  const trackAlert = trackTel.checked && ((trackTel.p99Rad || 0) > 0.35 || (trackTel.maxRad || 0) > 0.8);
+  const idleAlert = (idleTel.deadtimeRate || 0) > 0.35;
+
+  const verdictTone = failedEpCount > 0 || latestQc.status === "failed"
+    ? "error"
+    : latestQc.status === "warn" || warnEpCount > 0
+      ? "warn"
+      : "ok";
+  const verdictTitle = verdictTone === "ok"
+    ? "质检通过 · 可直接导出用于训练"
+    : verdictTone === "warn"
+      ? `整体可用（${totalEpCount - failedEpCount}/${totalEpCount} 条无硬错误），存在 ${warnEpCount || (qcDetail.warnings?.length || 0)} 项复核提醒`
+      : `检出 ${failedEpCount} 条硬错误轨迹，建议排除后再导出`;
+  const verdictHint = verdictTone === "ok"
+    ? (isReal ? "真机帧率、夹爪、指令与 URDF 限位均正常，可直接点击右上角「清洗并导出 v2.1」。" : "仿真指令对齐、夹爪与关节限位均正常，可直接转换为 LeRobot v2.1。")
+    : verdictTone === "warn"
+      ? (isReal
+        ? `${realPromptWarnings ? "检测到占位任务指令，导出 v2.1 时可直接覆盖指令；" : ""}${(idleTel.deadtimeRate || 0) > 0.15 ? "首尾静止死区可在导出 v2.1 时勾选自动裁剪。" : "请复核下方告警与 URDF 限位后决定是否导出。"}`
+        : "存在非阻断告警（如夹爪/限位/分布偏斜），建议到 Contact Sheet 快速复核后导出。")
+      : "请点击右侧按钮一键标记异常轨迹并保存排除清单，导出 LeRobot v2.1 时会自动跳过损坏轨迹。";
+
+  const fourthKpiCard = isReal
+    ? `<article class="qc-wb-kpi-card ${dropAlert || realPromptWarnings > 0 ? "alert" : ""}">
+        <div class="qc-wb-kpi-head"><small>真机帧率与指令质量</small><em>${telemetry.nominalFps ? `${telemetry.nominalFps} FPS 标称` : "真机遥测"}</em></div>
+        <strong>${tsTel.effectiveFps != null ? `${tsTel.effectiveFps} FPS` : "--"}</strong>
+        <div class="qc-mini-bar"><i class="${dropAlert ? "err" : "ok"}" style="width:${Math.max(10, 100 - (tsTel.dropFrameRate || 0) * 100).toFixed(1)}%"></i></div>
+        <span>掉帧 ${tsTel.dropFrameCount || 0} 次 · 最大 dt ${tsTel.maxDtMs != null ? `${tsTel.maxDtMs}ms` : "--"}${realPromptWarnings ? ` · 占位指令 ${realPromptWarnings}` : ""}</span>
+      </article>`
+    : `<article class="qc-wb-kpi-card ${labelErrorCount > 0 ? "alert" : ""}">
+        <div class="qc-wb-kpi-head"><small>L1 指令与场景校验</small><em>${labels.uniqueTaskCount || 0} 条唯一指令</em></div>
+        <strong>${labelErrorCount === 0 ? "0 项错误" : `${labelErrorCount} 项错误`}</strong>
+        <div class="qc-mini-bar"><i class="${labelErrorCount === 0 ? "ok" : "err"}" style="width:100%"></i></div>
+        <span>占位符错误 ${labels.placeholderErrors || 0} · scene_info 错配 ${labels.sceneInfoMismatches || 0}</span>
+      </article>`;
+
+  const domainSpecificLeftContent = isReal
+    ? `<div class="qc-real-telemetry-grid">
+        <div class="qc-tel-tile ${dropAlert ? "warn" : ""}">
+          <small>时间戳抖动 / 掉帧</small>
+          <strong>${tsTel.dropFrameCount || 0} 次掉帧</strong>
+          <span>P99 dt ${tsTel.p99DtMs != null ? `${tsTel.p99DtMs} ms` : "--"} · 峰值 ${tsTel.maxDtMs != null ? `${tsTel.maxDtMs} ms` : "--"}</span>
+        </div>
+        <div class="qc-tel-tile ${trackAlert ? "warn" : ""}">
+          <small>主从跟随误差 |action - state|</small>
+          <strong>${trackTel.checked ? `${trackTel.p99Rad} rad` : "--"}</strong>
+          <span>${trackTel.checked ? `均值 ${trackTel.meanRad} · 峰值 ${trackTel.maxRad} rad` : "未检测到跟随通道"}</span>
+        </div>
+        <div class="qc-tel-tile ${idleAlert ? "warn" : ""}">
+          <small>首尾静止等待死区</small>
+          <strong>${deadtimePct}%</strong>
+          <span>死区 ${idleTel.deadtimeFrames || 0} 帧 · 总静止帧 ${pct(idleTel.staticFrameRate)}</span>
+        </div>
+      </div>
+      ${epLen.maxFrames ? `<div class="qc-sub-block">
+        <small>轨迹长度分布</small>
+        <div class="qc-chip-row">
+          <span class="qc-chip">最短<b>${epLen.minFrames} 帧</b>${epLen.minDurationSec != null ? ` (${epLen.minDurationSec}s)` : ""}</span>
+          <span class="qc-chip">中位<b>${epLen.medianFrames} 帧</b></span>
+          <span class="qc-chip">最长<b>${epLen.maxFrames} 帧</b>${epLen.maxDurationSec != null ? ` (${epLen.maxDurationSec}s)` : ""}</span>
+        </div>
+      </div>` : ""}`
+    : `${(pvSummary.checked > 0 || endposeZ) ? `<div class="qc-sub-block">
+        <small>仿真物理与末端高度校验</small>
+        <div class="qc-chip-row">
+          ${pvSummary.checked > 0 ? `<span class="qc-chip ${pvSummary.failed > 0 ? "warn" : "ok"}">physics_validation<b>${pvSummary.passed}/${pvSummary.checked} 通过</b></span>` : ""}
+          ${endposeZ ? `<span class="qc-chip ${endposeZ[0] < -0.02 ? "warn" : ""}">末端 Z 范围<b>${endposeZ[0]} ~ ${endposeZ[1]} m</b></span>` : ""}
+          ${epLen.maxFrames ? `<span class="qc-chip">帧长范围<b>${epLen.minFrames} ~ ${epLen.maxFrames} 帧</b></span>` : ""}
+        </div>
+      </div>` : ""}
+      <div class="qc-sub-block">
+        <small>执行臂分布</small>
+        <div class="qc-chip-row">
+          ${Object.entries(armSides).length
+            ? Object.entries(armSides).map(([side, count]) => `<span class="qc-chip">臂向 ${escapeHtml(side)}<b>${count}</b></span>`).join("")
+            : `<span class="qc-chip">暂无臂向统计</span>`}
+        </div>
+      </div>
+      ${combos.length ? `<div class="qc-sub-block">
+        <small>任务组合覆盖（{A} × {color}，共 ${combos.length} 种）</small>
+        <div class="qc-chip-row">${combos.slice(0, 24).map((item) => `<span class="qc-chip">${escapeHtml(item.combination)}<b>${item.count}</b></span>`).join("")}</div>
+      </div>` : ""}`;
+
+  return `
+    ${runToolbar}
+
+    <div class="qc-verdict-banner ${verdictTone}">
+      <div class="qc-verdict-copy">
+        <strong>${escapeHtml(verdictTitle)}</strong>
+        <small>${escapeHtml(verdictHint)}</small>
+      </div>
+      <div class="qc-verdict-actions">
+        ${canEdit && (failedEpCount > 0 || warnEpCount > 0) ? `<button type="button" class="ghost-button compact" data-asset-tab="contact">前往视觉复核</button>` : ""}
+        ${canEdit && selected.status === "ready" && !isConvertedDataset(selected) ? `<button type="button" class="secondary-button compact" data-convert-dataset="${escapeHtml(selected.id)}">${isReal ? "清洗并导出 v2.1" : "导出 LeRobot v2.1"}</button>` : ""}
+      </div>
+    </div>
+
+    <section class="qc-wb-kpis">
+      <article class="qc-wb-kpi-card">
+        <div class="qc-wb-kpi-head"><small>Episode 可用率</small><span class="qc-status-badge ${escapeHtml(latestQc.status || "passed")}">${escapeHtml(qcStatusLabel(latestQc.status))}</span></div>
+        <strong>${pct(usableRate)}</strong>
+        <div class="qc-mini-bar dual"><i class="ok" style="width:${cleanBarPct}%"></i><i class="warn" style="width:${warnBarPct}%"></i></div>
+        <span>无告警 ${cleanEpCount} · 仅告警 ${warnEpCount} · 硬错误 ${failedEpCount} · 已排除 ${excludedSet.size}</span>
+      </article>
+      <article class="qc-wb-kpi-card">
+        <div class="qc-wb-kpi-head"><small>Action-Chunk 有效锚点</small><em>H = ${qcDetail.actionHorizon || 50}</em></div>
+        <strong>${pct(chunk.validAnchorRate ?? summary.validAnchorRate)}</strong>
+        <div class="qc-mini-bar dual"><i class="info" style="width:${validAnchorPct}%"></i><i class="warn" style="width:${clampPct}%"></i></div>
+        <span>有效窗口 ${validAnchorPct}% · 末尾 clamp ${clampPct}%</span>
+      </article>
+      <article class="qc-wb-kpi-card">
+        <div class="qc-wb-kpi-head"><small>Chunk 末端完成率</small><em>抓取 / 放置</em></div>
+        <strong>${pct(chunk.graspTerminalCompletionRate)} <span class="qc-kpi-slash">/</span> ${pct(chunk.placeTerminalCompletionRate)}</strong>
+        <div class="qc-mini-bar-pair">
+          <div class="qc-mini-bar"><i class="ok" style="width:${graspTermPct}%"></i></div>
+          <div class="qc-mini-bar"><i class="info" style="width:${placeTermPct}%"></i></div>
+        </div>
+        <span>抓取闭合完成 ${graspTermPct}% · 放置张开完成 ${placeTermPct}%</span>
+      </article>
+      ${fourthKpiCard}
+    </section>
+
+    <div class="qc-wb-two-col">
+      <section class="panel qc-wb-card">
+        <div class="panel-heading"><div><span>${isReal ? "真机夹爪门控与采集遥测" : "L1 / L2 夹爪门控与分布覆盖"}</span><small>${isReal ? "抓取有效性、时间戳稳定度、主从跟随与首尾静止死区" : "抓取有效性占比、左右臂分布与任务组合覆盖"}</small></div></div>
+        <div class="qc-wb-card-body">
+          <div class="qc-stacked-wrap">
+            <div class="qc-stacked-bar" aria-label="夹爪门控占比">
+              ${(outcomes.valid_grasp || 0) ? `<i class="ok" style="width:${validPct}%" title="有效夹持 ${outcomes.valid_grasp}"></i>` : ""}
+              ${(outcomes.empty_close || 0) ? `<i class="warn" style="width:${emptyPct}%" title="空合 ${outcomes.empty_close}"></i>` : ""}
+              ${(outcomes.unclosed || 0) ? `<i class="err" style="width:${unclosedPct}%" title="未闭合 ${outcomes.unclosed}"></i>` : ""}
+              ${(outcomes.unknown || 0) ? `<i class="muted" style="width:${unknownPct}%" title="未知 ${outcomes.unknown}"></i>` : ""}
+            </div>
+            <div class="qc-stacked-legend">
+              <span><i class="dot ok"></i>有效夹持 <b>${outcomes.valid_grasp || 0}</b></span>
+              <span><i class="dot warn"></i>空合 <b>${outcomes.empty_close || 0}</b></span>
+              <span><i class="dot err"></i>未闭合 <b>${outcomes.unclosed || 0}</b></span>
+              ${(outcomes.unknown || 0) ? `<span><i class="dot muted"></i>未知 <b>${outcomes.unknown}</b></span>` : ""}
+            </div>
+          </div>
+
+          ${domainSpecificLeftContent}
+        </div>
+      </section>
+
+      <section class="panel qc-wb-card">
+        <div class="panel-heading"><div><span>全局问题告警与跨集 norm_stats 审计</span><small>L1 结构 / L2 物理 / L3 对照集包络检测</small></div></div>
+        <div class="qc-wb-card-body">
+          ${(qcDetail.issues?.length || qcDetail.warnings?.length)
+            ? `<div class="qc-alert-list">
+                ${(qcDetail.issues || []).map((msg) => `<div class="qc-alert-item error">${icon("x")}<span>${escapeHtml(msg)}</span></div>`).join("")}
+                ${(qcDetail.warnings || []).map((msg) => `<div class="qc-alert-item warn">${icon("activity")}<span>${escapeHtml(msg)}</span></div>`).join("")}
+              </div>`
+            : `<div class="qc-ok-banner">${icon("wifi")}<div><strong>未检出结构错误或全局告警</strong><small>所有 Episode 的指令对齐、夹爪闭合和关节限位均符合当前入库标准。</small></div></div>`}
+
+          <div class="qc-sub-block">
+            <small>L3 跨集 norm_stats 分布对照</small>
+            ${normAudit.compared
+              ? (normAudit.alerts?.length
+                ? `<div class="qc-alert-list">${normAudit.alerts.map((a) => `<div class="qc-alert-item warn">${icon("activity")}<span>${escapeHtml(a.message)}</span></div>`).join("")}</div>`
+                : `<div class="qc-ok-banner compact">${icon("wifi")}<span>相对对照集 ${escapeHtml(normAudit.referenceDatasetId || "")}，全部维度均落在 q01–q99 安全包络内。</span></div>`)
+              : `<div class="qc-muted-hint">未指定对照集。可在上方「对照集 (norm_stats)」选择一个同任务基准数据集并重新质检，检查分布偏移。</div>`}
+          </div>
+        </div>
+      </section>
+    </div>
+
+    ${joints.length ? `<section class="panel qc-wb-card qc-joint-tracks-card">
+      <div class="panel-heading">
+        <div><span>L2 关节分布与 URDF 物理限位可视化</span><small>按轴对比实测范围 [min, max]、主体分布 [q01, q99]、均值 μ 与 URDF 机械限位（J1/J2/J3 为重点防限位监控轴）</small></div>
+        <div class="qc-track-legend">
+          <span><i class="swatch minmax"></i>实测 [min, max]</span>
+          <span><i class="swatch iqr"></i>主体 [q01, q99]</span>
+          <span><i class="swatch mean"></i>均值 μ</span>
+        </div>
+      </div>
+      <div class="qc-joint-tracks">
+        ${joints.map(renderJointRangeTrack).join("")}
+      </div>
+    </section>` : ""}
+  `;
+};
+
+const renderContactSheetTab = (selected, latestQc, qcDetail, canEdit) => {
+  if (!latestQc || !qcDetail) {
+    return `<section class="panel ds-wb-empty-panel"><div class="qc-empty-state"><span>${icon("monitor")}</span><h3>暂无 Contact Sheet 抽帧</h3><p>请先点击上方「运行入库质检」，系统会自动按相机视角抽取每条轨迹的 t0 / mid / end 关键帧，并将黑屏、模糊或异常帧置顶排序。</p></div></section>`;
+  }
+  const sheet = qcDetail.visualContactSheet || {};
+  const cameras = sheet.cameras || [];
+  const activeCamera = cameras.includes(state.qcContactCamera) ? state.qcContactCamera : (cameras[0] || "");
+  const activeSlot = ["t0", "mid", "end"].includes(state.qcContactSlot) ? state.qcContactSlot : "t0";
+  const excludedSet = new Set((selected.excludedEpisodes || []).map((n) => Number(n)));
+  const episodesBySeq = new Map((qcDetail.episodes || []).map((ep) => [Number(ep.sequence), ep]));
+  const allOrdered = (sheet.sortedSequences || []).length
+    ? sheet.sortedSequences
+    : (qcDetail.episodes || []).map((ep) => Number(ep.sequence));
+  const orderedSequences = state.qcContactOnlyAnomaly
+    ? allOrdered.filter((seq) => {
+      const ep = episodesBySeq.get(Number(seq));
+      return ep && ((ep.visualAnomalyScore || 0) > 0 || ep.status !== "passed" || excludedSet.has(Number(seq)));
+    })
+    : allOrdered;
+  const slotLabels = { t0: "t0 首帧", mid: "mid 中段", end: "end 末帧" };
+
+  return `
+    <div class="ds-wb-toolbar">
+      <div class="qc-contact-filters">
+        <label class="qc-inline-field"><span>相机视角</span><select data-qc-contact-camera>${cameras.map((cam) => `<option value="${escapeHtml(cam)}" ${cam === activeCamera ? "selected" : ""}>${escapeHtml(cam)}</option>`).join("") || `<option value="">无图像视角</option>`}</select></label>
+        <div class="qc-slot-tabs">${["t0", "mid", "end"].map((slot) => `<button type="button" class="qc-slot-tab ${slot === activeSlot ? "active" : ""}" data-qc-contact-slot="${slot}">${slotLabels[slot]}</button>`).join("")}</div>
+        <label class="qc-exclude-toggle qc-filter-checkbox"><input type="checkbox" data-qc-only-anomaly ${state.qcContactOnlyAnomaly ? "checked" : ""} /><span>仅看异常或已排除</span></label>
+      </div>
+      ${canEdit ? `<div class="qc-contact-save">
+        <button type="button" class="ghost-button compact" data-qc-select-flagged="${escapeHtml(selected.id)}">一键勾选异常项</button>
+        <button type="button" class="primary-button" data-save-qc-review="${escapeHtml(selected.id)}">保存排除清单 (${excludedSet.size})</button>
+      </div>` : ""}
+    </div>
+
+    <div class="qc-contact-note">共显示 ${orderedSequences.length} / ${allOrdered.length} 条轨迹（已按视觉异常分置顶排序）；勾选「标记排除」并保存后，转换 LeRobot v2.1 时会自动跳过，源 HDF5 保持只读。</div>
+
+    ${orderedSequences.length ? `<div class="qc-contact-grid full-width">
+      ${orderedSequences.map((seq) => {
+        const ep = episodesBySeq.get(Number(seq));
+        if (!ep) return "";
+        const relPath = ep.thumbnails?.[activeCamera]?.[activeSlot] || null;
+        const isExcluded = excludedSet.has(Number(seq));
+        const hasAnomaly = (ep.visualAnomalyScore || 0) > 0 || ep.status !== "passed";
+        return `<article class="qc-contact-card ${hasAnomaly ? "anomaly" : ""} ${isExcluded ? "excluded" : ""}">
+          <div class="qc-contact-thumb">
+            ${relPath ? `<img src="${api.getQcReportArtifactUrl(latestQc.id, relPath)}" alt="Episode ${seq} ${activeCamera} ${activeSlot}" loading="lazy" />` : `<div class="qc-thumb-empty">无抽帧</div>`}
+            <span class="qc-thumb-badge">#${seq}</span>
+            ${(ep.visualAnomalyScore || 0) > 0 ? `<span class="qc-thumb-alert">视觉异常 ${ep.visualAnomalyScore}</span>` : isExcluded ? `<span class="qc-thumb-alert excluded">已排除</span>` : ""}
+          </div>
+          <div class="qc-contact-meta">
+            <strong>${escapeHtml(graspOutcomeLabel(ep.graspOutcome))} · ${ep.frames} 帧</strong>
+            <small title="${escapeHtml(ep.instruction || "")}">${escapeHtml(ep.instruction || "--")}</small>
+            ${ep.visualFlags?.length ? `<small class="qc-flag-text">${escapeHtml(ep.visualFlags.slice(0, 2).join(" / "))}</small>` : ""}
+          </div>
+          <div class="qc-contact-actions">
+            ${canEdit ? `<label class="qc-exclude-toggle"><input type="checkbox" data-qc-exclude-seq="${seq}" ${isExcluded ? "checked" : ""} /><span>标记排除</span></label>` : "<span></span>"}
+            <button type="button" class="ghost-button" data-qc-open-ep="${seq}" data-qc-dataset="${escapeHtml(selected.id)}">轨迹回放</button>
+          </div>
+        </article>`;
+      }).join("")}
+    </div>` : `<section class="panel ds-wb-empty-panel"><div class="qc-empty-state"><span>${icon("monitor")}</span><h3>当前筛选条件下无匹配轨迹</h3><p>取消勾选「仅看异常或已排除」即可查看全部抽帧卡片。</p></div></section>`}
+  `;
+};
+
+const renderEpisodesTab = (selected, qcDetail, selectedEpisodes, canEdit) => {
+  const excludedSet = new Set((selected.excludedEpisodes || []).map((n) => Number(n)));
+  const isReal = (qcDetail?.domain || (selected.format === "lerobot-v3" || selected.provider === "lerobot" ? "real" : "sim")) === "real";
+  const rows = qcDetail?.episodes?.length
+    ? qcDetail.episodes.map((ep) => ({
+      sequence: Number(ep.sequence),
+      status: ep.status || "passed",
+      graspOutcome: ep.graspOutcome || "unknown",
+      frames: ep.frames ?? 0,
+      maxStepRad: ep.maxJointStepRad ?? null,
+      idleRate: ep.chunk?.idleDeadtimeRate ?? null,
+      trackingP99: ep.trackingError?.p99Rad ?? null,
+      dropCount: ep.timestampTelemetry?.dropFrameCount ?? null,
+      visualScore: ep.visualAnomalyScore || 0,
+      visualFlags: ep.visualFlags || [],
+      instruction: ep.instruction || "--",
+      notes: [...(ep.issues || []), ...(ep.warnings || [])],
+    }))
+    : selectedEpisodes.map((ep, idx) => ({
+      sequence: Number.isFinite(Number(ep.sequence)) ? Number(ep.sequence) : idx,
+      status: ep.quality === "passed" ? "passed" : "pending",
+      graspOutcome: "unknown",
+      frames: ep.frames ?? 0,
+      maxStepRad: null,
+      idleRate: null,
+      trackingP99: null,
+      dropCount: null,
+      visualScore: 0,
+      visualFlags: [],
+      instruction: ep.task || ep.taskName || selected.taskName || "--",
+      notes: [],
+    }));
+
+  const flaggedCount = rows.filter((r) => r.status !== "passed" && r.status !== "pending").length;
+  const excludedCount = rows.filter((r) => excludedSet.has(r.sequence)).length;
+  const filter = ["all", "flagged", "excluded"].includes(state.qcEpisodeFilter) ? state.qcEpisodeFilter : "all";
+  const filtered = rows.filter((r) => {
+    if (filter === "flagged") return r.status !== "passed" && r.status !== "pending";
+    if (filter === "excluded") return excludedSet.has(r.sequence);
+    return true;
+  });
+
+  return `
+    <div class="ds-wb-toolbar">
+      <div class="asset-filters compact">
+        <button type="button" class="asset-filter ${filter === "all" ? "active" : ""}" data-qc-ep-filter="all">全部轨迹<b>${rows.length}</b></button>
+        <button type="button" class="asset-filter ${filter === "flagged" ? "active" : ""}" data-qc-ep-filter="flagged">质检异常<b>${flaggedCount}</b></button>
+        <button type="button" class="asset-filter ${filter === "excluded" ? "active" : ""}" data-qc-ep-filter="excluded">已排除<b>${excludedCount}</b></button>
+      </div>
+      ${canEdit ? `<div class="ds-wb-toolbar-controls">
+        <button type="button" class="ghost-button compact" data-qc-select-flagged="${escapeHtml(selected.id)}">一键勾选异常项</button>
+        <button type="button" class="primary-button" data-save-qc-review="${escapeHtml(selected.id)}">保存排除清单 (${excludedSet.size})</button>
+      </div>` : ""}
+    </div>
+
+    <section class="panel ds-table-panel">
+      ${filtered.length ? `<div class="qc-table-wrap borderless"><table class="ds-table qc-ep-table">
+        <thead><tr><th>Episode</th><th>质检状态</th><th>夹爪判定</th><th>帧数</th><th>${isReal ? "首尾死区 / 掉帧" : "最大单步跳变"}</th><th>${isReal ? "主从跟随 P99" : "视觉 / 告警"}</th><th>${isReal ? "告警 / 指令" : "指令文本"}</th>${canEdit ? `<th>排除</th>` : ""}<th class="align-right">操作</th></tr></thead>
+        <tbody>
+          ${filtered.map((row) => {
+            const isExcluded = excludedSet.has(row.sequence);
+            const statusClass = isExcluded ? "failed" : row.status === "passed" ? "passed" : row.status === "pending" ? "pending" : "warn";
+            const statusText = isExcluded ? "已排除" : row.status === "passed" ? "通过" : row.status === "pending" ? "待质检" : "异常";
+            const alertSummary = [...row.visualFlags, ...row.notes].slice(0, 2).join(" · ");
+            return `<tr class="${isExcluded ? "row-excluded" : row.status !== "passed" && row.status !== "pending" ? "row-flagged" : ""}">
+              <td><strong>#${row.sequence}</strong></td>
+              <td><span class="qc-status-badge ${statusClass}">${statusText}</span></td>
+              <td>${escapeHtml(graspOutcomeLabel(row.graspOutcome))}</td>
+              <td>${row.frames || "--"}</td>
+              <td>${isReal ? `${row.idleRate != null ? pct(row.idleRate) : "--"} / ${row.dropCount != null ? `${row.dropCount} 帧` : "--"}` : (row.maxStepRad != null ? `${Number(row.maxStepRad).toFixed(3)} rad` : "--")}</td>
+              <td class="qc-ep-alert-cell">${isReal ? (row.trackingP99 != null ? `${Number(row.trackingP99).toFixed(3)} rad` : "--") : (alertSummary ? `<span class="qc-flag-text">${escapeHtml(alertSummary)}</span>` : `<span class="muted">正常</span>`)}</td>
+              <td class="qc-ep-instr-cell" title="${escapeHtml(alertSummary ? `${alertSummary} | ${row.instruction}` : row.instruction)}">${isReal && alertSummary ? `<span class="qc-flag-text">${escapeHtml(alertSummary)}</span>` : escapeHtml(row.instruction)}</td>
+              ${canEdit ? `<td><label class="qc-exclude-toggle"><input type="checkbox" data-qc-exclude-seq="${row.sequence}" ${isExcluded ? "checked" : ""} /><span>排除</span></label></td>` : ""}
+              <td class="align-right"><button type="button" class="ghost-button compact" data-qc-open-ep="${row.sequence}" data-qc-dataset="${escapeHtml(selected.id)}">轨迹回放</button></td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table></div>` : `<div class="qc-empty-state"><span>${icon("layers")}</span><h3>暂无符合条件的轨迹</h3></div>`}
+    </section>
+  `;
+};
+
+const renderOverviewFilesTab = (selected, selectedOwner, selectedEpisodes, selectedFiles, selectedSize, excludedCount) => `
+  <div class="qc-wb-two-col">
+    <section class="panel qc-wb-card">
+      <div class="panel-heading"><div><span>元信息与数据血缘</span><small>${escapeHtml(selected.id)}</small></div></div>
+      <div class="qc-wb-card-body">
+        <div class="asset-detail-grid wb-meta-grid">
+          <div><small>数据类型</small><strong>${escapeHtml(datasetKindLabel(selected))}</strong></div>
+          <div><small>数据格式</small><strong>${escapeHtml(selected.format || "robotwin-hdf5")}</strong></div>
+          <div><small>质检状态</small><strong>${escapeHtml(qcStatusLabel(selected.qcStatus))}</strong></div>
+          <div><small>采集人</small><strong>${escapeHtml(selectedOwner)}</strong></div>
+          <div><small>采集工位</small><strong>${escapeHtml(selected.stationId || "--")}</strong></div>
+          <div><small>采集场景</small><strong>${escapeHtml(selected.taskName || "--")}</strong></div>
+          <div><small>任务配置</small><strong>${escapeHtml(selected.taskConfig || "--")}</strong></div>
+          <div><small>轨迹数量</small><strong>${selected.episodeCount || selectedEpisodes.length}${excludedCount ? `（已排除 ${excludedCount}）` : ""}</strong></div>
+          <div><small>数据大小</small><strong>${formatBytes(selectedSize)}</strong></div>
+          ${isConvertedDataset(selected) ? `<div><small>转换策略</small><strong>${escapeHtml(selected.conversionPolicy || selected.strategy || "--")}</strong></div><div><small>来源数据集</small><strong>${escapeHtml(selected.sourceDatasetName || selected.sourceDatasetId || "--")}</strong></div>` : ""}
+        </div>
+        ${excludedCount ? `<div class="asset-detail-note">${icon("layers")}人工复核已标记排除 ${excludedCount} 条轨迹（#${selected.excludedEpisodes.join(", #")}）；执行 HDF5 → LeRobot v2.1 转换时将自动跳过，源 HDF5 保持只读。</div>` : ""}
+      </div>
+    </section>
+
+    <section class="panel qc-wb-card">
+      <div class="panel-heading"><div><span>归档下载与文件清单</span><small>${selectedFiles.length ? `共 ${selectedFiles.length} 个文件` : "暂无文件"}</small></div></div>
+      <div class="qc-wb-card-body">
+        ${selectedFiles.length ? `
+          <div class="asset-download-card">
+            <span class="asset-download-icon">${icon("archive")}</span>
+            <div class="asset-download-copy"><strong>完整数据集归档</strong><span>${selectedFiles.length} 个文件 · ${formatBytes(selectedSize)}</span><small>包含完整目录结构，已自动排除 .cache 缓存文件</small></div>
+            <a class="asset-download-button" href="${api.getDatasetArchiveUrl(selected.id)}" download aria-label="下载完整数据集 ZIP">${icon("download")}<span>下载 ZIP</span></a>
+          </div>
+          <div class="ds-file-list">
+            ${selectedFiles.slice(0, 15).map((file) => `<div class="ds-file-row"><span title="${escapeHtml(file.path)}">${escapeHtml(file.path)}</span><small>${formatBytes(file.sizeBytes || 0)}</small></div>`).join("")}
+            ${selectedFiles.length > 15 ? `<div class="ds-file-more">其余 ${selectedFiles.length - 15} 个文件已折叠，下载 ZIP 可获取完整目录。</div>` : ""}
+          </div>
+        ` : `<div class="asset-file-empty">该数据集暂无可下载文件。</div>`}
+      </div>
+    </section>
+  </div>
+`;
+
+const renderDatasetWorkbench = (selected) => {
+  const datasets = state.datasets || [];
+  const episodes = state.episodes || [];
+  const qcReports = state.qcReports || [];
+  const selectedEpisodes = state.assetEpisodes?.datasetId === selected.id
+    ? state.assetEpisodes.items
+    : episodes.filter((episode) => episode.datasetId === selected.id);
+  const selectedFiles = state.assetFiles.length && state.assetDetailId === selected.id
+    ? state.assetFiles
+    : selected.manifest?.files || [];
+  const selectedSize = selectedFiles.length
+    ? selectedFiles.reduce((sum, file) => sum + (Number(file.sizeBytes) || 0), 0)
+    : Number(selected.manifest?.totalBytes) || selectedEpisodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
+  const selectedOwner = selected.requestedByName || selected.requestedBy || "--";
+  const latestQc = qcReports.find((item) => item.id === selected.latestQcReportId || item.datasetId === selected.id) || null;
+  const qcDetail = latestQc ? (state.qcReportCache?.[latestQc.id]?.detail || null) : null;
+  const canEdit = ["admin", "operator"].includes(state.currentUser?.role);
+  const activeConversionJob = (state.jobs || []).find((job) => job.kind === "dataset.conversion" && job.spec?.sourceDatasetId === selected.id && ["queued", "preparing", "running"].includes(job.status));
+  const activeQcJob = (state.jobs || []).find((job) => job.kind === "dataset.qc" && job.spec?.datasetId === selected.id && ["queued", "preparing", "running"].includes(job.status));
+  const canConvert = Boolean(selected.status === "ready" && !isConvertedDataset(selected) && canEdit);
+  const excludedCount = (selected.excludedEpisodes || []).length;
+  const otherDatasets = datasets.filter((item) => item.id !== selected.id && item.status === "ready");
+  const detailTab = ["qc", "contact", "episodes", "overview"].includes(state.assetDetailTab) ? state.assetDetailTab : "qc";
+  const epCount = selected.episodeCount || selectedEpisodes.length;
+
+  return `
+    <div class="ds-workbench">
+      <div class="ds-wb-breadcrumb">
+        <button type="button" class="ghost-button compact" data-dataset-workbench-back>${icon("chevron")}返回数据集列表</button>
+        <span class="ds-wb-id-pill">${escapeHtml(selected.id)}</span>
+        <span class="asset-status ${assetStatusClass(selected.status)}">${assetStatusLabel(selected.status)}</span>
+        <span class="qc-status-badge ${escapeHtml(selected.qcStatus || "pending")}">质检：${escapeHtml(qcStatusLabel(selected.qcStatus))}</span>
+      </div>
+
+      <header class="ds-wb-header">
+        <div class="ds-wb-title">
+          <span class="asset-detail-icon ${assetStatusClass(selected.status)}">${icon("database")}</span>
+          <div>
+            <h1>${escapeHtml(selected.name)}</h1>
+            <p>${escapeHtml(datasetKindLabel(selected))} · ${escapeHtml(selected.taskName || "--")} · 工位 ${escapeHtml(selected.stationId || "--")} · 格式 ${escapeHtml(selected.format || "robotwin-hdf5")} · ${epCount} 条轨迹 · ${formatBytes(selectedSize)}</p>
+          </div>
+        </div>
+        <div class="ds-wb-actions">
+          ${canEdit && selected.status === "ready" ? `<button type="button" class="secondary-button" data-run-qc="${escapeHtml(selected.id)}" ${activeQcJob ? "disabled" : ""}>${icon("activity")}${activeQcJob ? `质检中 ${activeQcJob.progress?.percent ?? 0}%` : (latestQc ? "重新质检" : "运行入库质检")}</button>` : ""}
+          ${canConvert ? `<button type="button" class="primary-button" data-convert-dataset="${escapeHtml(selected.id)}" ${activeConversionJob ? "disabled" : ""}>${icon("layers")}${activeConversionJob ? `导出中 ${activeConversionJob.progress?.percent ?? 0}%` : (selected.format === "lerobot-v3" || excludedCount > 0 ? "清洗并导出 v2.1" : "转换为 LeRobot v2.1")}</button>` : ""}
+          ${canEdit ? `<button type="button" class="ghost-button" data-rename-dataset="${escapeHtml(selected.id)}">${icon("settings")}重命名</button>` : ""}
+          ${selectedFiles.length ? `<a class="ghost-button" href="${api.getDatasetArchiveUrl(selected.id)}" download>${icon("download")}下载 ZIP</a>` : ""}
+        </div>
+      </header>
+
+      ${activeQcJob ? `<div class="ds-wb-job-banner">${icon("activity")}<div><strong>入库质检执行中 (${escapeHtml(activeQcJob.id)})</strong><small>已扫描 ${activeQcJob.progress?.completed ?? 0} / ${activeQcJob.progress?.target ?? epCount} 条 Episode · ${activeQcJob.progress?.percent ?? 0}%</small></div></div>` : ""}
+      ${activeConversionJob ? `<div class="ds-wb-job-banner">${icon("layers")}<div><strong>HDF5 → LeRobot v2.1 转换中 (${escapeHtml(activeConversionJob.id)})</strong><small>已完成 ${activeConversionJob.progress?.completed ?? 0} / ${activeConversionJob.progress?.target ?? epCount} 条 Episode · ${activeConversionJob.progress?.percent ?? 0}%</small></div></div>` : ""}
+
+      <nav class="ds-wb-tabs" role="tablist" aria-label="数据集工作台视图">
+        <button type="button" class="ds-wb-tab ${detailTab === "qc" ? "active" : ""}" data-asset-tab="qc">质检报告 (L1–L3)${latestQc ? `<span class="tab-pill ${escapeHtml(latestQc.status || "passed")}">${escapeHtml(qcStatusLabel(latestQc.status))}</span>` : ""}</button>
+        <button type="button" class="ds-wb-tab ${detailTab === "contact" ? "active" : ""}" data-asset-tab="contact">Contact Sheet 巡检${excludedCount ? `<span class="tab-pill warn">排除 ${excludedCount}</span>` : ""}</button>
+        <button type="button" class="ds-wb-tab ${detailTab === "episodes" ? "active" : ""}" data-asset-tab="episodes">轨迹明细与排除<span class="tab-pill">${epCount}</span></button>
+        <button type="button" class="ds-wb-tab ${detailTab === "overview" ? "active" : ""}" data-asset-tab="overview">概览、血缘与文件<span class="tab-pill">${selectedFiles.length}</span></button>
+      </nav>
+
+      <div class="ds-wb-content">
+        ${detailTab === "qc"
+          ? renderQcReportTab(selected, latestQc, qcDetail, activeQcJob, canEdit, otherDatasets)
+          : detailTab === "contact"
+            ? renderContactSheetTab(selected, latestQc, qcDetail, canEdit)
+            : detailTab === "episodes"
+              ? renderEpisodesTab(selected, qcDetail, selectedEpisodes, canEdit)
+              : renderOverviewFilesTab(selected, selectedOwner, selectedEpisodes, selectedFiles, selectedSize, excludedCount)}
+      </div>
+    </div>
+  `;
+};
+
 export const renderAssetManagementPage = () => {
   const datasets = state.datasets || [];
+  if (state.assetDetailId) {
+    const selected = datasets.find((dataset) => dataset.id === state.assetDetailId);
+    if (selected) return renderDatasetWorkbench(selected);
+  }
+
   const listedDatasets = state.assetPageData ? (state.assetPageData.items || []) : datasets;
   const episodes = state.episodes || [];
   const qcReports = state.qcReports || [];
+  const canEdit = ["admin", "operator"].includes(state.currentUser?.role);
   const readyCount = datasets.filter((dataset) => dataset.status === "ready").length;
   const collectingCount = datasets.filter((dataset) => dataset.status === "collecting").length;
   const partialCount = datasets.filter((dataset) => ["partial", "failed", "cancelled"].includes(dataset.status)).length;
@@ -113,20 +693,6 @@ export const renderAssetManagementPage = () => {
     const haystack = `${dataset.id} ${dataset.name} ${dataset.stationId} ${dataset.taskName} ${dataset.taskConfig} ${datasetKindLabel(dataset)} ${dataset.sourceDatasetName || ""}`.toLowerCase();
     return matchesStatus && (!keyword || haystack.includes(keyword));
   });
-  const selected = datasets.find((dataset) => dataset.id === state.assetDetailId) || filteredDatasets[0] || datasets[0];
-  const selectedEpisodes = selected
-    ? (state.assetEpisodes?.datasetId === selected.id ? state.assetEpisodes.items : episodes.filter((episode) => episode.datasetId === selected.id))
-    : [];
-  const selectedFiles = selected ? (state.assetFiles.length && state.assetDetailId === selected.id ? state.assetFiles : selected.manifest?.files || []) : [];
-  const selectedSize = selectedFiles.length
-    ? selectedFiles.reduce((sum, file) => sum + (Number(file.sizeBytes) || 0), 0)
-    : selectedEpisodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
-  const selectedOwner = selected?.requestedByName || selected?.requestedBy || "--";
-  const latestQc = selected ? qcReports.find((item) => item.id === selected.latestQcReportId || item.datasetId === selected.id) : null;
-  const activeConversionJob = selected
-    ? (state.jobs || []).find((job) => job.kind === "dataset.conversion" && job.spec?.sourceDatasetId === selected.id && ["queued", "preparing", "running"].includes(job.status))
-    : null;
-  const canConvert = Boolean(selected && selected.status === "ready" && !isConvertedDataset(selected) && ["admin", "operator"].includes(state.currentUser?.role));
   const filters = [
     ["all", "全部", datasets.length],
     ["ready", "已就绪", readyCount],
@@ -136,53 +702,83 @@ export const renderAssetManagementPage = () => {
 
   return `
     <div class="page-heading asset-page-heading">
-      <div><span class="eyebrow">DATA ASSETS & QC</span><h1>数据资产与质检</h1><p>统一管理多源数据集、双层入库质检（物理 / 标签 / Action-Chunk / Contact Sheet）与 HDF5 → LeRobot v2.1 转换。</p></div>
-      <div class="asset-actions"><button class="secondary-button" data-overview-route="trajectory">${icon("activity")}轨迹回放</button>${["admin", "operator"].includes(state.currentUser?.role) ? `<button class="primary-button" id="upload-dataset" ${state.assetUploading ? "disabled" : ""}>${icon("plus")}上传数据集</button><input id="dataset-upload-input" type="file" webkitdirectory multiple hidden />` : ""}<button class="ghost-button" id="refresh-assets">${icon("activity")}刷新数据</button></div>
+      <div><span class="eyebrow">DATA ASSETS & QC</span><h1>数据资产与质检</h1><p>点击任意数据集进入全宽质检工作台，查看 L1–L4 质检报告、Contact Sheet 视觉巡检与 LeRobot v2.1 格式转换。</p></div>
+      <div class="asset-actions">${canEdit ? `<button class="primary-button" id="upload-dataset" ${state.assetUploading ? "disabled" : ""}>${icon("plus")}上传数据集</button><input id="dataset-upload-input" type="file" webkitdirectory multiple hidden />` : ""}<button class="ghost-button" id="refresh-assets">${icon("activity")}刷新数据</button></div>
     </div>
     ${renderBrowserUploadNotice()}
 
-    <section class="metrics asset-overview" aria-label="数据资产概览">
-      <article><span class="metric-icon green">${icon("database")}</span><div><small>数据集</small><strong>${datasets.length}</strong></div><span class="trend">服务端记录</span></article>
-      <article><span class="metric-icon cyan">${icon("layers")}</span><div><small>已登记轨迹</small><strong>${episodes.length}</strong></div><span class="trend cyan">Episode</span></article>
-      <article><span class="metric-icon violet">${icon("archive")}</span><div><small>已出质检报告</small><strong>${qcReports.length}</strong></div><span class="trend">Dataset QC</span></article>
-      <article class="storage-metric"><div class="storage-heading"><span class="metric-icon orange">${icon("database")}</span><small>轨迹记录大小</small></div><div class="storage-compact"><strong>${formatBytes(totalBytes)}</strong><span>当前已登记</span></div></article>
+    <section class="ds-summary-strip" aria-label="数据资产概览">
+      <div><small>数据集总数</small><strong>${datasets.length}</strong></div>
+      <div><small>已登记轨迹</small><strong>${episodes.length}</strong></div>
+      <div><small>已出质检报告</small><strong>${qcReports.length}</strong></div>
+      <div><small>存储占用</small><strong>${formatBytes(totalBytes)}</strong></div>
     </section>
 
-    <div class="asset-management-grid">
-      <section class="panel asset-list-panel">
-        <div class="panel-heading asset-list-heading"><div><span>数据集列表</span><small>支持仿真 / 真机 / DAgger 纠偏数据统一治理</small></div><label class="search-box asset-search">${icon("search")}<input id="asset-search" value="${escapeHtml(state.assetSearch)}" placeholder="搜索数据集、任务或工位" /></label></div>
-        <div class="asset-filters">${filters.map(([value, label, count]) => `<button class="asset-filter ${state.assetFilter === value ? "active" : ""}" data-asset-filter="${value}">${label}<b>${count}</b></button>`).join("")}</div>
-        <div class="asset-list">
-          ${filteredDatasets.length ? filteredDatasets.map((dataset) => {
-            const datasetEpisodes = episodes.filter((episode) => episode.datasetId === dataset.id);
-            const size = datasetEpisodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
-            return `<div class="asset-row-entry ${selected?.id === dataset.id ? "selected" : ""}"><button class="asset-row" data-asset-detail="${escapeHtml(dataset.id)}">
-              <span class="asset-row-icon ${assetStatusClass(dataset.status)}">${icon("database")}</span>
-              <span class="asset-row-main"><strong>${escapeHtml(dataset.name)}</strong><small>${escapeHtml(dataset.id)} · ${escapeHtml(dataset.taskName || "RoboTwin")}</small><span class="data-kind-badge ${isConvertedDataset(dataset) ? "converted" : "source"}">${escapeHtml(datasetKindLabel(dataset))}</span></span>
-              <span class="asset-row-owner"><small>质检</small><strong>${escapeHtml(qcStatusLabel(dataset.qcStatus))}</strong></span>
-              <span class="asset-row-station"><small>工位</small><strong>${escapeHtml(dataset.stationId || "--")}</strong></span>
-              <span class="asset-row-count"><strong>${dataset.episodeCount || datasetEpisodes.length}</strong><small>轨迹</small></span>
-              <span class="asset-row-size"><strong>${formatBytes(size)}</strong><small>${escapeHtml(dataset.format || "hdf5")}</small></span>
-              <span class="asset-row-arrow">${icon("chevron")}</span>
-            </button><span class="asset-row-controls"><span class="asset-status ${assetStatusClass(dataset.status)}">${assetStatusLabel(dataset.status)}</span>${["admin", "operator"].includes(state.currentUser?.role) ? `<button type="button" class="asset-row-delete" data-delete-dataset="${escapeHtml(dataset.id)}" aria-label="删除数据集 ${escapeHtml(dataset.name)}">${icon("x")}<span>删除</span></button>` : ""}</span></div>`;
-          }).join("") : `<div class="asset-empty"><span>${icon("database")}</span><h2>${datasets.length ? "没有匹配的数据集" : "暂无数据集"}</h2><p>${datasets.length ? "调整搜索关键词或筛选条件后重试。" : "完成采集或上传真实数据后，数据集会显示在这里。"}</p></div>`}
-        </div>
-        ${state.assetPageData.total > state.assetPageData.pageSize ? `<div class="asset-pagination"><button class="ghost-button" data-asset-page="prev" ${state.assetPageData.page <= 1 ? "disabled" : ""}>上一页</button><span>第 ${state.assetPageData.page} / ${Math.ceil(state.assetPageData.total / state.assetPageData.pageSize)} 页，共 ${state.assetPageData.total} 条</span><button class="ghost-button" data-asset-page="next" ${state.assetPageData.page >= Math.ceil(state.assetPageData.total / state.assetPageData.pageSize) ? "disabled" : ""}>下一页</button></div>` : ""}
-      </section>
+    <section class="panel ds-directory-panel">
+      <div class="ds-directory-toolbar">
+        <div class="asset-filters compact">${filters.map(([value, label, count]) => `<button class="asset-filter ${state.assetFilter === value ? "active" : ""}" data-asset-filter="${value}">${label}<b>${count}</b></button>`).join("")}</div>
+        <label class="search-box asset-search">${icon("search")}<input id="asset-search" value="${escapeHtml(state.assetSearch)}" placeholder="搜索数据集名称、ID、任务或工位" /></label>
+      </div>
 
-      <section class="panel asset-detail-panel">
-        <div class="panel-heading"><div><span>数据集详情与质检摘要</span><small>${selected ? escapeHtml(selected.id) : "未选择"}</small></div>${selected ? `<div class="panel-heading-actions"><span class="asset-status ${assetStatusClass(selected.status)}">${assetStatusLabel(selected.status)}</span>${["admin", "operator"].includes(state.currentUser?.role) ? `<button class="ghost-button" data-rename-dataset="${escapeHtml(selected.id)}">${icon("settings")}重命名</button>` : ""}</div>` : ""}</div>
-        ${selected ? `<div class="asset-detail-body">
-          <div class="asset-detail-title"><span class="asset-detail-icon ${assetStatusClass(selected.status)}">${icon("database")}</span><div><h2>${escapeHtml(selected.name)}</h2><p>${escapeHtml(datasetKindLabel(selected))} · ${escapeHtml(selected.taskName || "--")}</p></div></div>
-          <div class="asset-detail-grid"><div><small>数据类型</small><strong>${escapeHtml(datasetKindLabel(selected))}</strong></div><div><small>质检状态</small><strong>${escapeHtml(qcStatusLabel(selected.qcStatus))}</strong></div><div><small>采集人</small><strong>${escapeHtml(selectedOwner)}</strong></div><div><small>采集工位</small><strong>${escapeHtml(selected.stationId || "--")}</strong></div><div><small>采集场景</small><strong>${escapeHtml(selected.taskName || "--")}</strong></div><div><small>任务配置</small><strong>${escapeHtml(selected.taskConfig || "--")}</strong></div><div><small>轨迹数量</small><strong>${selected.episodeCount || selectedEpisodes.length}</strong></div><div><small>数据格式</small><strong>${escapeHtml(selected.format || "robotwin-hdf5")}</strong></div><div><small>数据大小</small><strong>${formatBytes(selectedSize)}</strong></div>${isConvertedDataset(selected) ? `<div><small>转换策略</small><strong>${escapeHtml(selected.conversionPolicy || selected.strategy || "--")}</strong></div><div><small>来源数据</small><strong>${escapeHtml(selected.sourceDatasetName || selected.sourceDatasetId || "--")}</strong></div>` : ""}</div>
-          ${latestQc ? `<div class="asset-detail-note">${icon("activity")}最新质检 ${escapeHtml(latestQc.id)}：状态 ${escapeHtml(qcStatusLabel(latestQc.status))} · 问题 ${latestQc.issueCount || 0} 项 · 告警 ${latestQc.warningCount || 0} 项。</div>` : ""}
-          ${canConvert ? `<div class="asset-conversion-actions"><button class="primary-button" type="button" data-convert-dataset="${escapeHtml(selected.id)}" ${activeConversionJob ? "disabled" : ""}>${icon("layers")}${activeConversionJob ? `正在转换 ${activeConversionJob.progress?.percent ?? 0}%` : "转换为 LeRobot v2.1"}</button><small>${activeConversionJob ? `转换任务 ${escapeHtml(activeConversionJob.id)} · 已完成 ${activeConversionJob.progress?.completed ?? 0}/${activeConversionJob.progress?.target ?? 1} 条 Episode` : "写入独立 derived-datasets 目录，不修改源 HDF5 数据"}</small></div>` : ""}
-          <div class="asset-files-heading"><span>数据文件</span><small>${selectedFiles.length ? `${selectedFiles.length} 个文件` : "暂无文件"}</small></div>
-          ${selectedFiles.length ? `<div class="asset-download-card"><span class="asset-download-icon">${icon("archive")}</span><div class="asset-download-copy"><strong>完整数据集</strong><span>${selectedFiles.length} 个文件 · ${formatBytes(selectedSize)}</span><small>包含完整目录结构，已自动排除 .cache 缓存文件</small></div><a class="asset-download-button" href="${api.getDatasetArchiveUrl(selected.id)}" download aria-label="下载完整数据集 ZIP">${icon("download")}<span>下载 ZIP</span></a></div>` : `<div class="asset-file-empty">该数据集暂无可下载文件。</div>`}
-          <div class="asset-detail-note">${icon("activity")}${isConvertedDataset(selected) ? `该数据集为转换衍生资产，已保留源数据血缘。` : "采集数据保持只读；支持入库质检、HDF5 → LeRobot v2.1 格式转换与外部训练血缘追踪。"}</div>
-        </div>` : `<div class="asset-empty"><span>${icon("database")}</span><h2>暂无数据集</h2><p>完成一次采集后，数据集会显示在这里。</p></div>`}
-      </section>
-    </div>
+      ${filteredDatasets.length ? `<div class="qc-table-wrap borderless"><table class="ds-table">
+        <thead><tr><th>数据集名称 / 任务</th><th>格式与工位</th><th>轨迹 / 大小</th><th>资产状态</th><th>入库质检</th><th class="align-right">操作</th></tr></thead>
+        <tbody>
+          ${filteredDatasets.map((dataset) => {
+            const datasetEpisodes = episodes.filter((episode) => episode.datasetId === dataset.id);
+            const epCount = dataset.episodeCount || datasetEpisodes.length;
+            const size = Number(dataset.manifest?.totalBytes)
+              || (dataset.manifest?.files || []).reduce((fileSum, file) => fileSum + (Number(file.sizeBytes) || 0), 0)
+              || datasetEpisodes.reduce((sum, episode) => sum + (Number(episode.sizeBytes) || 0), 0);
+            const excludedCount = (dataset.excludedEpisodes || []).length;
+            const latestQc = qcReports.find((item) => item.id === dataset.latestQcReportId || item.datasetId === dataset.id) || null;
+            const activeQcJob = (state.jobs || []).find((job) => job.kind === "dataset.qc" && job.spec?.datasetId === dataset.id && ["queued", "preparing", "running"].includes(job.status));
+            const activeConvJob = (state.jobs || []).find((job) => job.kind === "dataset.conversion" && job.spec?.sourceDatasetId === dataset.id && ["queued", "preparing", "running"].includes(job.status));
+            const canConvert = Boolean(dataset.status === "ready" && !isConvertedDataset(dataset) && canEdit);
+            return `<tr class="ds-table-row" data-open-dataset-workbench="${escapeHtml(dataset.id)}">
+              <td class="ds-name-cell">
+                <span class="asset-row-icon ${assetStatusClass(dataset.status)}">${icon("database")}</span>
+                <div class="ds-name-copy">
+                  <div class="ds-name-line">
+                    <strong>${escapeHtml(dataset.name)}</strong>
+                    <span class="data-kind-badge ${isConvertedDataset(dataset) ? "converted" : "source"}">${escapeHtml(datasetKindLabel(dataset))}</span>
+                  </div>
+                  <small>${escapeHtml(dataset.id)} · ${escapeHtml(dataset.taskName || "RoboTwin")}</small>
+                </div>
+              </td>
+              <td>
+                <div class="ds-cell-stack">
+                  <span class="ds-format-pill">${escapeHtml(dataset.format || "robotwin-hdf5")}</span>
+                  <small>工位 ${escapeHtml(dataset.stationId || "--")}</small>
+                </div>
+              </td>
+              <td>
+                <div class="ds-cell-stack">
+                  <strong>${epCount} 条${excludedCount ? ` <em class="ds-excluded-tag">排除 ${excludedCount}</em>` : ""}</strong>
+                  <small>${formatBytes(size)}</small>
+                </div>
+              </td>
+              <td><span class="asset-status ${assetStatusClass(dataset.status)}">${assetStatusLabel(dataset.status)}</span></td>
+              <td>
+                <div class="ds-cell-stack">
+                  ${activeQcJob
+                    ? `<span class="qc-status-badge warn">质检中 ${activeQcJob.progress?.percent ?? 0}%</span>`
+                    : `<span class="qc-status-badge ${escapeHtml(dataset.qcStatus || "pending")}">${escapeHtml(qcStatusLabel(dataset.qcStatus))}</span>`}
+                  ${latestQc?.summary?.passRate != null ? `<small>通过率 ${pct(latestQc.summary.passRate)}</small>` : `<small>未运行</small>`}
+                </div>
+              </td>
+              <td class="align-right ds-actions-cell">
+                <button type="button" class="secondary-button compact" data-open-dataset-workbench="${escapeHtml(dataset.id)}">质检工作台</button>
+                ${canConvert ? `<button type="button" class="ghost-button compact" data-convert-dataset="${escapeHtml(dataset.id)}" ${activeConvJob ? "disabled" : ""}>${activeConvJob ? `转换 ${activeConvJob.progress?.percent ?? 0}%` : "转 v2.1"}</button>` : ""}
+                <a class="ghost-button compact" href="${api.getDatasetArchiveUrl(dataset.id)}" download data-stop-row-click>下载</a>
+                ${canEdit ? `<button type="button" class="asset-row-delete compact" data-delete-dataset="${escapeHtml(dataset.id)}" aria-label="删除数据集 ${escapeHtml(dataset.name)}">${icon("x")}<span>删除</span></button>` : ""}
+              </td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table></div>` : `<div class="asset-empty"><span>${icon("database")}</span><h2>${datasets.length ? "没有匹配的数据集" : "暂无数据集"}</h2><p>${datasets.length ? "调整搜索关键词或筛选条件后重试。" : "完成采集或上传真实数据后，数据集会显示在这里。"}</p></div>`}
+
+      ${state.assetPageData.total > state.assetPageData.pageSize ? `<div class="asset-pagination"><button class="ghost-button" data-asset-page="prev" ${state.assetPageData.page <= 1 ? "disabled" : ""}>上一页</button><span>第 ${state.assetPageData.page} / ${Math.ceil(state.assetPageData.total / state.assetPageData.pageSize)} 页，共 ${state.assetPageData.total} 条</span><button class="ghost-button" data-asset-page="next" ${state.assetPageData.page >= Math.ceil(state.assetPageData.total / state.assetPageData.pageSize) ? "disabled" : ""}>下一页</button></div>` : ""}
+    </section>
   `;
 };
 

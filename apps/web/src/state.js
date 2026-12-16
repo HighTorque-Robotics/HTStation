@@ -2,6 +2,9 @@ export const activeJobStatuses = new Set(["queued", "preparing", "running", "upl
 
 const initialView = window.location.hash.replace(/^#/, "");
 const initialCaptureJobId = initialView.startsWith("capture/") ? initialView.slice("capture/".length) : "";
+const initialDatasetWorkbenchId = initialView.startsWith("datasets/")
+  ? decodeURIComponent(initialView.slice("datasets/".length))
+  : "";
 const initialTrajectoryDatasetId = initialView.startsWith("trajectory/dataset/")
   ? decodeURIComponent(initialView.slice("trajectory/dataset/".length))
   : "";
@@ -27,11 +30,13 @@ export const state = {
   selectedStationId: sessionStorage.getItem("htstation.station") || "",
   currentView: initialCaptureJobId
     ? "capture"
-    : (initialTrajectoryId || initialTrajectoryDatasetId || initialView === "trajectory")
-      ? "trajectory"
-      : allowedViews.includes(initialView)
-        ? initialView
-        : "overview",
+    : initialDatasetWorkbenchId
+      ? "datasets"
+      : (initialTrajectoryId || initialTrajectoryDatasetId || initialView === "trajectory")
+        ? "trajectory"
+        : allowedViews.includes(initialView)
+          ? initialView
+          : "overview",
   captureJobId: initialCaptureJobId,
   trajectoryId: initialTrajectoryId,
   trajectoryDatasetId: initialTrajectoryDatasetId,
@@ -46,7 +51,15 @@ export const state = {
   assetPage: 1,
   assetPageSize: 20,
   assetPageData: { items: [], total: 0, page: 1, pageSize: 20 },
-  assetDetailId: sessionStorage.getItem("htstation.asset") || "",
+  assetDetailId: initialDatasetWorkbenchId || "",
+  assetDetailTab: "qc",
+  qcReportCache: {},
+  qcContactCamera: "",
+  qcContactSlot: "t0",
+  qcContactOnlyAnomaly: false,
+  qcEpisodeFilter: "all",
+  qcReferenceDatasetId: "",
+  qcActionHorizon: 50,
   assetFiles: [],
   assetEpisodes: null,
   assetUploading: false,

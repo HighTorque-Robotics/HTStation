@@ -243,21 +243,25 @@ const renderApp = () => {
     collection: "数据采集",
     capture: "实机采集中",
     datasets: "数据资产与质检",
-    trajectory: "轨迹回放",
+    trajectory: "多视角轨迹回放",
     models: "模型资产与权重审计",
     eval: "评测与 DAgger",
     catalog: "采集配置",
     accounts: "系统治理",
   }[state.currentView] || "工作区";
-  const currentViewGroup = ["catalog", "accounts"].includes(state.currentView)
-    ? "系统治理"
-    : ["datasets", "trajectory"].includes(state.currentView)
-      ? "数据资产与质检"
-      : ["models", "eval"].includes(state.currentView)
-        ? "模型与评测 (DAgger)"
-        : ["collection", "capture"].includes(state.currentView)
-          ? "数据采集"
-          : "工位与总览";
+  const currentViewGroup = ["stations", "catalog", "accounts"].includes(state.currentView)
+    ? "运维与治理"
+    : state.currentView === "trajectory"
+      ? "轨迹回放"
+      : state.currentView === "datasets"
+        ? "数据资产与质检"
+        : state.currentView === "models"
+          ? "模型与审计"
+          : state.currentView === "eval"
+            ? "评测与 DAgger"
+            : ["collection", "capture"].includes(state.currentView)
+              ? "数据采集"
+              : "工位与总览";
   const cameraRoleLabels = { left_wrist: "左腕", right_wrist: "右腕", wrist: "腕部", top: "顶部" };
   const defaultCameraRoles = readyCameras.length >= 3
     ? ["left_wrist", "right_wrist", "top"]
@@ -280,15 +284,16 @@ const renderApp = () => {
         <a class="brand" href="#overview" aria-label="HTStation 总览">${brandLogo()}<span><strong>HT</strong>Station</span></a>
         <div class="scope-label">运营工作台</div>
         <nav>
-          <a class="${["overview", "stations"].includes(state.currentView) ? "active" : ""}" href="#overview">${icon("grid")}<span>工位与总览</span></a>
+          <a class="${state.currentView === "overview" ? "active" : ""}" href="#overview">${icon("grid")}<span>工位与总览</span></a>
           <a class="${["collection", "capture"].includes(state.currentView) ? "active" : ""}" href="#collection">${icon("radio")}<span>数据采集</span></a>
-          <a class="${["datasets", "trajectory"].includes(state.currentView) ? "active" : ""}" href="#datasets">${icon("database")}<span>数据资产与质检</span></a>
-          <a class="${["models", "eval"].includes(state.currentView) ? "active" : ""}" href="#models">${icon("flask")}<span>模型与评测</span></a>
-        </nav>
-        <div class="scope-label secondary">快捷入口与治理</div>
-        <nav>
-          <a class="${state.currentView === "stations" ? "active" : ""}" href="#stations">${icon("monitor")}<span>工位详情</span></a>
+          <a class="${state.currentView === "datasets" ? "active" : ""}" href="#datasets">${icon("database")}<span>数据资产与质检</span></a>
+          <a class="${state.currentView === "trajectory" ? "active" : ""}" href="#trajectory">${icon("play")}<span>轨迹回放</span></a>
+          <a class="${state.currentView === "models" ? "active" : ""}" href="#models">${icon("flask")}<span>模型与审计</span></a>
           <a class="${state.currentView === "eval" ? "active" : ""}" href="#eval">${icon("activity")}<span>评测与 DAgger</span></a>
+        </nav>
+        <div class="scope-label secondary">运维与治理</div>
+        <nav>
+          <a class="${state.currentView === "stations" ? "active" : ""}" href="#stations">${icon("monitor")}<span>工位管理</span></a>
           ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "catalog" ? "active" : ""}" href="#catalog">${icon("layers")}<span>采集配置</span></a>` : ""}
           ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "accounts" ? "active" : ""}" href="#accounts">${icon("user")}<span>系统治理</span></a>` : ""}
         </nav>
@@ -414,6 +419,10 @@ const renderApp = () => {
             <label><span>相机键命名方案</span><select name="cameraProfile"><option value="lerobot" selected>LeRobot 标准（top / wrist / left_wrist / right_wrist）</option><option value="openpi">OpenPi / ALOHA（cam_high / cam_wrist / cam_left_wrist）</option></select></label>
           </div>
           <label><span>帧率 FPS</span><input name="fps" type="number" min="1" max="240" placeholder="自动从仿真视频探测（如 30）" /><small class="field-note">留空则自动探测源视频帧率；若探测失败可手动填写整数 FPS。</small></label>
+          <div id="conversion-real-options" class="conversion-real-options hidden">
+            <label class="qc-exclude-toggle"><input name="trimIdle" type="checkbox" value="1" /><span>裁剪首尾静止等待死区（同步裁剪视频与状态，首尾自动保留 5 帧缓冲）</span></label>
+            <label><span>覆盖任务指令文本（可选）</span><input name="taskOverride" type="text" maxlength="512" placeholder="留空保留原任务指令；可在此修正 '1' / 'test' 等占位词" /></label>
+          </div>
           <div class="conversion-preflight" id="conversion-preflight">正在检查数据集字段与帧率...</div>
           <footer><button type="button" class="secondary-button" data-close="conversion-modal">取消</button><button type="submit" class="primary-button" id="conversion-submit" disabled>${icon("layers")}开始转换</button></footer>
         </form>
@@ -531,8 +540,46 @@ const applyCurrentView = () => {
   if (state.currentView === "accounts") page.innerHTML = renderAccountManagementPage();
 };
 
+const scrollableSelectors = [
+  ".workspace",
+  ".page",
+  ".asset-list-panel",
+  ".asset-list",
+  ".asset-detail-panel",
+  ".asset-detail-body",
+  ".station-directory-panel",
+  ".station-directory",
+  ".station-detail-panel",
+  ".station-detail-body",
+  ".trajectory-picker-scroll",
+];
+
+const captureScrollPositions = () => ({
+  windowX: window.scrollX || 0,
+  windowY: window.scrollY || 0,
+  elements: scrollableSelectors.map((selector) => {
+    const el = document.querySelector(selector);
+    return el ? [selector, el.scrollTop, el.scrollLeft] : null;
+  }).filter(Boolean),
+});
+
+const restoreScrollPositions = (snapshot) => {
+  if (!snapshot) return;
+  for (const [selector, top, left] of snapshot.elements || []) {
+    const el = document.querySelector(selector);
+    if (el) {
+      el.scrollTop = top;
+      el.scrollLeft = left;
+    }
+  }
+  if (snapshot.windowX || snapshot.windowY) {
+    window.scrollTo(snapshot.windowX, snapshot.windowY);
+  }
+};
+
 const renderAndBind = () => {
   const viewChanged = lastRenderedView !== null && lastRenderedView !== state.currentView;
+  const savedScroll = !viewChanged ? captureScrollPositions() : null;
   cleanupCaptureRuntime();
   cleanupTrajectoryRuntime();
   const renderView = () => {
@@ -542,6 +589,9 @@ const renderAndBind = () => {
       document.querySelector("#page-content")?.classList.add("page-view-enter");
     }
     bindInteractions();
+    if (savedScroll) restoreScrollPositions(savedScroll);
+    if (state.currentView === "capture") void startCaptureRuntime();
+    if (state.currentView === "trajectory") void startTrajectoryRuntime();
   };
   if (viewChanged && typeof document.startViewTransition === "function") {
     try {
@@ -553,8 +603,6 @@ const renderAndBind = () => {
     renderView();
   }
   lastRenderedView = state.currentView;
-  if (state.currentView === "capture") void startCaptureRuntime();
-  if (state.currentView === "trajectory") void startTrajectoryRuntime();
   if (state.currentUser) stopAgentStatusPolling();
   else startAgentStatusPolling();
 };
@@ -588,7 +636,13 @@ const refreshData = async ({ silent = false, forceRender = false } = {}) => {
       api.getModelAudits().catch(() => []),
       api.getEvalRuns().catch(() => []),
     ]);
-    let dataChanged = !sameJson(state.stations, stations)
+    const systemRelevant = state.currentView === "overview";
+    const stationHeartbeatRelevant = ["overview", "stations"].includes(state.currentView);
+    const stripVolatileTs = (obj) => (obj ? { ...obj, checkedAt: undefined } : obj);
+    const normalizeStationsForView = (list) => (stationHeartbeatRelevant
+      ? list
+      : (list || []).map((item) => ({ ...item, lastSeenAt: undefined, hardwareSummary: stripVolatileTs(item.hardwareSummary) })));
+    let dataChanged = !sameJson(normalizeStationsForView(state.stations), normalizeStationsForView(stations))
       || !sameJson(state.jobs, jobs)
       || !sameJson(state.datasets, datasets)
       || !sameJson(state.episodes, episodes)
@@ -598,7 +652,10 @@ const refreshData = async ({ silent = false, forceRender = false } = {}) => {
       || !sameJson(state.qcReports, qcReports)
       || !sameJson(state.modelAudits, modelAudits)
       || !sameJson(state.evalRuns, evalRuns)
-      || !sameJson(state.system, { storage, resources });
+      || (systemRelevant && !sameJson(
+        { storage: stripVolatileTs(state.system.storage), resources: stripVolatileTs(state.system.resources) },
+        { storage: stripVolatileTs(storage), resources: stripVolatileTs(resources) },
+      ));
     state.stations = stations;
     state.jobs = jobs;
     state.datasets = datasets;
@@ -683,6 +740,9 @@ const openTaskForm = () => {
 const navigateToView = (view) => {
   if (!["overview", "collection", "stations", "datasets", "trajectory", "models", "eval", "catalog", "accounts"].includes(view)) return false;
   state.currentView = view;
+  if (view === "datasets") {
+    state.assetDetailId = "";
+  }
   if (view === "trajectory") {
     state.trajectoryId = "";
     state.trajectoryDatasetId = "";
@@ -1053,22 +1113,217 @@ const bindInteractions = () => {
     });
   });
 
-  document.querySelectorAll("[data-asset-detail]").forEach((button) => {
-    button.addEventListener("click", () => {
-      state.assetDetailId = button.dataset.assetDetail || "";
-      state.assetFiles = [];
-      state.assetEpisodes = null;
-      sessionStorage.setItem("htstation.asset", state.assetDetailId);
+  const ensureSelectedQcDetailLoaded = (datasetId) => {
+    const targetDataset = state.datasets.find((item) => item.id === datasetId);
+    if (!targetDataset) return;
+    const latestQc = (state.qcReports || []).find((item) => item.id === targetDataset.latestQcReportId || item.datasetId === targetDataset.id);
+    if (!latestQc || state.qcReportCache[latestQc.id]) return;
+    void api.getQcReport(latestQc.id).then((fullReport) => {
+      state.qcReportCache[latestQc.id] = fullReport;
+      if (state.currentView === "datasets" && state.assetDetailId === datasetId) renderAndBind();
+    }).catch(() => {});
+  };
+
+  const loadDatasetWorkbenchAssets = (datasetId) => {
+    if (!datasetId) return;
+    ensureSelectedQcDetailLoaded(datasetId);
+    void Promise.all([
+      api.getDatasetFiles(datasetId, { page: 1, pageSize: 50 }),
+      api.getEpisodes({ datasetId, page: 1, pageSize: 100 }),
+    ]).then(([files, episodePage]) => {
+      if (state.assetDetailId !== datasetId) return;
+      state.assetFiles = Array.isArray(files) ? files : (files?.items || []);
+      state.assetEpisodes = {
+        datasetId,
+        items: Array.isArray(episodePage) ? episodePage : (episodePage?.items || []),
+        total: episodePage?.total ?? 0,
+      };
       renderAndBind();
-      void Promise.all([
-        api.getDatasetFiles(state.assetDetailId, { page: 1, pageSize: 50 }),
-        api.getEpisodes({ datasetId: state.assetDetailId, page: 1, pageSize: 20 }),
-      ]).then(([files, episodePage]) => {
-        if (state.assetDetailId !== button.dataset.assetDetail) return;
-        state.assetFiles = Array.isArray(files) ? files : (files?.items || []);
-        state.assetEpisodes = { datasetId: state.assetDetailId, items: Array.isArray(episodePage) ? episodePage : (episodePage?.items || []), total: episodePage?.total ?? 0 };
-        renderAndBind();
-      }).catch(() => {});
+    }).catch(() => {});
+  };
+
+  const openDatasetWorkbench = (datasetId) => {
+    if (!datasetId) return;
+    state.assetDetailId = datasetId;
+    state.assetDetailTab = ["qc", "contact", "episodes", "overview"].includes(state.assetDetailTab) ? state.assetDetailTab : "qc";
+    state.assetFiles = [];
+    state.assetEpisodes = null;
+    sessionStorage.setItem("htstation.asset", datasetId);
+    window.history.replaceState(null, "", `#datasets/${encodeURIComponent(datasetId)}`);
+    renderAndBind();
+    window.scrollTo({ top: 0, behavior: "instant" });
+    loadDatasetWorkbenchAssets(datasetId);
+  };
+
+  if (state.currentView === "datasets" && state.assetDetailId) {
+    ensureSelectedQcDetailLoaded(state.assetDetailId);
+    if (state.assetEpisodes?.datasetId !== state.assetDetailId) {
+      loadDatasetWorkbenchAssets(state.assetDetailId);
+    }
+  }
+
+  document.querySelectorAll("[data-stop-row-click]").forEach((el) => {
+    el.addEventListener("click", (event) => event.stopPropagation());
+  });
+
+  document.querySelectorAll("[data-open-dataset-workbench]").forEach((el) => {
+    el.addEventListener("click", (event) => {
+      if (el.tagName === "TR" && event.target.closest("button, a, input, select, label")) return;
+      event.stopPropagation();
+      openDatasetWorkbench(el.dataset.openDatasetWorkbench || "");
+    });
+  });
+
+  document.querySelector("[data-dataset-workbench-back]")?.addEventListener("click", () => {
+    state.assetDetailId = "";
+    window.history.replaceState(null, "", "#datasets");
+    renderAndBind();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  });
+
+  document.querySelectorAll("[data-asset-tab]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.assetDetailTab = button.dataset.assetTab || "qc";
+      renderAndBind();
+      if (state.assetDetailId && ["qc", "contact", "episodes"].includes(state.assetDetailTab)) {
+        ensureSelectedQcDetailLoaded(state.assetDetailId);
+      }
+    });
+  });
+
+  document.querySelector("[data-qc-only-anomaly]")?.addEventListener("change", (event) => {
+    state.qcContactOnlyAnomaly = Boolean(event.currentTarget.checked);
+    renderAndBind();
+  });
+
+  document.querySelectorAll("[data-qc-ep-filter]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.qcEpisodeFilter = button.dataset.qcEpFilter || "all";
+      renderAndBind();
+    });
+  });
+
+  document.querySelector("[data-qc-horizon]")?.addEventListener("change", (event) => {
+    const val = Number(event.currentTarget.value);
+    if (Number.isInteger(val) && val >= 1 && val <= 500) state.qcActionHorizon = val;
+  });
+
+  document.querySelector("[data-qc-ref-dataset]")?.addEventListener("change", (event) => {
+    state.qcReferenceDatasetId = event.currentTarget.value || "";
+  });
+
+  document.querySelectorAll("[data-run-qc]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const datasetId = button.dataset.runQc;
+      if (!datasetId) return;
+      button.disabled = true;
+      try {
+        const job = await api.runDatasetQc(datasetId, {
+          actionHorizon: Number(state.qcActionHorizon) || 50,
+          referenceDatasetId: state.qcReferenceDatasetId || null,
+          stationId: state.selectedStationId || state.boundStationId || state.currentUser?.currentStationId || null,
+        });
+        state.assetDetailTab = "qc";
+        showToast(`已启动入库质检任务 ${job.id}，完成后自动展示 L1–L4 报告与 Contact Sheet`);
+        await refreshData({ forceRender: true });
+      } catch (error) {
+        showToast(`启动入库质检失败：${error.message}`);
+        button.disabled = false;
+      }
+    });
+  });
+
+  document.querySelector("[data-qc-contact-camera]")?.addEventListener("change", (event) => {
+    state.qcContactCamera = event.currentTarget.value || "";
+    renderAndBind();
+  });
+
+  document.querySelectorAll("[data-qc-contact-slot]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.qcContactSlot = button.dataset.qcContactSlot || "t0";
+      renderAndBind();
+    });
+  });
+
+  document.querySelectorAll("[data-qc-exclude-seq]").forEach((checkbox) => {
+    checkbox.addEventListener("change", () => {
+      const selectedId = state.assetDetailId || state.datasets[0]?.id;
+      const dataset = state.datasets.find((item) => item.id === selectedId);
+      if (!dataset) return;
+      const seq = Number(checkbox.dataset.qcExcludeSeq);
+      const next = new Set((dataset.excludedEpisodes || []).map((n) => Number(n)));
+      if (checkbox.checked) next.add(seq);
+      else next.delete(seq);
+      dataset.excludedEpisodes = [...next].sort((a, b) => a - b);
+      const saveBtn = document.querySelector(`[data-save-qc-review="${selectedId}"]`);
+      if (saveBtn && saveBtn.textContent.includes("(")) {
+        saveBtn.textContent = `保存排除清单 (${dataset.excludedEpisodes.length})`;
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-qc-select-flagged]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const datasetId = button.dataset.qcSelectFlagged;
+      const dataset = state.datasets.find((item) => item.id === datasetId);
+      if (!dataset) return;
+      const latestQc = (state.qcReports || []).find((item) => item.id === dataset.latestQcReportId || item.datasetId === dataset.id);
+      const qcDetail = latestQc ? state.qcReportCache?.[latestQc.id]?.detail : null;
+      const flagged = (qcDetail?.episodes || [])
+        .filter((ep) => ep.status !== "passed" || (ep.visualAnomalyScore || 0) > 0)
+        .map((ep) => Number(ep.sequence));
+      if (!flagged.length) {
+        showToast("当前没有待排除的异常轨迹");
+        return;
+      }
+      const next = new Set((dataset.excludedEpisodes || []).map((n) => Number(n)));
+      flagged.forEach((seq) => next.add(seq));
+      dataset.excludedEpisodes = [...next].sort((a, b) => a - b);
+      renderAndBind();
+      showToast(`已勾选 ${flagged.length} 条异常轨迹，点击「保存排除清单」后生效`);
+    });
+  });
+
+  document.querySelectorAll("[data-save-qc-review]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const datasetId = button.dataset.saveQcReview;
+      const dataset = state.datasets.find((item) => item.id === datasetId);
+      if (!dataset) return;
+      button.disabled = true;
+      try {
+        const saved = await api.updateDatasetQcReview(datasetId, {
+          excludedEpisodes: dataset.excludedEpisodes || [],
+        });
+        showToast(`已保存排除清单（共 ${saved.excludedEpisodes.length} 条），转换为 LeRobot v2.1 时将自动跳过`);
+        await refreshData({ forceRender: true });
+      } catch (error) {
+        showToast(`保存排除清单失败：${error.message}`);
+        button.disabled = false;
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-qc-open-ep]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const datasetId = button.dataset.qcDataset;
+      const seq = Number(button.dataset.qcOpenEp);
+      let episode = (state.episodes || []).find((item) => item.datasetId === datasetId && Number(item.sequence) === seq);
+      if (!episode) {
+        const fetched = await api.getEpisodes({ datasetId }).catch(() => []);
+        const list = Array.isArray(fetched) ? fetched : (fetched?.items || []);
+        episode = list.find((item) => Number(item.sequence) === seq);
+        if (episode && !state.episodes.some((item) => item.id === episode.id)) state.episodes.push(episode);
+      }
+      if (!episode) {
+        showToast(`未找到数据集 ${datasetId} 的 Episode #${seq}`);
+        return;
+      }
+      state.trajectoryDatasetId = datasetId;
+      state.trajectoryId = episode.id;
+      state.trajectoryVideoIndex = 0;
+      state.currentView = "trajectory";
+      window.history.replaceState(null, "", `#trajectory/episode/${encodeURIComponent(episode.id)}`);
+      renderAndBind();
     });
   });
 
@@ -1222,7 +1477,8 @@ const bindInteractions = () => {
     }
   };
   document.querySelectorAll("[data-convert-dataset]").forEach((button) => {
-    button.addEventListener("click", () => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
       const datasetId = button.dataset.convertDataset;
       const dataset = state.datasets.find((item) => item.id === datasetId);
       state.conversionDatasetId = datasetId;
@@ -1231,6 +1487,12 @@ const bindInteractions = () => {
         subtitle.textContent = `源数据集：${dataset.name}（${dataset.id}）→ 写入独立 derived-datasets 目录，保留完整血缘。`;
       }
       if (conversionForm?.elements.fps) conversionForm.elements.fps.value = "";
+      if (conversionForm?.elements.trimIdle) conversionForm.elements.trimIdle.checked = false;
+      if (conversionForm?.elements.taskOverride) conversionForm.elements.taskOverride.value = "";
+      const realOptionsBox = document.querySelector("#conversion-real-options");
+      if (realOptionsBox) {
+        realOptionsBox.classList.toggle("hidden", dataset?.format !== "lerobot-v3");
+      }
       openModal("conversion-modal");
       void runConversionPreflight();
     });
@@ -1244,6 +1506,8 @@ const bindInteractions = () => {
     if (!datasetId || !conversionSubmitBtn) return;
     const formData = new FormData(conversionForm);
     const fpsRaw = String(formData.get("fps") || "").trim();
+    const trimIdle = conversionForm.elements.trimIdle?.checked === true;
+    const taskOverride = String(formData.get("taskOverride") || "").trim();
     conversionSubmitBtn.disabled = true;
     try {
       const result = await api.createDatasetConversion(datasetId, {
@@ -1252,6 +1516,8 @@ const bindInteractions = () => {
         cameraProfile: String(formData.get("cameraProfile") || "lerobot"),
         stationId: state.selectedStationId || state.boundStationId || state.currentUser?.currentStationId || null,
         ...(fpsRaw ? { fps: Number(fpsRaw) } : {}),
+        ...(trimIdle ? { trimIdle: true } : {}),
+        ...(taskOverride ? { taskOverride } : {}),
       });
       closeModal("conversion-modal");
       showToast(`已启动 LeRobot v2.1 转换任务 ${result.id}，完成后将出现在数据集列表`);

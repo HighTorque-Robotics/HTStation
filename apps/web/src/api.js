@@ -160,6 +160,9 @@ export const api = {
     return request(`/datasets/${encodeURIComponent(datasetId)}/conversion-preflight?${params}`);
   },
   createDatasetConversion: (datasetId, body) => request(`/datasets/${encodeURIComponent(datasetId)}/conversions`, json("POST", body)),
+  runDatasetQc: (datasetId, body = {}) => request(`/datasets/${encodeURIComponent(datasetId)}/qc-runs`, json("POST", body)),
+  updateDatasetQcReview: (datasetId, body) => request(`/datasets/${encodeURIComponent(datasetId)}/qc-review`, json("PUT", body)),
+  getQcReportArtifactUrl: (reportId, relativePath) => `/api/v1/qc-reports/${encodeURIComponent(reportId)}/artifacts/${String(relativePath || "").split("/").map(encodeURIComponent).join("/")}`,
   deleteEpisode: (episodeId) => request(`/episodes/${encodeURIComponent(episodeId)}`, { method: "DELETE" }),
   getDatasetFiles: (datasetId, params = {}) => {
     const query = new URLSearchParams(params).toString();
