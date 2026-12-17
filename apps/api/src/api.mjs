@@ -609,6 +609,14 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
       return true;
     }
 
+    if (request.method === "POST" && resource === "models" && segments.length === 5 && segments[4] === "audit-runs" && modelAuditService) {
+      auth.requireRole(user, ["admin", "operator"]);
+      const body = await readJson(request);
+      const job = await service.createModelAuditJob({ ...body, modelId: segments[3] }, user.username, user.displayName);
+      sendJson(response, 201, { data: job });
+      return true;
+    }
+
     if (request.method === "DELETE" && resource === "models" && segments.length === 4) {
       auth.requireRole(user, ["admin", "operator"]);
       const asset = service.getModelAsset(segments[3]);

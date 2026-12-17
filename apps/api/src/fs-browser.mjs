@@ -26,6 +26,20 @@ export const inspectCheckpointDirectory = async (dirPath) => {
   const markers = fileNames.filter((name) => CHECKPOINT_FILE_RE.test(name)).sort();
   if (dirNames.includes("pretrained_model")) markers.push("pretrained_model/");
   if (dirNames.includes("params")) markers.push("params/");
+  if (fileNames.includes("_METADATA") || fileNames.includes("manifest.ocdbt")) markers.push("orbax");
+  let detectedNormStatsPath = fileNames.includes("norm_stats.json") ? join(resolved, "norm_stats.json") : null;
+  if (!detectedNormStatsPath && dirNames.includes("assets")) {
+    const assetEntries = await readdir(join(resolved, "assets"), { withFileTypes: true }).catch(() => []);
+    for (const sub of assetEntries) {
+      if (!sub.isDirectory()) continue;
+      const cand = join(resolved, "assets", sub.name, "norm_stats.json");
+      if (await stat(cand).then((s) => s.isFile()).catch(() => false)) {
+        detectedNormStatsPath = cand;
+        markers.push(`assets/${sub.name}/norm_stats.json`);
+        break;
+      }
+    }
+  }
 
   let policyType = null;
   let suggestedFramework = null;
@@ -44,8 +58,10 @@ export const inspectCheckpointDirectory = async (dirPath) => {
     }
   }
   if (!suggestedFramework) {
-    if (fileNames.includes("norm_stats.json") || dirNames.includes("params")) {
-      suggestedFramework = /openpi/i.test(resolved) ? "openpi" : "fluxvla";
+    if (dirNames.includes("params") || markers.includes("orbax")) {
+      suggestedFramework = "openpi";
+    } else if (detectedNormStatsPath) {
+      suggestedFramework = /openpi/i.test(resolved) || dirNames.includes("assets") ? "openpi" : "fluxvla";
     } else if (fileNames.some((name) => /\.safetensors$/i.test(name))) {
       suggestedFramework = "lerobot";
     }
@@ -66,6 +82,7 @@ export const inspectCheckpointDirectory = async (dirPath) => {
     suggestedFramework,
     suggestedStep,
     suggestedName,
+    normStatsPath: detectedNormStatsPath,
   };
 };
 

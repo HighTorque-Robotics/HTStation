@@ -256,13 +256,14 @@ const setJobStatus = (job, status) => {
 };
 
 export class JobService {
-  constructor({ store, adapter, catalog, systemInfo, storage = null, qcService = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData") }) {
+  constructor({ store, adapter, catalog, systemInfo, storage = null, qcService = null, modelAuditService = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData") }) {
     this.store = store;
     this.adapter = adapter;
     this.catalog = catalog;
     this.systemInfo = systemInfo;
     this.storage = storage;
     this.qcService = qcService;
+    this.modelAuditService = modelAuditService;
     this.estimatedEpisodeBytes = Number.isSafeInteger(Number(estimatedEpisodeBytes)) ? Number(estimatedEpisodeBytes) : 0;
     this.executionMode = executionMode;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
@@ -1227,10 +1228,100 @@ export class JobService {
     }
   }
 
+  async createModelAuditJob(input, requestedBy = "operator", requestedByName = null) {
+    invariant(this.modelAuditService, 503, "MODEL_AUDIT_SERVICE_UNAVAILABLE", "模型审计服务尚未就绪");
+    invariant(isPlainObject(input), 400, "INVALID_BODY", "模型审计请求必须是 JSON 对象");
+    invariant(nonEmptyString(input.modelId), 400, "MODEL_REQUIRED", "必须选择待审计模型");
+    const modelId = input.modelId.trim();
+    const basePath = nonEmptyString(input.basePath) ? input.basePath.trim() : null;
+    const datasetId = nonEmptyString(input.datasetId) ? input.datasetId.trim() : null;
+    const checkVisionFrozen = input.checkVisionFrozen !== false;
+    const freezeModules = Array.isArray(input.freezeModules)
+      ? input.freezeModules.filter(nonEmptyString)
+      : (checkVisionFrozen ? ["vision_encoder"] : []);
+    const expectUpdatedModules = Array.isArray(input.expectUpdatedModules)
+      ? input.expectUpdatedModules.filter(nonEmptyString)
+      : ["action_expert"];
+    const freezeTol = Number.isFinite(Number(input.freezeTol)) && Number(input.freezeTol) >= 0 ? Number(input.freezeTol) : 1e-6;
+    const requestedStationId = nonEmptyString(input.stationId) ? input.stationId.trim().toUpperCase() : null;
+    const createdAt = isoNow();
+    const jobId = createId("AUDJ");
+    const job = await this.store.transaction((draft) => {
+      const model = (draft.modelAssets || []).find((item) => item.id === modelId);
+      invariant(model, 404, "MODEL_NOT_FOUND", `模型 ${modelId} 不存在`);
+      if (basePath && model.lineage) {
+        model.lineage.baseModelPath = basePath;
+        model.updatedAt = createdAt;
+      }
+      const nextJob = {
+        id: jobId,
+        kind: "model.audit",
+        stationId: requestedStationId || null,
+        name: `${model.name || model.id} · 权重审计`,
+        requestedBy,
+        requestedByName: requesterName(draft, requestedBy, requestedByName),
+        status: "queued",
+        progress: { completed: 0, target: 1, percent: 0 },
+        spec: {
+          modelId,
+          basePath: basePath || model.lineage?.baseModelPath || null,
+          datasetId: datasetId || model.datasetId || null,
+          freezeModules,
+          expectUpdatedModules,
+          freezeTol,
+          initiatedStationId: requestedStationId || null,
+        },
+        modelId,
+        auditReportId: null,
+        createdAt,
+        updatedAt: createdAt,
+        startedAt: null,
+        endedAt: null,
+        error: null,
+      };
+      draft.jobs.push(nextJob);
+      appendEvent(draft, nextJob, { type: "job.created", message: `已创建权重审计任务${basePath ? "（含基座 Weight Diff）" : ""}` });
+      return nextJob;
+    });
+    void this.#runModelAuditJob(job);
+    return job;
+  }
+
+  async #runModelAuditJob(job) {
+    try {
+      await this.reportJobEvent(job.id, { status: "running", message: "正在扫描权重张量、冻结层与 norm_stats" });
+      const report = await this.modelAuditService.runModelAudit(job.spec.modelId, {
+        basePath: job.spec.basePath,
+        datasetId: job.spec.datasetId,
+        freezeModules: job.spec.freezeModules,
+        expectUpdatedModules: job.spec.expectUpdatedModules,
+        freezeTol: job.spec.freezeTol,
+        onProgress: ({ completed, total }) => this.reportJobEvent(job.id, {
+          type: "progress.updated",
+          completed,
+          target: total,
+          message: `正在审计权重：已检查 ${completed}/${total} 个张量`,
+        }).catch(() => undefined),
+      }, job.requestedBy || "operator");
+      await this.store.transaction((draft) => {
+        const current = draft.jobs.find((item) => item.id === job.id);
+        if (current) current.auditReportId = report.id;
+        return current;
+      });
+      await this.reportJobEvent(job.id, { status: "completed", message: `权重审计完成，生成报告 ${report.id}（状态：${report.status}）` });
+    } catch (error) {
+      await this.reportJobEvent(job.id, {
+        status: "failed",
+        code: error.code || "MODEL_AUDIT_FAILED",
+        message: error.message || String(error),
+      }).catch(() => undefined);
+    }
+  }
+
   getNextAgentJob(stationId) {
     const job = this.store.snapshot().jobs.find((item) => item.stationId === stationId
       && item.status === "queued"
-      && !["dataset.conversion", "dataset.qc"].includes(item.kind));
+      && !["dataset.conversion", "dataset.qc", "model.audit"].includes(item.kind));
     return job || null;
   }
 

@@ -120,6 +120,7 @@ export const normalizeModelLineage = (input = {}) => {
   return {
     framework: MODEL_FRAMEWORKS.includes(input.framework) ? input.framework : "other",
     baseModel: nonEmptyString(input.baseModel) ? input.baseModel.trim() : null,
+    baseModelPath: nonEmptyString(input.baseModelPath) ? input.baseModelPath.trim() : null,
     checkpointStep: Number.isInteger(Number(input.checkpointStep)) ? Number(input.checkpointStep) : null,
     datasetVersionIds: stringList(input.datasetVersionIds, 32),
     datasetMix: isPlainObject(input.datasetMix) ? structuredClone(input.datasetMix) : null,

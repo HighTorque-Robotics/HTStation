@@ -143,6 +143,7 @@ export const createHTStation = async ({
     systemInfo,
     storage,
     qcService,
+    modelAuditService,
     estimatedEpisodeBytes: Number(process.env.HTSTATION_ESTIMATED_EPISODE_BYTES || 0),
     executionMode,
     dataRoot,
