@@ -28,6 +28,7 @@ const overviewJobStatus = {
 const jobKindMeta = (kind) => {
   if (kind === "dataset.conversion") return { label: "数据转换", route: "datasets", tone: "violet" };
   if (kind === "dataset.qc") return { label: "入库质检", route: "datasets", tone: "cyan" };
+  if (kind === "model.audit") return { label: "权重审计", route: "models", tone: "cyan" };
   if (kind === "lerobot.collection") return { label: "真机采集", route: "collection", tone: "cyan" };
   if (kind === "robotwin.collection") return { label: "仿真采集", route: "collection", tone: "blue" };
   if (kind === "model.deployment") return { label: "模型部署", route: "eval", tone: "green" };

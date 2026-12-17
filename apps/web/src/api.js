@@ -116,6 +116,7 @@ export const api = {
   },
   registerModel: (body) => request("/models", json("POST", body)),
   getModel: (modelId) => request(`/models/${encodeURIComponent(modelId)}`),
+  runModelAudit: (modelId, body = {}) => request(`/models/${encodeURIComponent(modelId)}/audit-runs`, json("POST", body)),
   deleteModel: (modelId) => request(`/models/${encodeURIComponent(modelId)}`, { method: "DELETE" }),
   getQcReports: (params = {}) => {
     const query = new URLSearchParams(params).toString();

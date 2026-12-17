@@ -743,6 +743,9 @@ const navigateToView = (view) => {
   if (view === "datasets") {
     state.assetDetailId = "";
   }
+  if (view === "models") {
+    state.modelDetailId = "";
+  }
   if (view === "trajectory") {
     state.trajectoryId = "";
     state.trajectoryDatasetId = "";
@@ -761,7 +764,7 @@ const navigateToView = (view) => {
 
 const bindInteractions = () => {
   bindUserContextMenu();
-  bindModelsAuditEvents({ refreshData });
+  bindModelsAuditEvents({ refreshData, renderAndBind });
   bindEvalDaggerEvents({ refreshData });
   bindTrajectoryPlayerControls();
 

@@ -5,6 +5,9 @@ const initialCaptureJobId = initialView.startsWith("capture/") ? initialView.sli
 const initialDatasetWorkbenchId = initialView.startsWith("datasets/")
   ? decodeURIComponent(initialView.slice("datasets/".length))
   : "";
+const initialModelWorkbenchId = initialView.startsWith("models/")
+  ? decodeURIComponent(initialView.slice("models/".length))
+  : "";
 const initialTrajectoryDatasetId = initialView.startsWith("trajectory/dataset/")
   ? decodeURIComponent(initialView.slice("trajectory/dataset/".length))
   : "";
@@ -32,11 +35,13 @@ export const state = {
     ? "capture"
     : initialDatasetWorkbenchId
       ? "datasets"
-      : (initialTrajectoryId || initialTrajectoryDatasetId || initialView === "trajectory")
-        ? "trajectory"
-        : allowedViews.includes(initialView)
-          ? initialView
-          : "overview",
+      : initialModelWorkbenchId
+        ? "models"
+        : (initialTrajectoryId || initialTrajectoryDatasetId || initialView === "trajectory")
+          ? "trajectory"
+          : allowedViews.includes(initialView)
+            ? initialView
+            : "overview",
   captureJobId: initialCaptureJobId,
   trajectoryId: initialTrajectoryId,
   trajectoryDatasetId: initialTrajectoryDatasetId,
@@ -60,6 +65,12 @@ export const state = {
   qcEpisodeFilter: "all",
   qcReferenceDatasetId: "",
   qcActionHorizon: 50,
+  modelDetailId: initialModelWorkbenchId || "",
+  modelDetailTab: "audit",
+  modelAuditCache: {},
+  modelAuditBasePath: "",
+  modelAuditDatasetId: "",
+  modelAuditCheckVisionFrozen: true,
   assetFiles: [],
   assetEpisodes: null,
   assetUploading: false,
