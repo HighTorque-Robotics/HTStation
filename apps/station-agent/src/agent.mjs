@@ -1,13 +1,17 @@
-import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { StationModelService } from "./fluxvla-model-service.mjs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
 import { hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { loadDotEnv } from "../../../scripts/load-env.mjs";
 import { runHardwareDiscoveryJob } from "./device-discovery-runner.mjs";
 import { realDeviceProbe, resolveHardwareProbeConfig } from "./device-probe.mjs";
 import { runLerobotJob } from "./lerobot-runner.mjs";
+import { runFluxvlaDeploymentJob } from "./fluxvla-deployment-runner.mjs";
 import { runLerobotDeploymentJob } from "./lerobot-deployment-runner.mjs";
 import { createPreviewHub } from "./preview-hub.mjs";
 import { discoverRobotwinCatalog, runRobotwinJob } from "./robotwin-runner.mjs";
@@ -106,6 +110,11 @@ export const loadConfig = (env = process.env) => {
   const configuredCapabilities = String(env.HTSTATION_AGENT_CAPABILITIES || "hardware.discovery,lerobot.collection,lerobot.deployment,robotwin.collection,robotwin.replay")
     .split(",").map((item) => item.trim()).filter(Boolean);
   if (configuredCapabilities.includes("lerobot.collection") && !configuredCapabilities.includes("lerobot.deployment")) configuredCapabilities.push("lerobot.deployment");
+  if (hardwareProbeConfig.fluxvlaRoot && !configuredCapabilities.includes("fluxvla.deployment")) configuredCapabilities.push("fluxvla.deployment");
+  if (hardwareProbeConfig.fluxvlaRoot && !configuredCapabilities.includes("fluxvla.serving")) configuredCapabilities.push("fluxvla.serving");
+  if (hardwareProbeConfig.fluxvlaRoot && hardwareProbeConfig.leaderConfig && existsSync(hardwareProbeConfig.leaderConfig)
+      && !configuredCapabilities.includes("fluxvla.dagger")) configuredCapabilities.push("fluxvla.dagger");
+  const { headCameraSerial: head, wristCameraSerial: wrist } = hardwareProbeConfig;
   const configuredRoles = String(env.HTSTATION_AGENT_ROLES || "")
     .split(",").map((item) => item.trim()).filter(Boolean);
   return {
@@ -131,6 +140,14 @@ export const loadConfig = (env = process.env) => {
     hardwareProbe: env.HTSTATION_AGENT_HARDWARE_PROBE === "true",
     hardwareProbeIntervalMs: numberFromEnv(env.HTSTATION_AGENT_HARDWARE_INTERVAL_MS, 5000),
     hardwareProbeCacheMs: numberFromEnv(env.HTSTATION_AGENT_HARDWARE_CACHE_MS, 5000),
+    fluxvlaRoot: hardwareProbeConfig.fluxvlaRoot,
+    fluxvlaPython: hardwareProbeConfig.fluxvlaPython,
+    fluxvlaStopTimeoutMs: numberFromEnv(env.HTSTATION_FLUXVLA_STOP_TIMEOUT_MS, 65000),
+    pantheraPython: hardwareProbeConfig.pantheraPython,
+    pantheraSdkRoot: hardwareProbeConfig.sdkRoot,
+    pantheraHeadCameraSerial: head,
+    pantheraWristCameraSerial: wrist,
+    cameraRoleDefaults: head || wrist ? { ...(head && { head }), ...(wrist && { wrist }) } : undefined,
     lerobotPython: hardwareProbeConfig.python,
     pantheraSdkScripts: hardwareProbeConfig.sdkScripts,
     pantheraFollowerConfig: hardwareProbeConfig.followerConfig,
@@ -202,11 +219,30 @@ const runMockJob = async ({ job, config, report }) => {
 };
 
 export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectHardwareInfo, jobRunner = null, previewHub = createPreviewHub(), hardwareProbeImpl = realDeviceProbe } = {}) => {
+  // Coalesce bursts from stdout/stderr without waiting for the normal hardware heartbeat.
+  let serviceTimer, sendingService = false;
+  const scheduleServiceReport = () => {
+    if (stopped || serviceTimer) return;
+    serviceTimer = setTimeout(async () => {
+      serviceTimer = null;
+      if (stopped || !runtime.token) return;
+      if (sendingService) return scheduleServiceReport();
+      sendingService = true;
+      try {
+        await heartbeat({});
+      } catch {
+        // The next regular heartbeat also carries the latest model-service tail.
+      } finally {
+        sendingService = false;
+      }
+    }, 200);
+  };
+  const modelService = new StationModelService(config, { onChange: scheduleServiceReport });
   const selectedJobRunner = jobRunner || ((input) => (
     input.job.kind === "hardware.discovery"
       ? runHardwareDiscoveryJob(input)
       : input.job.kind === "lerobot.collection" ? runLerobotJob(input)
-        : input.job.kind === "model.deployment" ? runLerobotDeploymentJob(input)
+        : input.job.kind === "model.deployment" ? (input.job.spec?.executor === "fluxvla" ? runFluxvlaDeploymentJob(input) : runLerobotDeploymentJob(input))
       : config.runner === "robotwin" ? runRobotwinJob(input) : runMockJob(input)
   ));
   let stopped = true;
@@ -216,6 +252,8 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   let hardwareProbeInFlight = null;
   let lastHardwareProbe = null;
   let activeJobId = null;
+  let polling = false;
+  let activeFluxvla = false;
   let activeJobAbortController = null;
   let activeJobPromise = null;
   let resumeInFlight = null;
@@ -232,6 +270,33 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   };
 
   const runtimeConfig = () => ({ ...config, fetchImpl, serverUrl: runtime.serverUrl, token: runtime.token });
+  const identityPath = config.agentDataRoot && join(config.agentDataRoot, "agent-identity.json");
+  const persistIdentity = async () => {
+    if (!identityPath) return;
+    const { stationId, token, serverUrl } = runtime;
+    const temporary = `${identityPath}.${randomUUID()}.tmp`;
+    await mkdir(config.agentDataRoot, { recursive: true });
+    try {
+      await writeFile(temporary, JSON.stringify({ stationId, token, serverUrl }), { flag: "wx", mode: 0o600 });
+      await rename(temporary, identityPath);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  };
+
+  const restoreIdentity = async () => {
+    if (!identityPath || (runtime.stationId && runtime.token)) return;
+    try {
+      const saved = JSON.parse(await readFile(identityPath, "utf8"));
+      if (![saved?.stationId, saved?.token, saved?.serverUrl].every((v) => typeof v === "string" && v.trim())) return;
+      runtime.serverUrl = normalizeServerUrl(config.serverUrl || saved.serverUrl);
+      runtime.stationId = saved.stationId;
+      runtime.token = saved.token;
+      runtime.identityStatus = "registered";
+    } catch (error) {
+      if (error.code !== "ENOENT") console.error("[Station Agent] 无法读取已保存的工位身份，请重新绑定");
+    }
+  };
 
   const getDiscoveredRobotwinTasks = async () => {
     if (!config.robotwinRoot) return null;
@@ -252,10 +317,13 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       const robotwinTasks = await getDiscoveredRobotwinTasks();
       const result = await agentRequest(fetchImpl, runtimeConfig(), "/stations/" + encodeURIComponent(runtime.stationId) + "/heartbeat", "POST", {
         ...info,
+        ...(config.capabilities?.includes("fluxvla.serving") && { modelService: modelService.status }),
         capabilities: config.capabilities,
+        cameraRoleDefaults: config.cameraRoleDefaults,
         ...(config.roles?.length ? { roles: config.roles } : {}),
         ...(robotwinTasks ? { robotwinTasks } : {}),
       }, runtime.token);
+      if (!stopped) modelService.apply(result?.modelServiceRequest);
       lastSuccessfulHeartbeatAt = Date.now();
       lastHeartbeatError = null;
       return result;
@@ -278,6 +346,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
     hardwareProbeInFlight = (async () => {
       const hardware = await hardwareProbeImpl({
         python: config.lerobotPython,
+        pantheraPython: config.pantheraPython,
         sdkScripts: config.pantheraSdkScripts,
         followerConfig: config.pantheraFollowerConfig,
         leaderConfig: config.pantheraLeaderConfig,
@@ -336,14 +405,21 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
   };
 
   const pollJobs = async () => {
-    if (stopped || activeJobId || !config.enableJobPolling || !runtime.stationId || !runtime.token) return;
+    if (stopped || polling || !config.enableJobPolling || !runtime.stationId || !runtime.token) return;
+    polling = true;
     try {
       await resumeUploads();
       const nextJob = await agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/next", "GET", undefined, runtime.token);
       if (!nextJob) return;
+      // 先阻止下一次定时探测，再等当前探测释放相机和机械臂。等待期间任务仍可取消。
+      activeJobId = nextJob.id;
+      if (hardwareProbeInFlight && ["model.deployment", "lerobot.collection"].includes(nextJob.kind)) {
+        await hardwareProbeInFlight.catch(() => {});
+      }
+      if (stopped) return;
       const job = await agentRequest(fetchImpl, runtimeConfig(), "/agent/jobs/" + encodeURIComponent(nextJob.id) + "/accept", "POST", {}, runtime.token);
-      activeJobId = job.id;
-      if (job.kind === "lerobot.collection") previewHub.setActiveJob(job.id);
+      activeFluxvla = job.spec?.executor === "fluxvla";
+      if (job.kind === "lerobot.collection" || job.kind === "model.deployment" && activeFluxvla) previewHub.setActiveJob(job.id);
       activeJobAbortController = new AbortController();
       activeJobPromise = selectedJobRunner({
         job,
@@ -354,14 +430,17 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
         publishPreview: (jobId, message) => previewHub.publish(jobId, message),
         clearPreview: (jobId) => previewHub.clear(jobId),
         ...(job.kind === "hardware.discovery" ? {
-          probe: async () => (await acquireHardwareProbe()).hardware,
+          probe: async () => (await acquireHardwareProbe({ force: true })).hardware,
         } : {}),
       });
       await activeJobPromise;
     } catch (error) {
       console.error("[Station Agent] " + (runtime.stationId || "未绑定工位") + " 任务执行失败：" + error.message);
     } finally {
+      if (activeJobId) previewHub.clear(activeJobId);
       activeJobId = null;
+      polling = false;
+      activeFluxvla = false;
       activeJobAbortController = null;
       activeJobPromise = null;
     }
@@ -379,14 +458,16 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
 
   const runHeartbeat = async () => {
     if (stopped) return;
+    const token = runtime.token;
     try {
       await heartbeat();
       console.log("[Station Agent] " + runtime.stationId + " 心跳正常");
     } catch (error) {
-      if (["INVALID_AGENT_TOKEN", "STATION_NOT_FOUND"].includes(error.code)) {
+      if (token === runtime.token && ["INVALID_AGENT_TOKEN", "STATION_NOT_FOUND"].includes(error.code)) {
         runtime.stationId = null;
         runtime.token = null;
         runtime.identityStatus = "awaiting_login";
+        if (identityPath) await rm(identityPath, { force: true }).catch(() => {});
         console.error("[Station Agent] 当前工位凭证已失效，请登录采集平台重新绑定");
       } else if (runtime.stationId) {
         console.error("[Station Agent] " + runtime.stationId + " 心跳失败：" + error.message);
@@ -405,35 +486,48 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
     }
   };
 
+  const enroll = async (challenge, serverUrl) => {
+    const info = await hardwareInfo();
+    const enrollmentConfig = { ...runtimeConfig(), serverUrl: normalizeServerUrl(serverUrl || runtime.serverUrl) };
+    const result = await agentRequest(fetchImpl, enrollmentConfig, "/agent/enroll", "POST", {
+      challenge,
+      ...info,
+      capabilities: config.capabilities,
+      cameraRoleDefaults: config.cameraRoleDefaults,
+      ...(config.roles?.length ? { roles: config.roles } : {}),
+    }, null);
+    runtime.stationId = result.station.id;
+    runtime.token = result.agentToken;
+    runtime.serverUrl = enrollmentConfig.serverUrl;
+    runtime.identityStatus = "registered";
+    // 入网结果不能等待电机探测或上传恢复，否则浏览器会话绑定请求会超时。
+    // 复用本次已读取的主机信息，避免重复执行 GPU 等耗时查询。
+    try {
+      await persistIdentity();
+      await heartbeat(info);
+    } finally {
+      clearTimeout(heartbeatTimer);
+      scheduleHeartbeat();
+    }
+    void resumeUploads().catch((error) => console.error("[Station Agent] 上传恢复失败：" + error.message));
+    scheduleHardwareProbe(0);
+    if (pollTimer) clearTimeout(pollTimer);
+    if (config.enableJobPolling) schedulePoll();
+    return { station: result.station, matched: result.matched };
+  };
+  let enrollmentQueue = Promise.resolve();
+
   return {
     previewHub,
     getServerOrigin: () => new URL(runtime.serverUrl).origin,
     heartbeat,
     pollJobs,
     bindSession: (challenge) => agentRequest(fetchImpl, runtimeConfig(), "/auth/station-context/bind", "POST", { challenge }, runtime.token),
-    async enrollSession(challenge, serverUrl = null) {
-      const info = await hardwareInfo();
-      const enrollmentConfig = { ...runtimeConfig(), serverUrl: normalizeServerUrl(serverUrl || runtime.serverUrl) };
-      const result = await agentRequest(fetchImpl, enrollmentConfig, "/agent/enroll", "POST", {
-        challenge,
-        ...info,
-        capabilities: config.capabilities,
-        ...(config.roles?.length ? { roles: config.roles } : {}),
-      }, null);
-      runtime.stationId = result.station.id;
-      runtime.token = result.agentToken;
-      runtime.serverUrl = enrollmentConfig.serverUrl;
-      runtime.identityStatus = "registered";
-      // 入网结果不能等待电机探测或上传恢复，否则浏览器会话绑定请求会超时。
-      // 复用本次已读取的主机信息，避免重复执行 GPU 等耗时查询。
-      await heartbeat(info);
-      void resumeUploads().catch((error) => console.error("[Station Agent] 上传恢复失败：" + error.message));
-      if (heartbeatTimer) clearTimeout(heartbeatTimer);
-      scheduleHeartbeat();
-      scheduleHardwareProbe(0);
-      if (pollTimer) clearTimeout(pollTimer);
-      if (config.enableJobPolling) schedulePoll();
-      return { station: result.station, matched: result.matched };
+    enrollSession(challenge, serverUrl = null) {
+      // Enrollment rotates the token. Complete each write before accepting the next identity.
+      const result = enrollmentQueue.then(() => enroll(challenge, serverUrl));
+      enrollmentQueue = result.catch(() => {});
+      return result;
     },
     getStatus() {
       const heartbeatFresh = lastSuccessfulHeartbeatAt
@@ -452,6 +546,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
     async start() {
       stopped = false;
       startedAt = startedAt || Date.now();
+      await restoreIdentity();
       if (runtime.stationId && runtime.token) {
         await runHeartbeat();
         await resumeUploads();
@@ -461,6 +556,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
     },
     async stop() {
       stopped = true;
+      clearTimeout(serviceTimer);
       if (heartbeatTimer) clearTimeout(heartbeatTimer);
       if (pollTimer) clearTimeout(pollTimer);
       if (hardwareTimer) clearTimeout(hardwareTimer);
@@ -469,11 +565,14 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
       hardwareTimer = null;
       activeJobAbortController?.abort();
       if (activeJobPromise) {
+        const timeoutMs = activeFluxvla ? (config.fluxvlaStopTimeoutMs ?? 65000) : 5000;
+        let timeout;
         await Promise.race([
           activeJobPromise.catch(() => undefined),
-          new Promise((resolve) => setTimeout(resolve, 5000)),
-        ]);
+          new Promise((resolve) => { timeout = setTimeout(resolve, timeoutMs); }),
+        ]).finally(() => clearTimeout(timeout));
       }
+      await modelService.shutdown();
     },
   };
 };
@@ -481,6 +580,7 @@ export const createAgent = ({ config, fetchImpl = fetch, hardwareInfo = collectH
 export const createAgentStatusServer = (agent, { host = "127.0.0.1", port = 4174 } = {}) => {
   assertLoopbackHost(host);
   const server = createServer((request, response) => {
+    response.setHeader("Access-Control-Allow-Private-Network", "true");
     const origin = request.headers.origin;
     const expectedOrigin = agent.getServerOrigin();
     const allowedOrigins = new Set([expectedOrigin, "http://127.0.0.1:4173", "http://localhost:4173"]);
@@ -614,6 +714,7 @@ export const createAgentStatusServer = (agent, { host = "127.0.0.1", port = 4174
 
 const isEntryPoint = process.argv[1] && process.argv[1].endsWith("/agent.mjs");
 if (isEntryPoint) {
+  loadDotEnv();
   const config = loadConfig();
   const agent = createAgent({ config });
   const statusServer = createAgentStatusServer(agent, { host: config.statusHost, port: config.statusPort });
@@ -625,5 +726,5 @@ if (isEntryPoint) {
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   await statusServer.listen();
-      await agent.start();
+  await agent.start();
 }

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -36,7 +36,14 @@ export const resolveHardwareProbeConfig = ({ env = process.env, cwd = process.cw
       env.CONDA_PREFIX ? join(env.CONDA_PREFIX, "bin", "python") : null,
     ])
     || "python3";
-  return { python, sdkScripts, followerConfig, leaderConfig, lerobotRoot, pantheraRoot, sdkRoot };
+  const root = resolve(cwd, env.HTSTATION_FLUXVLA_ROOT || "../Panthera-HT_FluxVLA");
+  const fluxvlaRoot = statSync(join(root, "deploy/panthera"), { throwIfNoEntry: false })?.isDirectory() ? root : null;
+  return { python, sdkScripts, followerConfig, leaderConfig, lerobotRoot, pantheraRoot, sdkRoot, fluxvlaRoot,
+    fluxvlaPython: normalizeExecutable(env.HTSTATION_FLUXVLA_PYTHON, cwd) || python,
+    pantheraPython: normalizeExecutable(env.HTSTATION_PANTHERA_PYTHON, cwd) || python,
+    headCameraSerial: env.HTSTATION_PANTHERA_HEAD_CAMERA_SERIAL?.trim() || null,
+    wristCameraSerial: env.HTSTATION_PANTHERA_WRIST_CAMERA_SERIAL?.trim() || null,
+  };
 };
 
 const unavailableResult = (error) => ({
@@ -54,13 +61,14 @@ const unavailableResult = (error) => ({
   errors: [{ code: "HARDWARE_PROBE_UNAVAILABLE", message: error.message || String(error), cause: error.code || null }],
 });
 
-export const realDeviceProbe = async ({ python, sdkScripts, followerConfig, leaderConfig, timeoutMs = 12000, env = process.env, cwd = process.cwd() } = {}) => {
-  const resolved = resolveHardwareProbeConfig({ env: { ...env, ...(python ? { HTSTATION_LEROBOT_PYTHON: python } : {}), ...(sdkScripts ? { PANTHERA_SDK_SCRIPTS: sdkScripts } : {}), ...(followerConfig ? { HTSTATION_PANTHERA_FOLLOWER_CONFIG: followerConfig } : {}), ...(leaderConfig ? { HTSTATION_PANTHERA_LEADER_CONFIG: leaderConfig } : {}) }, cwd });
+export const realDeviceProbe = async ({ python, pantheraPython, sdkScripts, followerConfig, leaderConfig, timeoutMs = 12000, env = process.env, cwd = process.cwd() } = {}) => {
+  const resolved = resolveHardwareProbeConfig({ env: { ...env, ...(python ? { HTSTATION_LEROBOT_PYTHON: python } : {}), ...(pantheraPython ? { HTSTATION_PANTHERA_PYTHON: pantheraPython } : {}), ...(sdkScripts ? { PANTHERA_SDK_SCRIPTS: sdkScripts } : {}), ...(followerConfig ? { HTSTATION_PANTHERA_FOLLOWER_CONFIG: followerConfig } : {}), ...(leaderConfig ? { HTSTATION_PANTHERA_LEADER_CONFIG: leaderConfig } : {}) }, cwd });
   try {
     const { stdout } = await execFileAsync(resolved.python, ["-u", scriptPath], {
       timeout: timeoutMs,
       env: {
         ...env,
+        ...(resolved.pantheraPython ? { HTSTATION_PANTHERA_PYTHON: resolved.pantheraPython } : {}),
         ...(resolved.sdkScripts ? { PANTHERA_SDK_SCRIPTS: resolved.sdkScripts } : {}),
         ...(resolved.followerConfig ? { HTSTATION_PANTHERA_FOLLOWER_CONFIG: resolved.followerConfig } : {}),
         ...(resolved.leaderConfig ? { HTSTATION_PANTHERA_LEADER_CONFIG: resolved.leaderConfig } : {}),

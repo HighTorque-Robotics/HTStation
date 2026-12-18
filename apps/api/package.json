@@ -5,5 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "node src/server.mjs"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
   }
 }

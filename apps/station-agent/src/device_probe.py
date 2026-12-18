@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
+import glob
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -71,12 +73,55 @@ def probe_cameras():
     return devices, None
 
 
-def probe_panthera(config_path, role="follower"):
+def inspect_panthera_ports(path, config):
+    """Resolve the SDK's one-based serial IDs without opening a tty."""
+    import yaml
+    param_file = config.get("robot", {}).get("param_file")
+    if not param_file or not Path("/sys/class/tty").is_dir():
+        return None
+    param_path = path.parent / param_file
+    if not param_path.is_file():
+        return None
+    try:
+        motors = yaml.safe_load(param_path.read_text(encoding="utf-8"))["robot"]
+        vendors = {0xFAE1} if motors["board_special_flag"] else {0xCAF1, 0xCAE1}
+        ports = []
+        for port in sorted(glob.glob(motors["Serial_Type"] + "*")):
+            device = (Path("/sys/class/tty") / Path(port).resolve().name / "device").resolve()
+            for parent in (device, *device.parents):
+                if (parent / "idVendor").is_file() and (parent / "idProduct").is_file():
+                    if (int((parent / "idVendor").read_text().strip(), 16) in vendors
+                            and int((parent / "idProduct").read_text().strip(), 16) == 0xFFFF):
+                        ports.append(port)
+                    break
+        ids = {int(port["serial_id"]) for board in motors["CANboard"].values()
+               for port in board["CANport"].values()}
+        if ids and any(i < 1 or i > len(ports) for i in ids):
+            return "missing"
+        fuser = shutil.which("fuser")
+        selected = [ports[i - 1] for i in sorted(ids) if 1 <= i <= len(ports)]
+        if fuser and selected:
+            result = subprocess.run([fuser, *selected], capture_output=True, text=True, timeout=2)
+            if result.returncode == 0 and any(pid.isdigit() for pid in result.stdout.split()):
+                return "busy"
+        return "ok"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError, subprocess.TimeoutExpired):
+        # Older SDK configurations and mock hosts may lack USB metadata.
+        return None
+
+
+def probe_panthera(config_path, role="follower", emit_before_disconnect=False):
+    def finish(dev, err):
+        if emit_before_disconnect:
+            print(json.dumps({"device": dev, "error": err}, ensure_ascii=False), flush=True)
+            sys.stdout.flush()
+        return dev, err
+
     if not config_path:
-        return None, {"code": "PANTHERA_CONFIG_MISSING", "message": f"未配置 Panthera {role.capitalize()}.yaml"}
+        return finish(None, {"code": "PANTHERA_CONFIG_MISSING", "message": f"未配置 Panthera {role.capitalize()}.yaml"})
     path = Path(config_path)
     if not path.is_file():
-        return None, {"code": "PANTHERA_CONFIG_NOT_FOUND", "message": f"配置文件不存在：{path}"}
+        return finish(None, {"code": "PANTHERA_CONFIG_NOT_FOUND", "message": f"配置文件不存在：{path}"})
 
     sdk_scripts = os.environ.get("PANTHERA_SDK_SCRIPTS")
     if sdk_scripts and sdk_scripts not in sys.path:
@@ -84,17 +129,13 @@ def probe_panthera(config_path, role="follower"):
     try:
         from Panthera_lib.Panthera import Panthera
     except Exception as exc:
-        return None, {"code": "PANTHERA_SDK_UNAVAILABLE", "message": str(exc)}
+        return finish(None, {"code": "PANTHERA_SDK_UNAVAILABLE", "message": str(exc)})
 
     robot = None
     try:
         import yaml
         config = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         joint_names = config.get("kinematics", {}).get("joint_names", [])
-        robot = Panthera(str(path))
-        motors = robot.get_motors()
-        expected = len(joint_names)
-        motor_count = int(getattr(robot, "motor_count", max(0, len(motors) - 1)))
         device = {
             "id": f"panthera-{role}",
             "kind": "robot",
@@ -103,13 +144,25 @@ def probe_panthera(config_path, role="follower"):
             "model": "panthera-6dof",
             "connected": False,
             "ready": False,
-            "motorCount": motor_count,
             "jointNames": joint_names,
         }
+        port_state = inspect_panthera_ports(path, config)
+        if port_state == "missing":
+            device["error"] = {"code": "PANTHERA_PORT_NOT_FOUND", "message": "未检测到 USB-CAN 串口，请检查供电与 CAN 线"}
+            return finish(device, None)
+        if port_state == "busy":
+            device["error"] = {"code": "PANTHERA_PORT_BUSY", "message": f"Panthera {role} 串口正被其他进程占用"}
+            return finish(device, device["error"])
+        robot = Panthera(str(path))
+        motors = robot.get_motors()
+        expected = len(joint_names)
+        motor_count = int(getattr(robot, "motor_count", max(0, len(motors) - 1)))
+        device["motorCount"] = motor_count
         try:
             robot.send_get_motor_state_cmd()
         except Exception as exc:
             device["error"] = {"code": "PANTHERA_STATE_READ_FAILED", "message": str(exc)}
+            return finish(device, device["error"])
         states = []
         for motor in motors[:expected]:
             state = motor.get_current_motor_state()
@@ -123,11 +176,11 @@ def probe_panthera(config_path, role="follower"):
         device["ready"] = valid and motor_count == expected
         if not valid:
             device["error"] = {"code": "PANTHERA_MOTOR_DISCONNECTED", "message": "未读取到有效的机械臂电机状态"}
-        return device, None
+        return finish(device, None)
     # Panthera SDK/底层 CAN 驱动有时会抛出 SystemExit；机械臂断电不应
     # 让整个探测进程退出，否则前面已经成功枚举到的相机会被一起丢弃。
     except BaseException as exc:
-        return None, {"code": "PANTHERA_PROBE_FAILED", "message": str(exc)}
+        return finish(None, {"code": "PANTHERA_PROBE_FAILED", "message": str(exc)})
     finally:
         if robot is not None:
             disconnect = getattr(robot, "disconnect", None)
@@ -140,7 +193,8 @@ def probe_panthera(config_path, role="follower"):
 
 def probe_panthera_isolated(config_path, role):
     """在独立进程中调用 Panthera，隔离底层 CAN 驱动的崩溃。"""
-    command = [sys.executable, str(Path(__file__).resolve()), "--arm-only", role]
+    arm_python = os.environ.get("HTSTATION_PANTHERA_PYTHON") or sys.executable
+    command = [arm_python, "-u", str(Path(__file__).resolve()), "--arm-only", role]
     child_env = os.environ.copy()
     if config_path:
         key = "HTSTATION_PANTHERA_FOLLOWER_CONFIG" if role == "follower" else "HTSTATION_PANTHERA_LEADER_CONFIG"
@@ -173,9 +227,8 @@ def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--arm-only":
         role = sys.argv[2]
         config_key = "HTSTATION_PANTHERA_FOLLOWER_CONFIG" if role == "follower" else "HTSTATION_PANTHERA_LEADER_CONFIG"
-        device, error = probe_panthera(os.environ.get(config_key), role)
-        print(json.dumps({"device": device, "error": error}, ensure_ascii=False))
-        return
+        probe_panthera(os.environ.get(config_key), role, emit_before_disconnect=True)
+        os._exit(0)
 
     devices = []
     errors = []
@@ -187,8 +240,8 @@ def main():
     arm_jobs = [("follower", os.environ.get("HTSTATION_PANTHERA_FOLLOWER_CONFIG"))]
     if leader_config and Path(leader_config).is_file():
         arm_jobs.append(("leader", leader_config))
-    with ThreadPoolExecutor(max_workers=len(arm_jobs)) as executor:
-        arm_results = list(executor.map(lambda item: probe_panthera_isolated(item[1], item[0]), arm_jobs))
+    # 机械臂/CAN 探测必须严格串行执行，避免两个 Panthera C++ 进程并发打开同一 USB-CAN 串口触发段错误 (-11)。
+    arm_results = [probe_panthera_isolated(cfg_path, role) for role, cfg_path in arm_jobs]
     follower, follower_error = arm_results[0]
     leader, leader_error = arm_results[1] if len(arm_results) > 1 else (None, None)
     if follower:
