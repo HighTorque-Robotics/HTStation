@@ -299,90 +299,35 @@ def _evaluate_visual_anomalies(sampled_frames: dict[str, np.ndarray]) -> dict:
     }
 
 
-def _classify_gripper_curve(
+def _summarize_gripper_curve(
     g: np.ndarray,
     *,
     gripper_scale: str,
-    adaptive_open_ref: float,
-    valid_min: float,
-    valid_max: float,
-    empty_threshold: float,
-    unclosed_threshold: float,
-    horizon: int,
 ) -> dict:
+    """Pure objective measured statistics of the gripper channel (no semantic grasp/empty-close guessing)."""
     n = int(len(g))
     if n == 0:
-        return {"outcome": "unknown", "released": False}
+        return {"scale": gripper_scale, "motionState": "unknown", "active": False}
     start = float(g[0])
-    min_idx = int(np.argmin(g))
-    min_val = float(g[min_idx])
-    after = g[min_idx:]
-    max_after_rel = int(np.argmax(after)) if len(after) else 0
-    max_after_idx = min_idx + max_after_rel
-    max_after_val = float(after[max_after_rel]) if len(after) else min_val
+    min_val = float(np.min(g))
+    max_val = float(np.max(g))
     end = float(g[-1])
-    span = float(g.max() - g.min())
-
-    if gripper_scale == "real_rad_0_2":
-        if min_val < empty_threshold:
-            outcome = "empty_close"
-        elif min_val <= valid_max and min_val >= valid_min:
-            outcome = "valid_grasp"
-        elif min_val < valid_min:
-            # Between empty_threshold and valid_min (e.g. [0.50, 0.75]) -> tight grasp / borderline
-            outcome = "valid_grasp"
-        else:
-            outcome = "unclosed"
-        released = bool(max_after_val >= unclosed_threshold and (max_after_val - min_val) >= 0.35)
-        closed_threshold = valid_max
-        open_threshold = unclosed_threshold
-    elif gripper_scale == "real_adaptive":
-        # Real robot with calibrated non-[0,2] stroke (e.g. [0.03, 0.56] rad or normalized encoder)
-        open_ref = max(float(adaptive_open_ref), float(g.max()), 0.2)
-        min_span = max(0.08, 0.15 * open_ref)
-        closed_threshold = open_ref * 0.65
-        open_threshold = open_ref * 0.80
-        if span < min_span:
-            outcome = "unclosed"
-        elif min_val <= closed_threshold:
-            outcome = "valid_grasp"
-        else:
-            outcome = "unclosed"
-        released = bool(max_after_val >= open_threshold and (max_after_val - min_val) >= min_span)
-    else:
-        # Normalized [0, 1] RoboTwin sim gripper: 1.0 = open, 0.0 = closed.
-        if span < 0.15:
-            outcome = "unclosed"
-        elif min_val <= 0.35:
-            outcome = "valid_grasp"
-        else:
-            outcome = "unclosed"
-        released = bool(max_after_val >= 0.65 and (max_after_val - min_val) >= 0.35)
-        closed_threshold = 0.35
-        open_threshold = 0.65
-
-    # Action-Chunk terminal completion around grasp (min_idx) and release (max_after_idx)
-    grasp_start = max(0, min_idx - horizon)
-    grasp_window = g[grasp_start:min(n, min_idx + 1)]
-    grasp_terminal_closed = bool(len(grasp_window) > 0 and float(grasp_window[-1]) <= closed_threshold)
-
-    place_start = max(min_idx, max_after_idx - horizon)
-    place_window = g[place_start:min(n, max_after_idx + 1)]
-    place_terminal_opened = bool(released and len(place_window) > 0 and float(place_window[-1]) >= open_threshold)
+    span = float(max_val - min_val)
+    q05 = float(np.quantile(g, 0.05))
+    q95 = float(np.quantile(g, 0.95))
+    active = bool(span >= 0.05)
 
     return {
         "scale": gripper_scale,
         "start": round(start, 4),
         "min": round(min_val, 4),
-        "minIdx": min_idx,
-        "maxAfterMin": round(max_after_val, 4),
-        "maxAfterMinIdx": max_after_idx,
+        "max": round(max_val, 4),
         "end": round(end, 4),
         "span": round(span, 4),
-        "outcome": outcome,
-        "released": released,
-        "graspTerminalClosed": grasp_terminal_closed,
-        "placeTerminalOpened": place_terminal_opened,
+        "q05": round(q05, 4),
+        "q95": round(q95, 4),
+        "active": active,
+        "motionState": "active" if active else "static",
     }
 
 
@@ -1080,7 +1025,8 @@ def run_qc(
             scene_mismatch_count += 1
         if resolved_domain == "real" and _is_trivial_real_prompt(ep["instruction"] or ""):
             trivial_prompt_count += 1
-            ep_warnings.append(f"真机指令过短或疑似测试占位文本：'{ep['instruction'] or ''}'")
+            raw_inst = (ep["instruction"] or "").strip()
+            ep_warnings.append(f"指令长度较短（{len(raw_inst)} 字符）：'{raw_inst}'")
 
         slots = ep.get("sceneSlots") or {}
         if "{A}" in slots and "{color}" in slots:
@@ -1088,38 +1034,19 @@ def run_qc(
         if "{a}" in slots:
             arm_side_counts[str(slots["{a}"]).strip().lower()] += 1
 
-        # Gripper outcome gate (pick the active arm for 14D if only one arm moves)
-        gripper_summary = {"outcome": "unknown", "released": False}
+        # Objective gripper stroke statistics only (no semantic valid_grasp / empty_close / unclosed guessing)
+        gripper_summary: dict = {"scale": gripper_scale, "motionState": "unknown", "active": False}
         if gripper_cols and n_frames > 0:
             arm_curves = [
-                _classify_gripper_curve(
-                    states[:, c],
-                    gripper_scale=gripper_scale,
-                    adaptive_open_ref=max(q95_gripper_val, max_gripper_val),
-                    valid_min=valid_grasp_min,
-                    valid_max=valid_grasp_max,
-                    empty_threshold=empty_close_threshold,
-                    unclosed_threshold=unclosed_threshold,
-                    horizon=action_horizon,
-                )
+                _summarize_gripper_curve(states[:, c], gripper_scale=gripper_scale)
                 for c in gripper_cols
             ]
-            # Choose the arm with larger gripper span as primary active gripper
+            # Choose the arm with larger gripper span as primary display channel
             gripper_summary = dict(max(arm_curves, key=lambda item: item.get("span", 0.0)))
             if len(arm_curves) == 2:
                 gripper_summary["left"] = dict(arm_curves[0])
                 gripper_summary["right"] = dict(arm_curves[1])
-        outcome_counts[gripper_summary.get("outcome", "unknown")] += 1
-        if gripper_summary.get("outcome") in ("empty_close", "unclosed"):
-            ep_warnings.append(f"夹爪门控异常：{gripper_summary['outcome']} (min={gripper_summary.get('min')})")
-
-        grasp_eligible += 1
-        if gripper_summary.get("graspTerminalClosed"):
-            grasp_terminal_hits += 1
-        if gripper_summary.get("released"):
-            place_eligible += 1
-            if gripper_summary.get("placeTerminalOpened"):
-                place_terminal_hits += 1
+        outcome_counts[gripper_summary.get("motionState", "unknown")] += 1
 
         # Physics validation passthrough (sim)
         pv = ep.get("physicsValidation")
@@ -1189,14 +1116,14 @@ def run_qc(
         total_static_frames += chunk_m["staticFrameCount"]
         if resolved_domain == "real" and chunk_m["idleDeadtimeRate"] > 0.35:
             ep_warnings.append(
-                f"首尾静止等待占比过高（{chunk_m['idleDeadtimeRate'] * 100:.1f}%，首 {chunk_m['leadingIdleFrames']} / 尾 {chunk_m['trailingIdleFrames']} 帧）"
+                f"首尾静止占比 {chunk_m['idleDeadtimeRate'] * 100:.1f}%（首 {chunk_m['leadingIdleFrames']} / 尾 {chunk_m['trailingIdleFrames']} 帧）"
             )
         if 0 < n_frames < 20:
-            ep_warnings.append(f"轨迹过短（仅 {n_frames} 帧），疑似误触或提前中止")
+            ep_warnings.append(f"轨迹帧数较少（{n_frames} 帧，< 20 帧）")
         if resolved_domain == "sim" and ep["minEndposeZ"] is not None and ep["minEndposeZ"] < -0.02:
-            ep_warnings.append(f"末端 Z 高度低至 {ep['minEndposeZ']:.3f}m，疑似桌面穿模/碰撞")
+            ep_warnings.append(f"末端 Z 最低 {ep['minEndposeZ']:.3f} m（< -0.02 m）")
 
-        # Contact sheet thumbnails + visual anomaly score
+        # Contact sheet thumbnails + visual pixel statistics
         thumbs: dict[str, dict[str, str]] = {}
         visual_flags: list[str] = []
         visual_score = 0.0
@@ -1215,7 +1142,7 @@ def run_qc(
                     thumbs[cam_name][slot] = f"frames/{rel_name}"
 
         if visual_flags:
-            ep_warnings.append(f"视觉异常提示：{', '.join(visual_flags[:3])}")
+            ep_warnings.append(f"画面像素统计提示：{', '.join(visual_flags[:3])}")
 
         ep_status = "failed" if ep_issues else ("warn" if ep_warnings else "passed")
         episode_reports.append({
@@ -1224,7 +1151,7 @@ def run_qc(
             "frames": n_frames,
             "status": ep_status,
             "instruction": ep["instruction"],
-            "graspOutcome": gripper_summary.get("outcome", "unknown"),
+            "gripperMotionState": gripper_summary.get("motionState", "unknown"),
             "gripper": gripper_summary,
             "maxJointStepRad": round(max_joint_step, 4),
             "minEndposeZ": ep["minEndposeZ"],
@@ -1323,7 +1250,7 @@ def run_qc(
     if norm_audit.get("alertCount"):
         global_warnings.append(f"跨集 norm_stats 有 {norm_audit['alertCount']} 个维度超出对照集 q01–q99")
     if resolved_domain == "real" and trivial_prompt_count > 0:
-        global_warnings.append(f"有 {trivial_prompt_count} 条真机轨迹的任务指令过短或疑似测试占位文本")
+        global_warnings.append(f"有 {trivial_prompt_count} 条轨迹的任务指令长度 ≤ 3 字符")
 
     overall_status = "failed" if (global_issues or failed_eps > 0) else ("warn" if (global_warnings or warn_eps > 0) else "passed")
     usable_rate = round(usable_eps / episode_count, 4) if episode_count else 0.0
@@ -1377,8 +1304,12 @@ def run_qc(
                 round(float(min(all_states[:, c].min() for c in gripper_cols)), 4),
                 round(max_gripper_val, 4),
             ] if (gripper_cols and all_states.shape[0] > 0) else None,
+            "gripperMotionCounts": {
+                "active": int(outcome_counts.get("active", 0)),
+                "static": int(outcome_counts.get("static", 0)),
+                "unknown": int(outcome_counts.get("unknown", 0)),
+            },
             "endposeZRange": endpose_z_range,
-            "graspOutcomeCounts": dict(outcome_counts),
             "physicsValidation": {
                 "checked": physics_passed_count + physics_failed_count,
                 "passed": physics_passed_count,
@@ -1395,8 +1326,6 @@ def run_qc(
             "validAnchorRate": round(total_valid_anchors / total_frames, 4) if total_frames else 0.0,
             "boundaryClampCount": total_boundary_clamped,
             "boundaryClampRate": round(total_boundary_clamped / total_frames, 4) if total_frames else 0.0,
-            "graspTerminalCompletionRate": round(grasp_terminal_hits / grasp_eligible, 4) if grasp_eligible else 0.0,
-            "placeTerminalCompletionRate": round(place_terminal_hits / place_eligible, 4) if place_eligible else 0.0,
         },
         "normStatsAudit": norm_audit,
         "visualContactSheet": {

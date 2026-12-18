@@ -139,13 +139,13 @@ const renderAuditReportTab = (model, latestAudit, auditDetail, activeAuditJob, c
 
   const verdictTone = auditDetail.status === "failed" ? "error" : auditDetail.status === "warn" ? "warn" : "ok";
   const verdictTitle = verdictTone === "ok"
-    ? "权重审计通过 · 可下发真机 / 仿真评测"
+    ? "权重体检通过（0 项校验错误，0 项提示）"
     : verdictTone === "warn"
-      ? `存在 ${warnAlerts.length} 项非阻断告警 · 请复核后再决定上机`
-      : `审计未通过（${errorAlerts.length} 项硬错误）· 建议禁止上机部署`;
+      ? `0 项硬错误，存在 ${warnAlerts.length} 项校验提示`
+      : `检出 ${errorAlerts.length} 项硬校验错误（NaN/Inf、SHA256 或冻结层漂移）`;
   const verdictHint = verdictTone === "ok"
-    ? "张量数值健康、无 NaN/Inf，冻结层与 norm_stats 检查均符合准入标准。"
-    : (errorAlerts[0]?.message || warnAlerts[0]?.message || "请检查下方告警详情。");
+    ? "全部已扫描张量有限无 NaN/Inf，已启用的冻结门控与 norm_stats 数值校验均无异常。"
+    : (errorAlerts[0]?.message || warnAlerts[0]?.message || "详情见下方校验清单。");
 
   const maxRelL2 = Math.max(1e-6, ...diffRows.map((r) => Number(r.relL2 || 0)));
   const frozenByMod = new Map(frozenChecks.map((c) => [c.module, c]));

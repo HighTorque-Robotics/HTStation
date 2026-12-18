@@ -781,7 +781,7 @@ def run_weight_audit(
                     alerts.append({
                         "severity": "warn",
                         "code": "EXPECTED_TRAINABLE_UNCHANGED",
-                        "message": f"预期可训练模块 {row['label']} 与基座完全一致（max_abs_diff=0），请检查冻结/学习率配置",
+                        "message": f"模块 {row['label']} 与基座权重无差异（max_abs_diff=0）",
                     })
 
         # SHA256SUMS + norm_stats audit

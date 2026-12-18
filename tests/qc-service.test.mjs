@@ -184,8 +184,9 @@ with h5py.File(ds / "data" / "episode1.hdf5", "w") as f:
     assert.equal(d.labels.placeholderErrors, 0);
     assert.equal(d.labels.sceneInfoMismatches, 0);
     assert.equal(d.distribution.taskCombinations.length, 2);
-    assert.equal(d.kinematics.graspOutcomeCounts.valid_grasp, 1);
-    assert.equal(d.kinematics.graspOutcomeCounts.unclosed, 1);
+    assert.equal(d.kinematics.gripperMotionCounts.active, 1);
+    assert.equal(d.kinematics.gripperMotionCounts.static, 1);
+    assert.equal(d.kinematics.graspOutcomeCounts, undefined);
     assert.ok(d.kinematics.nearLimitJoints.some((j) => j.name === "J1"));
     assert.equal(d.normStatsAudit.compared, true);
     assert.ok(d.normStatsAudit.alertCount >= 1);
@@ -235,10 +236,10 @@ with h5py.File(ds / "data" / "episode1.hdf5", "w") as f:
   }
 });
 
-test("Track A 质检引擎正确识别真机 [0,2] rad 夹爪有效夹持、空合与未闭合分类", async (t) => {
+test("Track A 质检引擎客观统计真机 [0,2] rad 夹爪实测行程与变化幅值，不做主观抓取语义分类", async (t) => {
   const python = await findQcPython();
   if (!python) {
-    t.skip("当前环境缺少 pyarrow/numpy，跳过真机夹爪门控测试");
+    t.skip("当前环境缺少 pyarrow/numpy，跳过真机夹爪行程测试");
     return;
   }
   const root = await mkdtemp(join(tmpdir(), "htstation-qc-real-gripper-"));
@@ -253,10 +254,10 @@ out = Path(sys.argv[1])
 (out / "data" / "chunk-000").mkdir(parents=True)
 
 # 3 episodes on real Panthera [0, 2] rad gripper:
-# ep0: valid_grasp (2.0 -> 0.95 -> 1.85)
-# ep1: empty_close (2.0 -> 0.25 -> 1.80)
-# ep2: unclosed    (2.0 -> 1.55 -> 1.95)
-mins = [0.95, 0.25, 1.55]
+# ep0: active stroke (1.95 -> 0.95, span=1.00)
+# ep1: active stroke (1.95 -> 0.25, span=1.70)
+# ep2: static channel (constant 1.95, span=0.00)
+mins = [0.95, 0.25, 1.95]
 episodes_meta = []
 global_idx = 0
 for ep_idx, g_min in enumerate(mins):
@@ -295,9 +296,12 @@ for ep_idx, g_min in enumerate(mins):
     const report = JSON.parse(stdout.trim());
     assert.equal(report.domain, "real");
     assert.equal(report.kinematics.gripperScale, "real_rad_0_2");
-    assert.equal(report.kinematics.graspOutcomeCounts.valid_grasp, 1);
-    assert.equal(report.kinematics.graspOutcomeCounts.empty_close, 1);
-    assert.equal(report.kinematics.graspOutcomeCounts.unclosed, 1);
+    assert.equal(report.kinematics.gripperMotionCounts.active, 2);
+    assert.equal(report.kinematics.gripperMotionCounts.static, 1);
+    assert.equal(report.episodes[0].gripper.min, 0.95);
+    assert.equal(report.episodes[0].gripper.span, 1.0);
+    assert.equal(report.episodes[2].gripper.motionState, "static");
+    assert.ok(!report.episodes[2].warnings.some((w) => w.includes("夹爪")));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -470,8 +474,9 @@ assert proc.wait() == 0
     assert.equal(d.telemetry.episodeLength.maxFrames, 40);
     assert.deepEqual(d.structural.cameras, ["wrist"]);
     assert.equal(d.kinematics.gripperScale, "real_adaptive");
-    assert.equal(d.kinematics.graspOutcomeCounts.valid_grasp, 2);
-    assert.equal(d.actionChunk.placeTerminalCompletionRate, 1);
+    assert.equal(d.kinematics.gripperMotionCounts.active, 2);
+    assert.equal(d.kinematics.gripperMotionCounts.static, 0);
+    assert.equal(d.actionChunk.graspTerminalCompletionRate, undefined);
     assert.ok(d.telemetry.timestamp.dropFrameCount >= 1);
     assert.equal(d.telemetry.trackingError.checked, true);
     assert.ok(d.telemetry.trackingError.maxRad >= 0.6);

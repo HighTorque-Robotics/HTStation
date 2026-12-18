@@ -98,12 +98,11 @@ export const updateBrowserUploadNotice = () => {
 const pct = (value) => (Number.isFinite(Number(value)) ? `${(Number(value) * 100).toFixed(1)}%` : "--");
 const clamp01 = (value) => Math.max(0, Math.min(1, Number.isFinite(Number(value)) ? Number(value) : 0));
 
-const graspOutcomeLabel = (outcome) => ({
-  valid_grasp: "有效夹持",
-  empty_close: "空合",
-  unclosed: "未闭合",
-  unknown: "未知",
-}[outcome] || outcome || "未知");
+const formatGripperStroke = (gripper) => {
+  if (!gripper || gripper.min == null || gripper.max == null) return "--";
+  const span = gripper.span != null ? gripper.span : Number((gripper.max - gripper.min).toFixed(4));
+  return `${Number(gripper.min).toFixed(2)} ~ ${Number(gripper.max).toFixed(2)} (Δ${Number(span).toFixed(2)})`;
+};
 
 const gripperScaleLabel = (kinematics) => {
   const scale = kinematics?.gripperScale;
@@ -111,8 +110,8 @@ const gripperScaleLabel = (kinematics) => {
     ? `[${kinematics.gripperObservedRange[0]}, ${kinematics.gripperObservedRange[1]}]`
     : "";
   if (scale === "real_rad_0_2") return `真机 [0, 2] rad${range ? ` (实测 ${range})` : ""}`;
-  if (scale === "real_adaptive") return `真机自适应${range ? ` ${range}` : ""}`;
-  return `仿真归一化 [0, 1]${range ? ` (实测 ${range})` : ""}`;
+  if (scale === "real_adaptive") return `真机实测${range ? ` ${range}` : ""}`;
+  return `仿真 [0, 1]${range ? ` (实测 ${range})` : ""}`;
 };
 
 const domainBadge = (domain) => (domain === "real"
@@ -199,23 +198,21 @@ const renderQcReportTab = (selected, latestQc, qcDetail, activeQcJob, canEdit, o
   const idleTel = telemetry.idleDeadtime || {};
   const chunk = qcDetail.actionChunk || {};
   const normAudit = qcDetail.normStatsAudit || {};
-  const outcomes = kinematics.graspOutcomeCounts || {};
+  const gripperMotion = kinematics.gripperMotionCounts || {};
+  const gripperObsRange = Array.isArray(kinematics.gripperObservedRange) ? kinematics.gripperObservedRange : null;
   const joints = kinematics.joints || [];
   const combos = distribution.taskCombinations || [];
   const armSides = distribution.armSideCoverage || {};
   const labelErrorCount = (labels.placeholderErrors || 0) + (labels.sceneInfoMismatches || 0);
   const realPromptWarnings = labels.trivialPromptWarnings || 0;
 
-  const outcomeTotal = Math.max(1, (outcomes.valid_grasp || 0) + (outcomes.empty_close || 0) + (outcomes.unclosed || 0) + (outcomes.unknown || 0));
-  const validPct = ((outcomes.valid_grasp || 0) / outcomeTotal * 100).toFixed(1);
-  const emptyPct = ((outcomes.empty_close || 0) / outcomeTotal * 100).toFixed(1);
-  const unclosedPct = ((outcomes.unclosed || 0) / outcomeTotal * 100).toFixed(1);
-  const unknownPct = ((outcomes.unknown || 0) / outcomeTotal * 100).toFixed(1);
+  const motionTotal = Math.max(1, (gripperMotion.active || 0) + (gripperMotion.static || 0) + (gripperMotion.unknown || 0));
+  const activePct = ((gripperMotion.active || 0) / motionTotal * 100).toFixed(1);
+  const staticPct = ((gripperMotion.static || 0) / motionTotal * 100).toFixed(1);
+  const unknownPct = ((gripperMotion.unknown || 0) / motionTotal * 100).toFixed(1);
 
   const validAnchorPct = (clamp01(chunk.validAnchorRate ?? summary.validAnchorRate ?? 0) * 100).toFixed(1);
   const clampPct = (clamp01(chunk.boundaryClampRate ?? summary.boundaryClampRate ?? 0) * 100).toFixed(1);
-  const graspTermPct = (clamp01(chunk.graspTerminalCompletionRate ?? 0) * 100).toFixed(1);
-  const placeTermPct = (clamp01(chunk.placeTerminalCompletionRate ?? 0) * 100).toFixed(1);
   const totalEpCount = Number(summary.episodeCount ?? 0);
   const failedEpCount = Number(summary.failedEpisodeCount ?? 0);
   const warnEpCount = Number(summary.warnEpisodeCount ?? Math.max(0, (summary.flaggedEpisodeCount ?? 0) - failedEpCount));
@@ -237,17 +234,17 @@ const renderQcReportTab = (selected, latestQc, qcDetail, activeQcJob, canEdit, o
       ? "warn"
       : "ok";
   const verdictTitle = verdictTone === "ok"
-    ? "质检通过 · 可直接导出用于训练"
+    ? `0 项硬校验错误，0 项统计提示（共 ${totalEpCount} 条轨迹）`
     : verdictTone === "warn"
-      ? `整体可用（${totalEpCount - failedEpCount}/${totalEpCount} 条无硬错误），存在 ${warnEpCount || (qcDetail.warnings?.length || 0)} 项复核提醒`
-      : `检出 ${failedEpCount} 条硬错误轨迹，建议排除后再导出`;
+      ? `0 项硬错误（${totalEpCount - failedEpCount}/${totalEpCount} 条结构完整），检出 ${warnEpCount || (qcDetail.warnings?.length || 0)} 项数值提示`
+      : `检出 ${failedEpCount} 条硬校验错误轨迹（结构 / NaN / 非单调时间戳等）`;
   const verdictHint = verdictTone === "ok"
-    ? (isReal ? "真机帧率、夹爪、指令与 URDF 限位均正常，可直接点击右上角「清洗并导出 v2.1」。" : "仿真指令对齐、夹爪与关节限位均正常，可直接转换为 LeRobot v2.1。")
+    ? "结构完整性、数值健康、指令字段与 URDF 限位均未触发告警。"
     : verdictTone === "warn"
       ? (isReal
-        ? `${realPromptWarnings ? "检测到占位任务指令，导出 v2.1 时可直接覆盖指令；" : ""}${(idleTel.deadtimeRate || 0) > 0.15 ? "首尾静止死区可在导出 v2.1 时勾选自动裁剪。" : "请复核下方告警与 URDF 限位后决定是否导出。"}`
-        : "存在非阻断告警（如夹爪/限位/分布偏斜），建议到 Contact Sheet 快速复核后导出。")
-      : "请点击右侧按钮一键标记异常轨迹并保存排除清单，导出 LeRobot v2.1 时会自动跳过损坏轨迹。";
+        ? `${realPromptWarnings ? `有 ${realPromptWarnings} 条轨迹指令 ≤3 字符（导出 v2.1 时支持统一覆写）；` : ""}${(idleTel.deadtimeRate || 0) > 0.15 ? `首尾静止帧占比 ${deadtimePct}%（导出 v2.1 时支持自动裁剪）。` : "下方列出全部客观统计指标，可在 Contact Sheet 人工抽检。"}`
+        : "下方列出全部客观数值提示，可在 Contact Sheet 人工抽检并按需勾选排除。")
+      : "可在「轨迹明细与排除」或 Contact Sheet 中勾选需跳过的轨迹，导出 LeRobot v2.1 时会自动排除且不修改源数据。";
 
   const fourthKpiCard = isReal
     ? `<article class="qc-wb-kpi-card ${dropAlert || realPromptWarnings > 0 ? "alert" : ""}">
@@ -338,33 +335,28 @@ const renderQcReportTab = (selected, latestQc, qcDetail, activeQcJob, canEdit, o
         <span>有效窗口 ${validAnchorPct}% · 末尾 clamp ${clampPct}%</span>
       </article>
       <article class="qc-wb-kpi-card">
-        <div class="qc-wb-kpi-head"><small>Chunk 末端完成率</small><em>抓取 / 放置</em></div>
-        <strong>${pct(chunk.graspTerminalCompletionRate)} <span class="qc-kpi-slash">/</span> ${pct(chunk.placeTerminalCompletionRate)}</strong>
-        <div class="qc-mini-bar-pair">
-          <div class="qc-mini-bar"><i class="ok" style="width:${graspTermPct}%"></i></div>
-          <div class="qc-mini-bar"><i class="info" style="width:${placeTermPct}%"></i></div>
-        </div>
-        <span>抓取闭合完成 ${graspTermPct}% · 放置张开完成 ${placeTermPct}%</span>
+        <div class="qc-wb-kpi-head"><small>实测夹爪行程</small><em>通道观测极值</em></div>
+        <strong>${gripperObsRange ? `${gripperObsRange[0]} ~ ${gripperObsRange[1]}` : "--"}</strong>
+        <div class="qc-mini-bar dual"><i class="ok" style="width:${activePct}%"></i><i class="warn" style="width:${staticPct}%"></i></div>
+        <span>行程变化 (Δ≥0.05) ${gripperMotion.active || 0} 条 · 无变化 ${gripperMotion.static || 0} 条</span>
       </article>
       ${fourthKpiCard}
     </section>
 
     <div class="qc-wb-two-col">
       <section class="panel qc-wb-card">
-        <div class="panel-heading"><div><span>${isReal ? "真机夹爪门控与采集遥测" : "L1 / L2 夹爪门控与分布覆盖"}</span><small>${isReal ? "抓取有效性、时间戳稳定度、主从跟随与首尾静止死区" : "抓取有效性占比、左右臂分布与任务组合覆盖"}</small></div></div>
+        <div class="panel-heading"><div><span>${isReal ? "真机夹爪行程与采集遥测" : "L1 / L2 夹爪行程与分布覆盖"}</span><small>${isReal ? "实测夹爪行程统计、时间戳稳定度、主从跟随与首尾静止占比" : "实测夹爪行程统计、左右臂分布与任务组合覆盖"}</small></div></div>
         <div class="qc-wb-card-body">
           <div class="qc-stacked-wrap">
-            <div class="qc-stacked-bar" aria-label="夹爪门控占比">
-              ${(outcomes.valid_grasp || 0) ? `<i class="ok" style="width:${validPct}%" title="有效夹持 ${outcomes.valid_grasp}"></i>` : ""}
-              ${(outcomes.empty_close || 0) ? `<i class="warn" style="width:${emptyPct}%" title="空合 ${outcomes.empty_close}"></i>` : ""}
-              ${(outcomes.unclosed || 0) ? `<i class="err" style="width:${unclosedPct}%" title="未闭合 ${outcomes.unclosed}"></i>` : ""}
-              ${(outcomes.unknown || 0) ? `<i class="muted" style="width:${unknownPct}%" title="未知 ${outcomes.unknown}"></i>` : ""}
+            <div class="qc-stacked-bar" aria-label="夹爪通道变化统计">
+              ${(gripperMotion.active || 0) ? `<i class="ok" style="width:${activePct}%" title="存在行程变化 (Δ≥0.05) ${gripperMotion.active}"></i>` : ""}
+              ${(gripperMotion.static || 0) ? `<i class="warn" style="width:${staticPct}%" title="全程无变化 (Δ<0.05) ${gripperMotion.static}"></i>` : ""}
+              ${(gripperMotion.unknown || 0) ? `<i class="muted" style="width:${unknownPct}%" title="无夹爪通道 ${gripperMotion.unknown}"></i>` : ""}
             </div>
             <div class="qc-stacked-legend">
-              <span><i class="dot ok"></i>有效夹持 <b>${outcomes.valid_grasp || 0}</b></span>
-              <span><i class="dot warn"></i>空合 <b>${outcomes.empty_close || 0}</b></span>
-              <span><i class="dot err"></i>未闭合 <b>${outcomes.unclosed || 0}</b></span>
-              ${(outcomes.unknown || 0) ? `<span><i class="dot muted"></i>未知 <b>${outcomes.unknown}</b></span>` : ""}
+              <span><i class="dot ok"></i>有行程变化 (Δ≥0.05) <b>${gripperMotion.active || 0}</b></span>
+              <span><i class="dot warn"></i>全程无变化 (Δ&lt;0.05) <b>${gripperMotion.static || 0}</b></span>
+              ${(gripperMotion.unknown || 0) ? `<span><i class="dot muted"></i>无夹爪通道 <b>${gripperMotion.unknown}</b></span>` : ""}
             </div>
           </div>
 
@@ -460,7 +452,7 @@ const renderContactSheetTab = (selected, latestQc, qcDetail, canEdit) => {
             ${(ep.visualAnomalyScore || 0) > 0 ? `<span class="qc-thumb-alert">视觉异常 ${ep.visualAnomalyScore}</span>` : isExcluded ? `<span class="qc-thumb-alert excluded">已排除</span>` : ""}
           </div>
           <div class="qc-contact-meta">
-            <strong>${escapeHtml(graspOutcomeLabel(ep.graspOutcome))} · ${ep.frames} 帧</strong>
+            <strong>${ep.frames} 帧 · 夹爪 ${escapeHtml(formatGripperStroke(ep.gripper))}</strong>
             <small title="${escapeHtml(ep.instruction || "")}">${escapeHtml(ep.instruction || "--")}</small>
             ${ep.visualFlags?.length ? `<small class="qc-flag-text">${escapeHtml(ep.visualFlags.slice(0, 2).join(" / "))}</small>` : ""}
           </div>
@@ -481,7 +473,7 @@ const renderEpisodesTab = (selected, qcDetail, selectedEpisodes, canEdit) => {
     ? qcDetail.episodes.map((ep) => ({
       sequence: Number(ep.sequence),
       status: ep.status || "passed",
-      graspOutcome: ep.graspOutcome || "unknown",
+      gripper: ep.gripper || null,
       frames: ep.frames ?? 0,
       maxStepRad: ep.maxJointStepRad ?? null,
       idleRate: ep.chunk?.idleDeadtimeRate ?? null,
@@ -495,7 +487,7 @@ const renderEpisodesTab = (selected, qcDetail, selectedEpisodes, canEdit) => {
     : selectedEpisodes.map((ep, idx) => ({
       sequence: Number.isFinite(Number(ep.sequence)) ? Number(ep.sequence) : idx,
       status: ep.quality === "passed" ? "passed" : "pending",
-      graspOutcome: "unknown",
+      gripper: null,
       frames: ep.frames ?? 0,
       maxStepRad: null,
       idleRate: null,
@@ -531,17 +523,17 @@ const renderEpisodesTab = (selected, qcDetail, selectedEpisodes, canEdit) => {
 
     <section class="panel ds-table-panel">
       ${filtered.length ? `<div class="qc-table-wrap borderless"><table class="ds-table qc-ep-table">
-        <thead><tr><th>Episode</th><th>质检状态</th><th>夹爪判定</th><th>帧数</th><th>${isReal ? "首尾死区 / 掉帧" : "最大单步跳变"}</th><th>${isReal ? "主从跟随 P99" : "视觉 / 告警"}</th><th>${isReal ? "告警 / 指令" : "指令文本"}</th>${canEdit ? `<th>排除</th>` : ""}<th class="align-right">操作</th></tr></thead>
+        <thead><tr><th>Episode</th><th>质检状态</th><th>夹爪行程 (min–max)</th><th>帧数</th><th>${isReal ? "首尾死区 / 掉帧" : "最大单步跳变"}</th><th>${isReal ? "主从跟随 P99" : "视觉 / 告警"}</th><th>${isReal ? "告警 / 指令" : "指令文本"}</th>${canEdit ? `<th>排除</th>` : ""}<th class="align-right">操作</th></tr></thead>
         <tbody>
           ${filtered.map((row) => {
             const isExcluded = excludedSet.has(row.sequence);
             const statusClass = isExcluded ? "failed" : row.status === "passed" ? "passed" : row.status === "pending" ? "pending" : "warn";
-            const statusText = isExcluded ? "已排除" : row.status === "passed" ? "通过" : row.status === "pending" ? "待质检" : "异常";
+            const statusText = isExcluded ? "已排除" : row.status === "passed" ? "通过" : row.status === "pending" ? "待质检" : "提示";
             const alertSummary = [...row.visualFlags, ...row.notes].slice(0, 2).join(" · ");
             return `<tr class="${isExcluded ? "row-excluded" : row.status !== "passed" && row.status !== "pending" ? "row-flagged" : ""}">
               <td><strong>#${row.sequence}</strong></td>
               <td><span class="qc-status-badge ${statusClass}">${statusText}</span></td>
-              <td>${escapeHtml(graspOutcomeLabel(row.graspOutcome))}</td>
+              <td>${escapeHtml(formatGripperStroke(row.gripper))}</td>
               <td>${row.frames || "--"}</td>
               <td>${isReal ? `${row.idleRate != null ? pct(row.idleRate) : "--"} / ${row.dropCount != null ? `${row.dropCount} 帧` : "--"}` : (row.maxStepRad != null ? `${Number(row.maxStepRad).toFixed(3)} rad` : "--")}</td>
               <td class="qc-ep-alert-cell">${isReal ? (row.trackingP99 != null ? `${Number(row.trackingP99).toFixed(3)} rad` : "--") : (alertSummary ? `<span class="qc-flag-text">${escapeHtml(alertSummary)}</span>` : `<span class="muted">正常</span>`)}</td>
