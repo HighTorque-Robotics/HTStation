@@ -29,7 +29,9 @@ const formatCkptTypeLabel = (fmt) => ({
 const applySelectedCheckpoint = (form, selectedPath, meta = null, targetField = "checkpointPath") => {
   if (!form || !selectedPath) return;
   const pathInput = form.querySelector(`input[name=${targetField}]`);
-  if (pathInput) pathInput.value = selectedPath;
+  if (pathInput) {
+    pathInput.value = targetField === "checkpointPath" ? (meta?.suggestedCheckpointPath || selectedPath) : selectedPath;
+  }
   if (targetField !== "checkpointPath") return;
   const nameInput = form.querySelector("input[name=name]");
   if (nameInput && !nameInput.value.trim() && meta?.suggestedName) {
@@ -42,6 +44,13 @@ const applySelectedCheckpoint = (form, selectedPath, meta = null, targetField = 
   const frameworkSelect = form.querySelector("select[name=framework]");
   if (frameworkSelect && meta?.suggestedFramework) {
     frameworkSelect.value = meta.suggestedFramework;
+  }
+  frameworkSelect?.dispatchEvent(new Event("change"));
+  for (const key of ["modelConfig", "normStatsPath"]) {
+    const suggestion = meta?.suggestedFluxvlaSpec?.[key];
+    if (form.elements[key]) {
+      form.elements[key].placeholder = suggestion || (key === "modelConfig" ? "config.py" : "dataset_statistics.json");
+    }
   }
   const hint = form.querySelector("[data-checkpoint-detect-hint]");
   if (hint) {
@@ -350,7 +359,7 @@ const renderModelWorkbench = (model) => {
           </div>
         </div>
         <div class="ds-wb-actions">
-          <button type="button" class="secondary-button" data-overview-route="eval">${icon("activity")}评测与 DAgger</button>
+          ${model.status === "ready" ? `<button type="button" class="secondary-button" data-open-cockpit="${escapeHtml(model.id)}">${icon("activity")}去推理执行舱</button>` : `<button type="button" class="secondary-button" data-overview-route="eval">${icon("activity")}评测与 DAgger</button>`}
           ${canManage ? `<button type="button" class="asset-row-delete compact" data-model-delete="${escapeHtml(model.id)}">${icon("trash")}<span>删除</span></button>` : ""}
         </div>
       </header>
@@ -402,7 +411,7 @@ export const renderModelsAuditPage = () => {
     </section>
 
     <section class="panel ds-directory-panel">
-      <div class="panel-heading"><div><span>模型资产列表</span><small>点击任意行进入全宽权重审计工作台，支持本地流式审计与远端训练机 CLI 上报</small></div></div>
+      <div class="panel-heading"><div><span>模型资产列表</span><small>点击任意行进入全宽权重审计工作台，支持本地流式审计、FluxVLA 执行舱直达与远端训练机 CLI 上报</small></div></div>
       ${modelAssets.length ? `<div class="qc-table-wrap borderless"><table class="ds-table">
         <thead><tr><th>模型版本 / 路径</th><th>框架 / 格式</th><th>基座与步数</th><th>审计状态</th><th>登记时间</th><th class="align-right">操作</th></tr></thead>
         <tbody>${modelAssets.map((asset) => {
@@ -438,6 +447,7 @@ export const renderModelsAuditPage = () => {
             </td>
             <td>${escapeHtml(asset.createdAt ? new Date(asset.createdAt).toLocaleString("zh-CN", { hour12: false }) : "--")}</td>
             <td class="align-right ds-actions-cell">
+              ${asset.status === "ready" ? `<button type="button" class="ghost-button compact" data-open-cockpit="${escapeHtml(asset.id)}">去推理执行舱</button>` : ""}
               <button type="button" class="secondary-button compact" data-open-model-workbench="${escapeHtml(asset.id)}">审计工作台</button>
               ${canManage ? `<button type="button" class="asset-row-delete compact" data-model-delete="${escapeHtml(asset.id)}">${icon("trash")}<span>删除</span></button>` : ""}
             </td>
@@ -475,6 +485,21 @@ export const renderModelsAuditPage = () => {
           <label><span>关联训练数据集（纯可选，仅用于血缘与 norm_stats 比对）</span><select name="datasetId"><option value="">不绑定数据集</option>${datasets.map((ds) => `<option value="${escapeHtml(ds.id)}">${escapeHtml(ds.name || ds.id)} (${escapeHtml(ds.format || "hdf5")})</option>`).join("")}</select></label>
           <label><span>用途说明（可选）</span><input name="purpose" placeholder="例如：水果抓放 20k 微调版本" /></label>
         </div>
+        <div data-fluxvla-fields>
+          <label><span>部署 Profile (YAML)</span><input name="profile" list="fluxvla-profiles" placeholder="deploy/configs/openpi_panthera_15000_async.yaml" /></label>
+          <datalist id="fluxvla-profiles">${["openpi_panthera_15000_async_kernel", "openpi_panthera_15000_async", "lingbot_v2_panthera_30k_local", "openpi_panthera_15000_dagger"].map((name) => `<option value="deploy/configs/${name}.yaml"></option>`).join("")}</datalist>
+          <details data-fluxvla-overrides><summary>高级参数覆盖（可选，留空则完全跟随 YAML Profile）</summary><div class="training-params-grid">
+            <label><span>模型类型（policy.model）</span><input name="modelClass" list="fluxvla-model-classes" placeholder="自动识别" /></label>
+            <datalist id="fluxvla-model-classes"><option value="PI05FlowMatchingRTCInference"></option><option value="PI05FlowMatchingInference"></option><option value="LingBotVLAInference"></option></datalist>
+            <label><span>默认 RTC VJP</span><select name="defaultRtcUseVjp"><option value="">使用 Profile</option><option value="true">开启</option><option value="false">关闭</option></select></label>
+            <label><span>模型配置</span><input name="modelConfig" placeholder="config.py" /></label>
+            <label><span>归一化统计量</span><input name="normStatsPath" placeholder="dataset_statistics.json" /></label>
+            <label><span>Tokenizer 目录</span><input name="tokenizerRoot" /></label>
+            <label><span>Kernel 后端</span><select name="kernelBackend"><option value="">跟随 YAML</option>${["cublas", "triton_legacy", "fp8", "fp8_prefill", "mxfp8", "nvfp4"].map((name) => `<option value="${name}">${name}</option>`).join("")}</select></label>
+            <label><span>推理服务位置</span><select name="serveMode"><option value="">跟随 YAML / 平台默认</option><option value="remote_tcp">远程推理（TCP）</option><option value="local_ipc">本机推理（IPC）</option></select></label>
+            <label><span>TCP 推理地址（可选）</span><input name="endpoint" placeholder="tcp://gpu-host:15550" /></label>
+          </div></details>
+        </div>
         <footer><button type="submit" class="primary-button">${icon("plus")}登记模型</button></footer>
       </form>
     </section>` : ""}
@@ -483,8 +508,37 @@ export const renderModelsAuditPage = () => {
   </div>`;
 };
 
-export const bindModelsAuditEvents = ({ refreshData, renderAndBind }) => {
+export const bindModelsAuditEvents = ({ refreshData, renderAndBind, navigateToView }) => {
+  document.querySelectorAll("[data-open-cockpit]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (state.currentUser?.id) {
+        sessionStorage.setItem(`htstation.explicitDeploymentModel.${state.currentUser.id}`, button.dataset.openCockpit);
+      }
+      state.evalDetailId = "";
+      state.evalCockpitTab = "live";
+      if (navigateToView) navigateToView("eval");
+      else {
+        state.currentView = "eval";
+        window.history.replaceState(null, "", "#eval");
+        renderAndBind?.();
+      }
+    });
+  });
   const form = document.querySelector("#model-register-form");
+  if (form && state.currentUser) {
+    api.getFluxvlaProfiles().catch(() => ({ profiles: [] })).then(({ profiles }) => {
+      const list = form.querySelector("#fluxvla-profiles");
+      const paths = new Set([...list.options].map((item) => item.value));
+      for (const { profile } of profiles) {
+        if (!paths.has(profile)) list.append(new Option("", profile));
+        paths.add(profile);
+      }
+    });
+  }
+  form?.elements.framework.addEventListener("change", () => {
+    form.querySelector("[data-fluxvla-fields]").hidden = form.elements.framework.value !== "fluxvla";
+  });
   let currentBrowseData = null;
   let browseTargetField = "checkpointPath";
 
@@ -750,13 +804,21 @@ export const bindModelsAuditEvents = ({ refreshData, renderAndBind }) => {
       const stepValue = String(data.get("checkpointStep") || "").trim();
       const datasetId = String(data.get("datasetId") || "").trim();
       const baseModelPath = String(data.get("baseModelPath") || "").trim();
+      const flux = data.get("framework") === "fluxvla";
+      const fields = ["profile", "modelClass", "modelConfig", "tokenizerRoot", "kernelBackend", "serveMode", "endpoint"];
+      const statistics = String(data.get("normStatsPath") || "").trim() || null;
       const created = await api.registerModel({
         name: String(data.get("name") || "").trim(),
         checkpointPath: String(data.get("checkpointPath") || "").trim(),
         purpose: String(data.get("purpose") || "").trim(),
         datasetId: datasetId || null,
         storageMode: "external",
+        ...(flux && { executor: "fluxvla", fluxvlaSpec: {
+          ...Object.fromEntries(fields.map((name) => [name, String(data.get(name) || "").trim() || null])), statistics,
+          defaultRtcUseVjp: data.get("defaultRtcUseVjp") ? data.get("defaultRtcUseVjp") === "true" : null,
+        } }),
         lineage: {
+          ...(flux && { normStatsPath: statistics }),
           framework: String(data.get("framework") || "fluxvla"),
           baseModel: String(data.get("baseModel") || "").trim() || null,
           baseModelPath: baseModelPath || null,

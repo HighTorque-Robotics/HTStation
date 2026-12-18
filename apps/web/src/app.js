@@ -52,7 +52,7 @@ import {
   renderModelsAuditPage,
 } from "./views/models-audit.js";
 import {
-  bindEvalDaggerEvents,
+  bindEvalDaggerEvents, cleanupEvalCockpitRuntime, syncEvalCockpitLiveState, canPatchEvalCockpitInPlace,
   renderEvalDaggerPage,
 } from "./views/eval-dagger.js";
 import {
@@ -118,14 +118,33 @@ const applySession = (session) => {
   syncPendingBrowserUploads();
 };
 
-const bindLocalAgentToSession = async () => {
+let pendingBinding = null;
+let lastBindingAttempt = 0;
+
+const bindLocalAgentToSession = () => {
+  const sessionId = state.currentSession?.sessionId;
+  if (!sessionId || !["admin", "operator"].includes(state.currentUser?.role)) return Promise.resolve(null);
+  if (pendingBinding?.sessionId === sessionId) return pendingBinding.promise;
+  lastBindingAttempt = Date.now();
+  const promise = bindStation(sessionId).finally(() => {
+    if (pendingBinding?.promise === promise) pendingBinding = null;
+  });
+  pendingBinding = { sessionId, promise };
+  return promise;
+};
+
+const bindStation = async (sessionId) => {
   const agentStatus = await api.getLocalAgentStatus().catch(() => null);
-  if (!agentStatus) return null;
+  if (!agentStatus || state.currentSession?.sessionId !== sessionId) return null;
   const { challenge } = await api.createStationContextChallenge();
+  if (state.currentSession?.sessionId !== sessionId) return null;
   if (agentStatus.status === "unregistered" || !agentStatus.stationId) await api.enrollLocalAgentSession(challenge);
   else await api.bindLocalAgentSession(challenge);
   const updatedSession = await api.getCurrentUser();
+  if (state.currentSession?.sessionId !== sessionId || updatedSession.session?.sessionId !== sessionId) return null;
   applySession(updatedSession);
+  syncShellChrome();
+  if (state.currentView === "eval") syncEvalCockpitLiveState();
   return updatedSession;
 };
 
@@ -229,13 +248,25 @@ const runBrowserUpload = async (selection, session = null) => {
   }
 };
 
+const syncShellChrome = () => {
+  const selectedStation = state.stations.find((station) => station.id === state.selectedStationId);
+  const onlineStations = state.stations.filter((station) => stationStatus(station) !== "offline").length;
+  const setText = (selector, value) => {
+    const node = document.querySelector(selector);
+    if (node && node.textContent !== value) node.textContent = value;
+  };
+  setText(".network-state span", state.apiOnline ? "服务端在线" : "服务端未连接");
+  setText(".sidebar-foot strong", state.apiOnline ? "服务端同步正常" : "服务端未连接");
+  setText(".sidebar-foot small", `${state.stations.length} 个工位 · ${onlineStations} 个在线`);
+  setText("#station-switch span", selectedStation ? `${selectedStation.name} · ${selectedStation.id}` : "未绑定工位");
+};
+
 const renderApp = () => {
   const selectedStation = state.stations.find((station) => station.id === state.selectedStationId);
   const onlineStations = state.stations.filter((station) => stationStatus(station) !== "offline").length;
   const canSelectStation = state.currentUser?.role === "admin";
   const robotwinTasks = state.catalog.collection?.tasks || [];
   const firstRobotwinTask = robotwinTasks[0] || { taskName: "", configs: [] };
-  const stationLabelText = selectedStation ? `${selectedStation.name} · ${selectedStation.id}` : "未绑定工位";
   const readyCameras = (selectedStation?.hardwareDevices || []).filter((device) => device.kind === "camera" && device.ready);
   const currentViewLabel = {
     overview: "工位与总览",
@@ -297,14 +328,14 @@ const renderApp = () => {
           ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "catalog" ? "active" : ""}" href="#catalog">${icon("layers")}<span>采集配置</span></a>` : ""}
           ${state.currentUser?.role === "admin" ? `<a class="${state.currentView === "accounts" ? "active" : ""}" href="#accounts">${icon("user")}<span>系统治理</span></a>` : ""}
         </nav>
-        <div class="sidebar-foot"><span class="agent-dot"></span><span><strong>${state.apiOnline ? "服务端同步正常" : "服务端未连接"}</strong><small>${state.stations.length} 个工位 · ${onlineStations} 个在线</small></span></div>
+        <div class="sidebar-foot"><span class="agent-dot"></span><span><strong></strong><small></small></span></div>
       </aside>
       <main class="workspace">
         <header class="toolbar">
           <div class="toolbar-context"><span>${currentViewGroup}</span>${icon("chevron")}<strong>${currentViewLabel}</strong></div>
           <div class="top-actions">
-            <span class="network-state">${icon("wifi")}${state.apiOnline ? "服务端在线" : "服务端未连接"}</span>
-            <button class="station-switch ${canSelectStation ? "" : "locked"}" id="station-switch" ${canSelectStation ? "" : "disabled title=\"普通操作员使用绑定工位\""}>${icon("monitor")}<span>${stationLabelText}</span>${canSelectStation ? icon("chevron") : icon("archive")}</button>
+            <span class="network-state">${icon("wifi")}<span></span></span>
+            <button class="station-switch ${canSelectStation ? "" : "locked"}" id="station-switch" ${canSelectStation ? "" : "disabled title=\"普通操作员使用绑定工位\""}>${icon("monitor")}<span></span>${canSelectStation ? icon("chevron") : icon("archive")}</button>
             <button class="avatar" id="account-button" title="${state.currentUser ? `${escapeHtml(state.currentUser.displayName)} · 退出登录` : "账户"}">${escapeHtml(accountInitials(state.currentUser))}</button>
           </div>
         </header>
@@ -582,8 +613,10 @@ const renderAndBind = () => {
   const savedScroll = !viewChanged ? captureScrollPositions() : null;
   cleanupCaptureRuntime();
   cleanupTrajectoryRuntime();
+  cleanupEvalCockpitRuntime();
   const renderView = () => {
     renderApp();
+    syncShellChrome();
     applyCurrentView();
     if (viewChanged && typeof document.startViewTransition !== "function") {
       document.querySelector("#page-content")?.classList.add("page-view-enter");
@@ -617,7 +650,7 @@ const hasActiveTextSelection = () => {
 
 const sameJson = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
-const refreshData = async ({ silent = false, forceRender = false } = {}) => {
+const refreshData = async ({ silent = false, forceRender = false, autoBind = true } = {}) => {
   if (!state.currentUser) return { ok: false, skipped: "unauthenticated" };
   if (isModalOpen()) return { ok: false, skipped: "modal" };
   try {
@@ -631,7 +664,7 @@ const refreshData = async ({ silent = false, forceRender = false } = {}) => {
       api.getLerobotPolicies(),
       api.getStorage(),
       api.getResources(),
-      api.getModels(),
+      api.getModels(state.currentView === "eval" ? { deploymentDefaults: "1" } : {}),
       api.getQcReports().catch(() => []),
       api.getModelAudits().catch(() => []),
       api.getEvalRuns().catch(() => []),
@@ -705,10 +738,17 @@ const refreshData = async ({ silent = false, forceRender = false } = {}) => {
       state.selectedStationId = "";
       sessionStorage.removeItem("htstation.station");
     }
-    if ((dataChanged || forceRender) && (state.currentView !== "capture" || captureJobChanged) && state.currentView !== "trajectory" && !isModalOpen() && !isUserContextMenuOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
+    syncShellChrome();
+    if (autoBind && !state.boundStationId && ["admin", "operator"].includes(state.currentUser?.role)
+        && !pendingBinding && Date.now() - lastBindingAttempt >= 10000) {
+      void bindLocalAgentToSession().catch(() => {});
+    }
+    if (state.currentView === "eval" && !forceRender && canPatchEvalCockpitInPlace()) syncEvalCockpitLiveState();
+    else if ((dataChanged || forceRender) && (state.currentView !== "capture" || captureJobChanged) && state.currentView !== "trajectory" && !isModalOpen() && !isUserContextMenuOpen() && !hasFocusedForm() && !hasActiveTextSelection()) renderAndBind();
     return { ok: true, changed: dataChanged };
   } catch (error) {
     state.apiOnline = false;
+    syncShellChrome();
     if (error instanceof ApiError && error.code === "AUTH_REQUIRED") {
       state.currentUser = null;
       state.currentSession = null;
@@ -761,14 +801,14 @@ const navigateToView = (view) => {
   }
   window.history.replaceState(null, "", `#${view}`);
   renderAndBind();
-  if (view === "datasets") void refreshData({ silent: true });
+  if (view === "datasets" || view === "eval") void refreshData({ silent: true });
   return true;
 };
 
 const bindInteractions = () => {
   bindUserContextMenu();
-  bindModelsAuditEvents({ refreshData, renderAndBind });
-  bindEvalDaggerEvents({ refreshData, renderAndBind });
+  bindModelsAuditEvents({ refreshData, renderAndBind, navigateToView });
+  bindEvalDaggerEvents({ refreshData, renderAndBind, bindLocalAgentToSession });
   bindTrajectoryPlayerControls();
 
   document.querySelectorAll("[data-auth-mode]").forEach((button) => {
@@ -790,7 +830,7 @@ const bindInteractions = () => {
       sessionStorage.setItem("htstation.auth", "true");
       sessionStorage.setItem("htstation.user", session.user.username);
       renderAndBind();
-      await refreshData({ silent: true });
+      await refreshData({ silent: true, autoBind: false });
       let matchedSession = null;
       try {
         matchedSession = await bindLocalAgentToSession();
@@ -1867,17 +1907,16 @@ window.addEventListener("beforeunload", (event) => {
 renderAndBind();
 
 const restoreSession = async () => {
-  if (!sessionStorage.getItem("htstation.auth")) return;
   try {
     const session = await api.getCurrentUser();
     applySession(session);
+    sessionStorage.setItem("htstation.auth", "true");
     sessionStorage.setItem("htstation.user", session.user.username);
     renderAndBind();
-    await refreshData({ silent: true });
+    await refreshData({ silent: true, autoBind: false });
     try {
       const matchedSession = await bindLocalAgentToSession();
       if (matchedSession) {
-        renderAndBind();
         await refreshData({ silent: true });
       }
     } catch (error) {

@@ -1,730 +1,1100 @@
 import { api } from "../api.js";
 import { activeJobStatuses, state } from "../state.js";
-import {
-  escapeHtml,
-  icon,
-  modelJobStatusClass,
-  modelJobStatusLabel,
-  showToast,
-  stationStatus,
-} from "../ui-helpers.js";
+import { escapeHtml as esc, showToast, stationStatus } from "../ui-helpers.js";
+import { cliPreview, configFields, constraints, flatten, option, registrationPolicy, resolveServingTarget, tabs } from "./cockpit-config.js";
+import { axisButtons, mountPreview } from "./cockpit-preview.js";
+import { cameraSettings, syncCameraExposure } from "./camera-sync.js";
+import { hardwareReadiness } from "./hardware-check.js";
+import { bindEvalReviewEvents, renderEvalReviewSection, renderEvalWorkbench } from "./eval-review.js";
 
-const formatPercent = (value) => (typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "--");
-
-const modeLabel = (mode) => ({ sim: "仿真评测", real: "真机评测", dagger: "DAgger 协同" }[mode] || mode || "--");
-
-const stageLabel = (stage) => ({
-  no_lift: "未抬起 (峰值抬升 < 3cm)",
-  lift: "抬升达标 (lift)",
-  transport: "搬运过程 (transport)",
-  in_pad: "到达目标区 (in_pad)",
-  released: "松开释放 (released)",
-  home_at_end: "归位达标 (home_at_end)",
-  success: "任务成功 (success)",
-}[stage] || stage || "--");
-
-const slotLabelSim = {
-  t0: "t0 初始",
-  grasp: "grasp 抓取",
-  lift: "lift 抬升",
-  transport: "transport 搬运",
-  release: "release 释放",
-  end: "end 结束",
+const ready = () => state.modelAssets.filter((m) => m.status === "ready");
+const readyKey = () =>
+  JSON.stringify(
+    ready()
+      .map((m) => m.id)
+      .sort(),
+  );
+const isFlux = (m) => m?.executor === "fluxvla" || m?.lineage?.framework === "fluxvla";
+const fallbackProfile = "deploy/configs/openpi_panthera_15000_async.yaml";
+const phaseNames = {
+  standby: "待命",
+  running: "执行中",
+  homing: "回零中",
+  stopping: "断开中",
+  preparing: "准备中",
+  connecting: "连接中",
+  queued: "排队中",
 };
-
-const slotPercent = {
-  t0: "0%",
-  grasp: "20%",
-  lift: "40%",
-  transport: "60%",
-  release: "80%",
-  end: "100%",
+const stages = {
+  no_lift: "接近目标",
+  lift: "成功抓取",
+  transport: "稳定搬运",
+  in_target_zone: "精准放置",
+  home_at_end: "完成回零",
 };
-
-const formatKeyframeCaption = (slot, ro, hasGroundTruthFunnel) => {
-  if (hasGroundTruthFunnel) return slotLabelSim[slot] || slot;
-  const times = ro?.actionQuality?.keyframeTimesSec;
-  if (times && typeof times[slot] === "number") {
-    return `${slotPercent[slot] || slot} · ${times[slot].toFixed(1)}s`;
-  }
-  if (typeof ro?.actionQuality?.durationSec === "number") {
-    const ratioMap = { t0: 0, grasp: 0.2, lift: 0.4, transport: 0.6, release: 0.8, end: 1 };
-    const sec = ro.actionQuality.durationSec * (ratioMap[slot] ?? 0);
-    return `${slotPercent[slot] || slot} · ${sec.toFixed(1)}s`;
-  }
-  return slotPercent[slot] || slot;
+const button = (id, label, style = "") => `<button type="button" id="fx-${id}" class="${style}">${label}</button>`;
+const select = (id, name, opts = "") => `<label><span>${name}</span><select id="fx-${id}">${opts}</select></label>`;
+const title = (tag, text, badge) =>
+  `<header><div><span class="fx-step">${tag}</span><h2>${text}</h2></div>${badge || ""}</header>`;
+const kpis = (fields, name) =>
+  `<div class="fx-kpis ${name}">${fields.map(([id, text]) => `<div><small>${text}</small><strong id="fx-${id}">—</strong></div>`).join("")}</div>`;
+const camera = (role, label) =>
+  `<article class="fx-visual"><header>${label}<small><span data-serial="${role}"></span> · <span data-fps="${role}">— FPS</span></small></header><div class="fx-stage"><canvas data-camera="${role}" width="320" height="240"></canvas><span data-camera-empty="${role}">等待相机画面</span></div></article>`;
+const profileSubtitle = ({ profilePath, profileSha256 } = {}) => {
+  const label = [String(profilePath || "").split("/").pop(), String(profileSha256 || "").slice(0, 8)].filter(Boolean).join(" · ");
+  return label ? `<small>${esc(label)}</small>` : "";
 };
+const history = () =>
+  `<h2>评测批次与阶段漏斗</h2><div class="table-wrap"><table class="training-table"><thead><tr><th>评测批次</th><th>模型</th><th>模式</th><th>回合数</th><th>成功率</th><th>零介入自主率</th><th>阶段</th></tr></thead><tbody>${state.evalRuns.map((r) => `<tr><td>${esc(r.name)}<small>${esc(r.taskName || "")}</small></td><td>${esc(r.modelId)}${profileSubtitle(r.parameters || {})}</td><td>${esc(r.mode)}</td><td>${esc(r.rolloutCount)}</td><td>${r.successRate == null ? "—" : (r.successRate * 100).toFixed(1) + "%"}</td><td>${r.zeroInterventionSuccessRate == null ? "—" : (r.zeroInterventionSuccessRate * 100).toFixed(1) + "%"}</td><td>${esc(stages[r.parameters?.stage] || Object.keys(r.funnelSummary || {}).join(" · ") || "—")}</td></tr>`).join("")}</tbody></table>${state.evalRuns.length ? "" : "<p>暂无评测批次</p>"}</div>`;
 
-const rolloutStatusBadge = (ro) => {
-  if (ro.success === true) {
-    return `<span class="qc-status-badge passed">${ro.zeroInterventionSuccess ? "自主成功" : "协同成功"}</span>`;
-  }
-  if (ro.success === false) {
-    return `<span class="qc-status-badge failed">失败</span>`;
-  }
-  return `<span class="qc-status-badge warn">待判定</span>`;
-};
-
-const renderFunnelTab = (run, detail) => {
-  if (!detail) {
-    return `<section class="panel ds-wb-empty-panel"><div class="qc-empty-state"><span>${icon("activity")}</span><h3>正在加载评测详情 ${escapeHtml(run.id)}...</h3></div></section>`;
-  }
-  const funnel = detail.funnelSummary || run.funnelSummary || {};
-  const stages = funnel.stages || [];
-  const hasGtFunnel = Boolean(funnel.hasGroundTruthFunnel && stages.length);
-  const aq = detail.actionQualitySummary || run.actionQualitySummary || {};
-  const dagger = detail.daggerSummary || run.daggerSummary || {};
-  const slices = detail.slices || {};
-  const sliceKeys = Object.keys(slices);
-  const activeDim = sliceKeys.includes(state.evalSliceDim) ? state.evalSliceDim : (sliceKeys[0] || "");
-  const sliceRows = activeDim ? (slices[activeDim] || []) : [];
-
-  const totalRollouts = funnel.totalRollouts || run.rolloutCount || 0;
-  const succRate = run.successRate ?? dagger.successRate ?? null;
-  const zeroRate = run.zeroInterventionSuccessRate ?? dagger.zeroInterventionSuccessRate ?? null;
-  const labeledCount = funnel.labeledCount ?? dagger.labeledCount ?? run.labeledCount ?? totalRollouts;
-  const unlabeledCount = funnel.unlabeledCount ?? dagger.unlabeledCount ?? Math.max(0, totalRollouts - labeledCount);
-  const dropStage = hasGtFunnel ? funnel.dominantDropStage : null;
-  const worstSlice = sliceRows.find((r) => typeof r.successRate === "number") || null;
-  const verdictTone = succRate == null ? "warn" : (succRate >= 0.8 ? "ok" : succRate >= 0.45 ? "warn" : "error");
-  const verdictTitle = succRate == null
-    ? `已导入 ${totalRollouts} 条 Rollout · 待人工判定 ${unlabeledCount} 条`
-    : hasGtFunnel && dropStage
-      ? `总成功率 ${formatPercent(succRate)}（已判定 ${labeledCount}/${totalRollouts}）· 零介入自主 ${formatPercent(zeroRate)} · 最大阶段减量：${stageLabel(dropStage)}`
-      : `总成功率 ${formatPercent(succRate)}（已判定 ${labeledCount}/${totalRollouts}${unlabeledCount > 0 ? `，待判定 ${unlabeledCount}` : ""}）· 零介入自主 ${formatPercent(zeroRate)}`;
-  const verdictHint = succRate == null
-    ? "当前日志不含自动成败字段；可在「6 帧对比墙」按时间点查看画面并标注成功/失败，系统将实时重算成功率与多维切片。"
-    : worstSlice && worstSlice.successRate < succRate
-      ? `当前维度最低成功率切片：[${activeDim}=${worstSlice.value}] ${formatPercent(worstSlice.successRate)} (${worstSlice.successCount}/${worstSlice.labeledCount ?? worstSlice.count})；可在「6 帧对比墙」查看对应样本并记录人工归因。`
-      : "下方列出 parameters.json 与指令解析多维切片及客观控制遥测，可在「6 帧对比墙」逐条查看画面。";
-
-  const ob = funnel.outcomeBreakdown || {
-    autonomousSuccessCount: (detail.rollouts || []).filter((r) => r.success === true && r.zeroInterventionSuccess).length,
-    assistedSuccessCount: (detail.rollouts || []).filter((r) => r.success === true && !r.zeroInterventionSuccess).length,
-    failedCount: (detail.rollouts || []).filter((r) => r.success === false).length,
-    unlabeledCount,
-  };
-  const outcomeRows = [
-    { label: "零介入自主成功 (success & human_steps = 0)", count: ob.autonomousSuccessCount || 0, cls: "ok" },
-    { label: "人工协同成功 (success & human_steps > 0)", count: ob.assistedSuccessCount || 0, cls: "info" },
-    { label: "任务失败 (success = false)", count: ob.failedCount || 0, cls: "err" },
-    { label: "待人工判定 (success = null)", count: ob.unlabeledCount || 0, cls: "warn" },
-  ];
-
-  return `
-    <div class="qc-verdict-banner ${verdictTone}">
-      <div class="qc-verdict-copy">
-        <strong>${escapeHtml(verdictTitle)}</strong>
-        <small>${escapeHtml(verdictHint)}</small>
-      </div>
-      <div class="qc-verdict-actions">
-        <button type="button" class="ghost-button compact" data-eval-tab="wall">查看 6 帧对比墙</button>
-        <button type="button" class="secondary-button compact" data-eval-tab="cli">登记 DAgger 回流数据</button>
-      </div>
-    </div>
-
-    <section class="qc-wb-kpis">
-      <article class="qc-wb-kpi-card">
-        <div class="qc-wb-kpi-head"><small>总成功率 (Success)</small><em>已判定 ${labeledCount} / ${totalRollouts}</em></div>
-        <strong>${formatPercent(succRate)}</strong>
-        <div class="qc-mini-bar"><i class="${verdictTone === "error" ? "err" : verdictTone === "warn" ? "warn" : "ok"}" style="width:${(Number(succRate || 0) * 100).toFixed(1)}%"></i></div>
-        <span>${hasGtFunnel ? `未抬起(<3cm) ${funnel.noLiftCount ?? 0} 条 · 执行报错 ${aq.executionErrorsTotal ?? 0} 次` : `失败 ${ob.failedCount || 0} 条 · 待判定 ${ob.unlabeledCount || 0} 条`}</span>
-      </article>
-      <article class="qc-wb-kpi-card">
-        <div class="qc-wb-kpi-head"><small>零介入自主率</small><em>human_steps == 0</em></div>
-        <strong>${formatPercent(zeroRate)}</strong>
-        <div class="qc-mini-bar"><i class="info" style="width:${(Number(zeroRate || 0) * 100).toFixed(1)}%"></i></div>
-        <span>人工接管轨迹 ${dagger.takeoverEpisodeCount ?? 0} 条 · 接管段 ${dagger.totalTakeoverSegments ?? 0} 次</span>
-      </article>
-      <article class="qc-wb-kpi-card">
-        <div class="qc-wb-kpi-head"><small>平均人工接管步数</small><em>DAgger 介入成本</em></div>
-        <strong>${dagger.avgHumanSteps != null ? dagger.avgHumanSteps : 0} 步</strong>
-        <div class="qc-mini-bar"><i class="warn" style="width:${Math.min(100, (Number(dagger.takeoverStepRatio || 0) * 100)).toFixed(1)}%"></i></div>
-        <span>接管步占比 ${formatPercent(dagger.takeoverStepRatio)} · 停顿率均值 ${formatPercent(aq.pauseRateMean)}</span>
-      </article>
-      <article class="qc-wb-kpi-card">
-        <div class="qc-wb-kpi-head"><small>${aq.inferenceLatencyP50Ms != null ? "推理时延 / 腕部姿态" : "抬升高度 / 腕部姿态"}</small><em>${aq.inferenceLatencyP50Ms != null ? "实测控制遥测" : "实测运动学"}</em></div>
-        <strong>${aq.inferenceLatencyP50Ms != null ? `${aq.inferenceLatencyP50Ms} ms` : (aq.peakLiftMedianM != null ? `${(aq.peakLiftMedianM * 100).toFixed(1)} cm` : "--")}</strong>
-        <div class="qc-mini-bar"><i class="ok" style="width:${aq.inferenceLatencyP50Ms != null ? Math.min(100, Math.max(15, 100 - aq.inferenceLatencyP50Ms / 5)).toFixed(1) : ((aq.peakLiftOver8cmRate ?? 0) * 100).toFixed(1)}%"></i></div>
-        <span>${aq.inferenceLatencyP95Ms != null ? `P95 ${aq.inferenceLatencyP95Ms}ms · ` : ""}|J5|/|J6| P95 ${aq.absJ5P95 ?? "--"} / ${aq.absJ6P95 ?? "--"}</span>
-      </article>
-    </section>
-
-    ${hasGtFunnel ? `<section class="panel qc-wb-card">
-      <div class="panel-heading"><div><span>任务阶段漏斗 (Task Stage Funnel · 仿真物理真值)</span><small>基于仿真器物体 3D 位姿真值统计逐阶段转化率</small></div></div>
-      <div class="eval-funnel-list">
-        ${stages.map((st) => {
-          const isDropHotspot = dropStage === st.stage && st.dropCount > 0;
-          return `<div class="eval-funnel-row ${isDropHotspot ? "hotspot" : ""}">
-            <div class="eval-funnel-name">
-              <strong>${escapeHtml(stageLabel(st.stage))}</strong>
-              ${isDropHotspot ? `<span class="qc-badge-warn">最大流失 -${st.dropCount}</span>` : `<small>本步转化 ${formatPercent(st.stepConversion)}</small>`}
-            </div>
-            <div class="eval-funnel-bar-wrap">
-              <div class="eval-funnel-track"><i style="width:${(Number(st.rate || 0) * 100).toFixed(1)}%"></i></div>
-            </div>
-            <div class="eval-funnel-stat">
-              <strong>${formatPercent(st.rate)}</strong>
-              <small>${st.count} / ${totalRollouts}</small>
-            </div>
-          </div>`;
-        }).join("")}
-      </div>
-    </section>` : `<section class="panel qc-wb-card">
-      <div class="panel-heading"><div><span>客观执行结果分布 (Outcome &amp; Takeover Breakdown)</span><small>仅统计日志记录的成败与人工接管事实，不猜测未测量的语义阶段；具体失败原因请通过「6 帧对比墙」人工归因</small></div></div>
-      <div class="eval-funnel-list">
-        ${outcomeRows.map((row) => {
-          const rate = totalRollouts ? row.count / totalRollouts : 0;
-          return `<div class="eval-funnel-row">
-            <div class="eval-funnel-name"><strong>${escapeHtml(row.label)}</strong></div>
-            <div class="eval-funnel-bar-wrap">
-              <div class="eval-funnel-track"><i style="width:${(rate * 100).toFixed(1)}%"></i></div>
-            </div>
-            <div class="eval-funnel-stat">
-              <strong>${formatPercent(rate)}</strong>
-              <small>${row.count} / ${totalRollouts}</small>
-            </div>
-          </div>`;
-        }).join("")}
-      </div>
-    </section>`}
-
-    <div class="qc-wb-two-col">
-      <section class="panel qc-wb-card">
-        <div class="panel-heading">
-          <div><span>parameters.json 与指令多维切片对比</span><small>按目标物体 / 盘色 / checkpoint / RTC 方式自动分组（低成功率置顶）</small></div>
-        </div>
-        <div class="qc-wb-card-body">
-          ${sliceKeys.length ? `
-            <div class="qc-chip-row">
-              ${sliceKeys.map((k) => `<button type="button" class="asset-filter ${k === activeDim ? "active" : ""}" data-eval-slice-dim="${escapeHtml(k)}">${escapeHtml(k)}<b>${slices[k].length}</b></button>`).join("")}
-            </div>
-            <div class="qc-table-wrap"><table class="qc-table">
-              <thead><tr><th>${escapeHtml(activeDim)}</th><th>样本数</th><th>总成功率</th><th>零介入率</th><th>均接管步</th></tr></thead>
-              <tbody>${sliceRows.map((row) => `<tr class="${typeof row.successRate === "number" && row.successRate < 0.5 ? "qc-row-alert" : ""}">
-                <td><strong>${escapeHtml(row.value)}</strong></td>
-                <td>${row.count}</td>
-                <td><strong>${formatPercent(row.successRate)}</strong> (${row.successCount}/${row.labeledCount ?? row.count})</td>
-                <td>${formatPercent(row.zeroInterventionRate)}</td>
-                <td>${row.avgHumanSteps}</td>
-              </tr>`).join("")}</tbody>
-            </table></div>
-          ` : `<div class="qc-muted-hint">Rollout 记录中未附带 parameters 切片字段。</div>`}
-        </div>
-      </section>
-
-      <section class="panel qc-wb-card">
-        <div class="panel-heading"><div><span>控制遥测摘要与归因标签分布</span><small>客观遥测阈值告警 + 人工归因标签汇总</small></div></div>
-        <div class="qc-wb-card-body">
-          <div class="qc-real-telemetry-grid">
-            <div class="qc-tel-tile">
-              <small>${aq.trackingErrorP95Rad != null ? "关节跟踪偏差 P95" : "峰值抬升 (中位 / 最小)"}</small>
-              <strong>${aq.trackingErrorP95Rad != null ? `${aq.trackingErrorP95Rad} rad` : (aq.peakLiftMedianM != null ? `${(aq.peakLiftMedianM * 100).toFixed(1)} cm` : "--")}</strong>
-              <span>${aq.trackingErrorP95Rad != null ? `停顿率均值 ${formatPercent(aq.pauseRateMean)}` : `最低 ${aq.peakLiftMinM != null ? `${(aq.peakLiftMinM * 100).toFixed(1)} cm` : "--"}`}</span>
-            </div>
-            <div class="qc-tel-tile">
-              <small>${aq.inferenceLatencyP50Ms != null ? "推理端到端时延" : "终点误差中位数"}</small>
-              <strong>${aq.inferenceLatencyP50Ms != null ? `${aq.inferenceLatencyP50Ms} ms` : (aq.endpointErrorMedianMm != null ? `${aq.endpointErrorMedianMm} mm` : "--")}</strong>
-              <span>${aq.inferenceLatencyP95Ms != null ? `P95 ${aq.inferenceLatencyP95Ms} ms` : `停顿率均值 ${formatPercent(aq.pauseRateMean)}`}</span>
-            </div>
-            <div class="qc-tel-tile">
-              <small>|J5| / |J6| 极值</small>
-              <strong>${aq.absJ5Max ?? "--"} / ${aq.absJ6Max ?? "--"}</strong>
-              <span>P95: ${aq.absJ5P95 ?? "--"} / ${aq.absJ6P95 ?? "--"} rad</span>
-            </div>
-          </div>
-          <div class="qc-sub-block">
-            <small>客观告警与人工归因标签 Top 分布</small>
-            <div class="qc-chip-row">
-              ${(dagger.topAttributionTags || []).length
-                ? dagger.topAttributionTags.map((item) => `<span class="qc-chip warn">${escapeHtml(item.tag)}<b>${item.count}</b></span>`).join("")
-                : `<span class="qc-chip ok">暂无异常与归因标签</span>`}
-            </div>
-          </div>
-        </div>
-      </section>
-    </div>
-  `;
-};
-
-const renderWallTab = (run, detail, canManage) => {
-  if (!detail) {
-    return `<section class="panel ds-wb-empty-panel"><div class="qc-empty-state"><span>${icon("monitor")}</span><h3>正在加载 6 帧对比墙...</h3></div></section>`;
-  }
-  const hasGtFunnel = Boolean((detail.funnelSummary || run.funnelSummary)?.hasGroundTruthFunnel);
-  const allRollouts = detail.rollouts || [];
-  const filter = ["all", "failed", "unlabeled", "takeover"].includes(state.evalWallFilter) ? state.evalWallFilter : "all";
-  const filtered = allRollouts.filter((ro) => {
-    if (filter === "failed") return ro.success === false;
-    if (filter === "unlabeled") return ro.success == null;
-    if (filter === "takeover") return (ro.humanSteps || 0) > 0 || (ro.takeoverSegments || []).length > 0;
-    return true;
-  });
-
-  return `
-    <div class="ds-wb-toolbar">
-      <div class="asset-filters compact">
-        <button type="button" class="asset-filter ${filter === "all" ? "active" : ""}" data-eval-wall-filter="all">全部 Rollout<b>${allRollouts.length}</b></button>
-        <button type="button" class="asset-filter ${filter === "failed" ? "active" : ""}" data-eval-wall-filter="failed">失败<b>${allRollouts.filter((r) => r.success === false).length}</b></button>
-        <button type="button" class="asset-filter ${filter === "unlabeled" ? "active" : ""}" data-eval-wall-filter="unlabeled">待判定<b>${allRollouts.filter((r) => r.success == null).length}</b></button>
-        <button type="button" class="asset-filter ${filter === "takeover" ? "active" : ""}" data-eval-wall-filter="takeover">含人工接管<b>${allRollouts.filter((r) => (r.humanSteps || 0) > 0).length}</b></button>
-      </div>
-      <small class="qc-save-hint">${hasGtFunnel ? "按任务阶段展示 6 帧关键画面" : "按轨迹时长 0% → 20% → 40% → 60% → 80% → 100% 均分抽帧，供人工快速判定成败与归因"}</small>
-    </div>
-
-    <div class="eval-wall-list">
-      ${filtered.length ? filtered.map((ro) => {
-        const kf = ro.keyframes || {};
-        const slots = ["t0", "grasp", "lift", "transport", "release", "end"];
-        const hasAnyKf = slots.some((s) => kf[s]);
-        return `<article class="panel eval-wall-card ${ro.success === false ? "failed" : ""}">
-          <div class="eval-wall-head">
-            <div class="eval-wall-title">
-              <strong>${escapeHtml(ro.rolloutId)}</strong>
-              ${rolloutStatusBadge(ro)}
-              ${hasGtFunnel && ro.funnelStage ? `<span class="ds-format-pill">${escapeHtml(stageLabel(ro.funnelStage))}</span>` : ""}
-              ${(ro.humanSteps || 0) > 0 ? `<span class="qc-status-badge warn">人工接管 ${ro.humanSteps} 步</span>` : ""}
-              <small>${escapeHtml(ro.task || "--")}</small>
-            </div>
-            <div class="eval-wall-meta">
-              ${ro.actionQuality?.inferenceLatencyP50Ms != null ? `<span>推理 ${ro.actionQuality.inferenceLatencyP50Ms}ms</span>` : ""}
-              ${ro.actionQuality?.peakLiftM != null ? `<span>抬升 ${(ro.actionQuality.peakLiftM * 100).toFixed(1)}cm</span>` : ""}
-              ${ro.actionQuality?.durationSec != null ? `<span>时长 ${ro.actionQuality.durationSec}s</span>` : ""}
-              ${canManage ? `
-                <button type="button" class="ghost-button compact" data-set-rollout-success="true" data-eval-id="${escapeHtml(run.id)}" data-rollout-id="${escapeHtml(ro.rolloutId)}">标为成功</button>
-                <button type="button" class="ghost-button compact" data-set-rollout-success="false" data-eval-id="${escapeHtml(run.id)}" data-rollout-id="${escapeHtml(ro.rolloutId)}">标为失败</button>
-                <button type="button" class="ghost-button compact" data-edit-attribution="${escapeHtml(ro.rolloutId)}" data-eval-id="${escapeHtml(run.id)}" data-current-tags="${escapeHtml((ro.attributionTags || []).join(", "))}">归因标注</button>
-              ` : ""}
-            </div>
-          </div>
-          ${hasAnyKf ? `<div class="eval-keyframe-strip">
-            ${slots.map((slot) => `<figure class="eval-keyframe-slot">
-              ${kf[slot] ? `<img src="${api.getEvalArtifactUrl(run.id, kf[slot])}" alt="${escapeHtml(ro.rolloutId)} ${slot}" loading="lazy" />` : `<div class="qc-thumb-empty">无抽帧</div>`}
-              <figcaption>${escapeHtml(formatKeyframeCaption(slot, ro, hasGtFunnel))}</figcaption>
-            </figure>`).join("")}
-          </div>` : `<div class="eval-wall-no-frames">该 Rollout 未附带视频/HDF5 抽帧；导入含 cam_high/video.mp4 或 HDF5 的目录后自动生成 6 帧对比墙。</div>`}
-          <div class="eval-wall-foot">
-            <div class="qc-chip-row">
-              ${(ro.attributionTags || []).map((t) => `<span class="qc-chip warn">${escapeHtml(t)}</span>`).join("") || `<span class="qc-chip">无归因标签</span>`}
-              ${Object.entries(ro.parameters || {}).filter(([k]) => k !== "fps").slice(0, 5).map(([k, v]) => `<span class="qc-chip">${escapeHtml(k)}: <b>${escapeHtml(String(v))}</b></span>`).join("")}
-            </div>
-          </div>
-        </article>`;
-      }).join("") : `<section class="panel ds-wb-empty-panel"><div class="qc-empty-state"><span>${icon("monitor")}</span><h3>当前筛选条件下无 Rollout</h3></div></section>`}
-    </div>
-  `;
-};
-
-const renderRolloutsTableTab = (run, detail, canManage) => {
-  const rollouts = detail?.rollouts || [];
-  const hasGtFunnel = Boolean((detail?.funnelSummary || run.funnelSummary)?.hasGroundTruthFunnel);
-  return `
-    <section class="panel ds-table-panel">
-      ${rollouts.length ? `<div class="qc-table-wrap borderless"><table class="ds-table">
-        <thead><tr><th>Rollout</th><th>结果</th><th>${hasGtFunnel ? "到达阶段" : "时长 / 步数"}</th><th>人工接管</th><th>时延 / 抬升</th><th>|J5| / |J6| P95</th><th>跟踪偏差 / 误差</th><th>标签与归因</th>${canManage ? `<th class="align-right">操作</th>` : ""}</tr></thead>
-        <tbody>${rollouts.map((ro) => `<tr class="${ro.success === false ? "row-flagged" : ""}">
-          <td><strong>${escapeHtml(ro.rolloutId)}</strong><small style="display:block;color:var(--text-muted)">${escapeHtml(ro.task || "--")}</small></td>
-          <td>${rolloutStatusBadge(ro)}</td>
-          <td>${hasGtFunnel ? escapeHtml(stageLabel(ro.funnelStage)) : `${ro.actionQuality?.durationSec != null ? `${ro.actionQuality.durationSec}s` : "--"}${ro.totalSteps ? ` · ${ro.totalSteps} 步` : ""}`}</td>
-          <td>${ro.humanSteps || 0} 步${ro.totalSteps ? ` / ${ro.totalSteps}` : ""}</td>
-          <td>${ro.actionQuality?.inferenceLatencyP50Ms != null ? `${ro.actionQuality.inferenceLatencyP50Ms} ms` : (ro.actionQuality?.peakLiftM != null ? `${(ro.actionQuality.peakLiftM * 100).toFixed(1)} cm` : "--")}</td>
-          <td>${ro.actionQuality?.absJ5P95 ?? "--"} / ${ro.actionQuality?.absJ6P95 ?? "--"}</td>
-          <td>${ro.actionQuality?.trackingErrorP95Rad != null ? `${ro.actionQuality.trackingErrorP95Rad} rad` : (ro.endpointErrorMm != null ? `${ro.endpointErrorMm} mm` : "--")}</td>
-          <td>${(ro.attributionTags || []).map((t) => `<span class="qc-chip warn">${escapeHtml(t)}</span>`).join(" ") || "--"}</td>
-          ${canManage ? `<td class="align-right">
-            <button type="button" class="ghost-button compact" data-set-rollout-success="true" data-eval-id="${escapeHtml(run.id)}" data-rollout-id="${escapeHtml(ro.rolloutId)}">成功</button>
-            <button type="button" class="ghost-button compact" data-set-rollout-success="false" data-eval-id="${escapeHtml(run.id)}" data-rollout-id="${escapeHtml(ro.rolloutId)}">失败</button>
-            <button type="button" class="ghost-button compact" data-edit-attribution="${escapeHtml(ro.rolloutId)}" data-eval-id="${escapeHtml(run.id)}" data-current-tags="${escapeHtml((ro.attributionTags || []).join(", "))}">归因</button>
-          </td>` : ""}
-        </tr>`).join("")}</tbody>
-      </table></div>` : `<div class="qc-empty-state"><span>${icon("layers")}</span><h3>暂无 Rollout 明细</h3></div>`}
-    </section>
-  `;
-};
-
-const renderEvalCliDaggerTab = (run, canManage) => {
-  const origin = window.location.origin;
-  const cmd = `python apps/station-agent/src/rollout_analyze.py \\\n  "/home/sunteng/project/Panthera-HT_FluxVLA/deploy/runs/pi05-fruit-dagger" \\\n  --model-id "${run.modelId}" \\\n  --station-id "${run.stationId || "ST-04"}" \\\n  --push-url "${origin}" \\\n  --token "$HTSTATION_REPORTER_TOKEN"`;
-
-  return `
-    <div class="qc-wb-two-col">
-      <section class="panel qc-wb-card">
-        <div class="panel-heading"><div><span>deployPC / FluxVLA 远端一键上报命令</span><small>在 deployPC 跑完真机 Rollout 或 DAgger 后直接推送漏斗、切片、动作质量与 6 帧对比墙到平台</small></div></div>
-        <div class="qc-wb-card-body">
-          <div class="cli-command-box">
-            <pre><code>${escapeHtml(cmd)}</code></pre>
-            <button type="button" class="secondary-button compact" data-copy-eval-cli="${escapeHtml(cmd)}">复制命令</button>
-          </div>
-          <div class="qc-muted-hint">原生支持 FluxVLA <code>deploy/runs/&lt;run&gt;/</code>（含 <code>rollout_*</code> / <code>dagger_*</code> 子目录、<code>rollout.jsonl</code>、<code>episode_meta.json</code>、<code>cam_high/video.mp4</code>），同时兼容 <code>rollouts.jsonl</code> / <code>eval_results.json</code>；推送时默认自动打包轻量 6 帧 JPEG。</div>
-        </div>
-      </section>
-
-      <section class="panel qc-wb-card">
-        <div class="panel-heading"><div><span>DAgger 纠偏数据回流登记</span><small>将本轮评测产生的人工接管纠偏目录入库为 sourceType=dagger 数据集，绑定 parentModelId 与 evalRunId</small></div></div>
-        <div class="qc-wb-card-body">
-          ${run.daggerDatasetId ? `<div class="qc-ok-banner">${icon("layers")}<div><strong>已关联 DAgger 回流数据集 ${escapeHtml(run.daggerDatasetId)}</strong><small>可在「数据资产与质检」中直接对该批纠偏数据执行 Track A 质检与 LeRobot v2.1 导出。</small></div></div>` : ""}
-          ${canManage ? `<form id="dagger-register-form" class="training-form" data-dagger-eval-id="${escapeHtml(run.id)}">
-            <label><span>DAgger 纠偏数据目录</span><div class="path-picker-row"><input name="datasetDir" placeholder="/path/to/dagger_episodes" required /><button type="button" class="ghost-button" data-pick-eval-dir="datasetDir">选择目录</button></div></label>
-            <label><span>入库数据集名称（可选）</span><input name="name" placeholder="例如：${escapeHtml(run.name)} · DAgger 纠偏" /></label>
-            <footer><button type="submit" class="primary-button">${icon("plus")}登记为 DAgger 回流数据集</button></footer>
-          </form>` : `<div class="qc-muted-hint">仅操作员与管理员可登记 DAgger 回流数据集。</div>`}
-        </div>
-      </section>
-    </div>
-  `;
-};
-
-const renderEvalWorkbench = (run) => {
-  const detail = state.evalRunCache?.[run.id]?.detail || null;
-  const canManage = ["admin", "operator"].includes(state.currentUser?.role);
-  const activeTab = ["funnel", "wall", "rollouts", "cli"].includes(state.evalDetailTab) ? state.evalDetailTab : "funnel";
-  const model = (state.modelAssets || []).find((m) => m.id === run.modelId);
-
-  return `
-    <div class="ds-workbench">
-      <div class="ds-wb-breadcrumb">
-        <button type="button" class="ghost-button compact" data-eval-workbench-back>${icon("chevron")}返回评测列表</button>
-        <span class="ds-wb-id-pill">${escapeHtml(run.id)}</span>
-        <span class="ds-format-pill">${escapeHtml(modeLabel(run.mode))}</span>
-        <span class="ds-wb-id-pill">模型：${escapeHtml(model?.name || run.modelId)}</span>
-        ${run.daggerDatasetId ? `<span class="qc-domain-pill real">DAgger 数据集 ${escapeHtml(run.daggerDatasetId)}</span>` : ""}
-      </div>
-
-      <header class="ds-wb-header">
-        <div class="ds-wb-title">
-          <span class="asset-detail-icon ready">${icon("activity")}</span>
-          <div>
-            <h1>${escapeHtml(run.name)}</h1>
-            <p>任务 ${escapeHtml(run.taskName || "--")} · 工位 ${escapeHtml(run.stationId || "--")} · 共 ${run.rolloutCount || 0} 条 Rollout · 总成功率 ${formatPercent(run.successRate)} · 零介入自主 ${formatPercent(run.zeroInterventionSuccessRate)}</p>
-          </div>
-        </div>
-        <div class="ds-wb-actions">
-          <button type="button" class="secondary-button" data-overview-route="models">${icon("flask")}查看模型审计</button>
-          ${run.daggerDatasetId ? `<button type="button" class="ghost-button" data-overview-route="datasets">${icon("database")}查看 DAgger 数据</button>` : ""}
-        </div>
-      </header>
-
-      <nav class="ds-wb-tabs" role="tablist" aria-label="评测与 DAgger 工作台视图">
-        <button type="button" class="ds-wb-tab ${activeTab === "funnel" ? "active" : ""}" data-eval-tab="funnel">${(detail?.funnelSummary || run.funnelSummary)?.hasGroundTruthFunnel ? "阶段漏斗与切片" : "结果分布与切片"}</button>
-        <button type="button" class="ds-wb-tab ${activeTab === "wall" ? "active" : ""}" data-eval-tab="wall">6 帧对比墙<span class="tab-pill">${run.rolloutCount || 0}</span></button>
-        <button type="button" class="ds-wb-tab ${activeTab === "rollouts" ? "active" : ""}" data-eval-tab="rollouts">Rollout 明细与归因<span class="tab-pill">${run.rolloutCount || 0}</span></button>
-        <button type="button" class="ds-wb-tab ${activeTab === "cli" ? "active" : ""}" data-eval-tab="cli">deployPC 上报与 DAgger 回流</button>
-      </nav>
-
-      <div class="ds-wb-content">
-        ${activeTab === "funnel"
-          ? renderFunnelTab(run, detail)
-          : activeTab === "wall"
-            ? renderWallTab(run, detail, canManage)
-            : activeTab === "rollouts"
-              ? renderRolloutsTableTab(run, detail, canManage)
-              : renderEvalCliDaggerTab(run, canManage)}
-      </div>
-    </div>
-  `;
-};
-
-export const renderEvalDaggerPage = () => {
-  const evalRuns = state.evalRuns || [];
+export function renderEvalDaggerPage() {
   if (state.evalDetailId) {
-    const selected = evalRuns.find((item) => item.id === state.evalDetailId);
+    const selected = (state.evalRuns || []).find((item) => item.id === state.evalDetailId);
     if (selected) return renderEvalWorkbench(selected);
   }
+  const onHistory = state.evalCockpitTab === "history";
+  return `<div id="eval-cockpit-root" class="fx-cockpit">
+    <div class="page-heading"><div><small class="eyebrow">EVALUATION & DAGGER</small><h1>模型推理执行舱与评测复盘</h1></div><nav>${button("live-tab", "推理与真机执行舱")}${button("history-tab", `评测分析与历史复盘 (${(state.evalRuns || []).length})`)}<button data-overview-route="models">模型与权重审计 ↗</button></nav></div>
+    <section id="fx-history" ${onHistory ? "" : "hidden"}>${renderEvalReviewSection()}</section>
+    <main id="fx-live" ${onHistory ? "hidden" : ""}><section class="panel">${title("STEP 0 · CONFIG", "推理与真机部署配置台", `<div><strong class="fx-badge" id="fx-hw-badge" data-state="warning" role="status">未检测</strong>${button("hw-check", "硬件检查")}${button("drawer-toggle", "▼ 展开详细配置")}</div>`)}
+    <div class="fx-selectors">${select(
+      "model",
+      "选择已登记模型",
+      ready()
+        .map((m) => option(m.id, m.name + " · " + m.id))
+        .join(""),
+    )}
+    ${select("profile", "部署配置 Profile (YAML)")}${select("mode", "执行模式", option("rollout", "Rollout 自主推理") + option("dagger", "DAgger 主从接管纠偏") + option("dry-run", "模拟设备 Dry-Run"))}</div>
+    <div class="fx-toolbar"><div class="fx-chips" id="fx-summary"></div><small id="fx-count"></small>${button("restore", "恢复 Profile 默认")}${button("reload", "刷新 YAML")}</div>
+    <small id="fx-yaml-stale" role="status" hidden>检测到磁盘 YAML 已修改，点击「刷新 YAML」加载最新配置</small>
+    <div id="fx-hw-grid" class="fx-hw-grid">${[["station", "工位与 GPU"], ["follower", "从臂 Follower"], ["leader", "主臂 Leader"], ["cameras", "双路相机 (Head / Wrist)"]].map(([id, label]) =>
+      `<article id="fx-hw-${id}"><h3>${label}</h3><p id="fx-hw-${id}-text"></p>${id === "cameras" ? '<button type="button" id="fx-hw-autofill-cams" hidden>自动填入已识别相机</button>' : ""}</article>`).join("")}</div>
+    <small id="fx-hw-note" hidden></small><small id="fx-hw-errors" hidden></small>
+    <div class="fx-warning" id="fx-warning" hidden>Policy 或 Profile 已更改，需重新加载模型。${button("restart", "重启模型服务并应用新配置")}</div>
+    <div id="fx-drawer" hidden><nav>${tabs.map((t, i) => `<button data-tab="${i}">${t}</button>`).join("")}</nav><div id="fx-fields"></div><fieldset data-group="6"><legend>等效 CLI 预览</legend><pre id="fx-cli"></pre></fieldset></div></section>
+    <section class="panel" id="fx-serve">${title("STEP 1 · SERVE", "模型推理服务台", '<strong class="fx-badge" id="fx-service-state">STOPPED</strong>')}
+    <div class="fx-toolbar"><small id="fx-bound-model"></small><span class="fx-badge" id="fx-source"></span></div>
+    <div class="fx-service-row">${select("topology", "推理位置", option("local_ipc", "本机推理（IPC）") + option("remote_tcp", "远程推理（TCP）"))}
+    <label id="fx-address-field"><span>TCP 推理地址</span><input id="fx-address" placeholder="留空自动发现或分配端口" spellcheck="false"></label>
+    <label><span>GPU 设备</span><input id="fx-device" placeholder="自动"></label><div class="fx-toolbar">${button("serve-start", "启动模型服务", "primary-button")}${button("serve-stop", "停止服务")}</div></div>
+    ${kpis(
+      [
+        ["endpoint", "ZMQ 推理端点"],
+        ["class", "加载模型类"],
+        ["precision", "Kernel / 精度"],
+        ["uptime", "驻留时长 / 状态"],
+      ],
+      "four",
+    )}
+    <details id="fx-serve-details"><summary>Serve 日志 <small id="fx-serve-feed"></small></summary><pre id="fx-serve-log"></pre></details></section>
+    <section class="panel">${title("STEP 2 · ROBOT SESSION", "机械臂多轮实时执行舱", '<strong class="fx-badge" id="fx-phase">未连接</strong>')}
+    <div class="fx-toolbar fx-connection">${select("station", "目标工位")}<label class="fx-consent"><input type="checkbox" id="fx-authorize"><span id="fx-consent-text">确认工作区安全，授权连接 180Hz 伺服进程（连接后保持待命，点下方「开始第 N 轮」才执行运动）</span></label>
+    ${button("connect", "连接工位并进入待命", "primary-button")}${button("disconnect", "断开机械臂会话")}</div><div id="fx-notice" role="status"></div>
+    <div id="fx-legacy" class="fx-fields" hidden><label>运行时长（秒）<input id="fx-legacy-duration" type="number" min="1" max="3600" value="60"></label><label>部署帧率<input id="fx-legacy-fps" type="number" min="1" max="60" value="30"></label></div>
+    <div id="fx-instruments">${kpis(
+      [
+        ["health", "伺服健康度 · Health"],
+        ["episode", "当前轮次"],
+        ["steps", "本轮步数 / 耗时"],
+        ["latency", "推理延迟 / Chunk"],
+        ["error", "最大关节跟踪误差"],
+        ["stream", "实时流状态 · WebSocket"],
+      ],
+      "six",
+    )}
+    <div class="fx-visuals">${camera("head", "全局相机 · Head (cam_high)")}${camera("wrist", "手腕相机 · Wrist (cam_left_wrist)")}<article class="fx-visual"><header>Panthera 6-DoF + 夹爪 实时数字孪生${button("reset-view", "重置视角")}</header><div class="fx-stage" data-cockpit-robot-viewer></div></article></div>
+    <article class="fx-wave"><header><strong>7 轴关节轨迹</strong><small>实测 qpos 实线 · 策略目标 target 虚线</small><nav><button data-axis="-1" aria-pressed="true">全部 7 轴</button>${axisButtons}</nav></header><canvas id="fx-chart"></canvas><output id="fx-readout"></output></article></div>
+    <article class="fx-dock"><h3>多轮任务指令与回合控制</h3><div class="fx-toolbar"><label class="fx-task"><span>本轮语言指令</span><input id="fx-task" maxlength="512"></label>${button("update", "更新指令")}</div><div class="fx-chips" id="fx-presets"></div>
+    <div class="fx-toolbar" id="fx-actions">${button("start", "▶ 开始第 1 轮执行", "primary-button")}${button("end", "■ 结束本轮并归零")}${button("hold", "⚠ 原地急停保持", "fx-danger")}</div>
+    <div id="fx-grade" class="fx-toolbar" hidden>${select("grade-episode", "标记回合")}${select(
+      "stage",
+      "漏斗阶段",
+      Object.entries(stages)
+        .map(([v, k]) => option(v, k))
+        .join(""),
+    )}${button("success", "✓ 标记成功")}${button("failure", "✕ 标记失败")}</div><div class="fx-chips" id="fx-episodes"></div></article>
+    <details id="fx-runner-details"><summary>Runner 日志 <small id="fx-runner-feed"></small></summary><pre id="fx-runner-log"></pre></details></section></main></div>`;
+}
 
-  const modelAssets = state.modelAssets || [];
-  const readyModels = modelAssets.filter((item) => item.status === "ready");
-  const canManage = ["admin", "operator"].includes(state.currentUser?.role);
-  const deploymentJobs = state.jobs.filter((job) => ["model.deployment", "eval.analysis"].includes(job.kind));
-  const avgSuccess = evalRuns.filter((r) => typeof r.successRate === "number").length
-    ? evalRuns.filter((r) => typeof r.successRate === "number").reduce((s, r) => s + r.successRate, 0) / evalRuns.filter((r) => typeof r.successRate === "number").length
-    : null;
-  const avgZero = evalRuns.filter((r) => typeof r.zeroInterventionSuccessRate === "number").length
-    ? evalRuns.filter((r) => typeof r.zeroInterventionSuccessRate === "number").reduce((s, r) => s + r.zeroInterventionSuccessRate, 0) / evalRuns.filter((r) => typeof r.zeroInterventionSuccessRate === "number").length
-    : null;
+let runtime;
+export function cleanupEvalCockpitRuntime() {
+  runtime?.preview.dispose();
+  runtime?.disposeLogs();
+  runtime = null;
+}
+export function canPatchEvalCockpitInPlace() {
+  return (
+    !state.evalDetailId
+    && runtime?.root === document.querySelector("#eval-cockpit-root")
+    && Boolean(runtime)
+    && runtime.key === readyKey()
+  );
+}
+export function syncEvalCockpitLiveState() {
+  runtime?.sync();
+}
 
-  return `<div class="training-page">
-    <div class="page-heading training-page-heading">
-      <div><span class="eyebrow">EVALUATION & DAGGER</span><h1>仿真 / 真机评测与 DAgger 协同</h1><p>点击任意评测批次进入全宽漏斗与 6 帧对比墙复盘；支持本地 Rollout 目录分析、真机部署下发与 DAgger 纠偏回流。</p></div>
-      <div class="page-heading-actions"><button class="secondary-button" data-overview-route="models">${icon("flask")}模型与权重审计</button></div>
-    </div>
-
-    <section class="ds-summary-strip" aria-label="评测概览">
-      <div><small>评测批次</small><strong>${evalRuns.length}</strong></div>
-      <div><small>平均总成功率</small><strong>${formatPercent(avgSuccess)}</strong></div>
-      <div><small>平均零介入自主率</small><strong>${formatPercent(avgZero)}</strong></div>
-      <div><small>进行中部署 / 分析</small><strong>${deploymentJobs.filter((job) => activeJobStatuses.has(job.status)).length}</strong></div>
-    </section>
-
-    <section class="panel ds-directory-panel">
-      <div class="panel-heading"><div><span>评测批次列表</span><small>按模型、模式与 parameters.json 切片沉淀仿真 / 真机 / DAgger Rollout 复盘</small></div></div>
-      ${evalRuns.length ? `<div class="qc-table-wrap borderless"><table class="ds-table">
-        <thead><tr><th>评测批次 / 任务</th><th>模型</th><th>模式</th><th>Rollout 数</th><th>总成功率</th><th>零介入自主率</th><th class="align-right">操作</th></tr></thead>
-        <tbody>${evalRuns.map((run) => {
-          const model = modelAssets.find((m) => m.id === run.modelId);
-          return `<tr class="ds-table-row" data-open-eval-workbench="${escapeHtml(run.id)}">
-            <td class="ds-name-cell">
-              <span class="asset-row-icon ready">${icon("activity")}</span>
-              <div class="ds-name-copy">
-                <div class="ds-name-line"><strong>${escapeHtml(run.name)}</strong>${run.daggerDatasetId ? `<span class="qc-domain-pill real">已回流</span>` : ""}</div>
-                <small>${escapeHtml(run.id)} · ${escapeHtml(run.taskName || "--")}</small>
-              </div>
-            </td>
-            <td><strong>${escapeHtml(model?.name || run.modelId)}</strong></td>
-            <td><span class="ds-format-pill">${escapeHtml(modeLabel(run.mode))}</span></td>
-            <td><strong>${run.rolloutCount || 0}</strong></td>
-            <td><strong>${formatPercent(run.successRate)}</strong></td>
-            <td>${formatPercent(run.zeroInterventionSuccessRate)}</td>
-            <td class="align-right ds-actions-cell"><button type="button" class="secondary-button compact" data-open-eval-workbench="${escapeHtml(run.id)}">复盘工作台</button></td>
-          </tr>`;
-        }).join("")}</tbody>
-      </table></div>` : `<div class="training-empty"><span>${icon("activity")}</span><h2>暂无评测批次</h2><p>可通过下方「导入本地 Rollout 目录分析」直接解析评测结果，或在 deployPC 使用 <code>rollout_analyze.py --push-url</code> 推送。</p></div>`}
-    </section>
-
-    ${canManage ? `<div class="qc-wb-two-col">
-      <section class="panel qc-wb-card">
-        <div class="panel-heading"><div><span>导入本地 Rollout 目录分析</span><small>自动生成 7 阶段漏斗、parameters 切片、动作质量与 6 帧对比墙</small></div></div>
-        <div class="qc-wb-card-body">
-          ${readyModels.length ? `<form id="eval-analyze-form" class="training-form">
-            <label><span>评测目录路径（支持 FluxVLA deploy/runs/*、rollouts.jsonl、eval_results.json）</span><div class="path-picker-row"><input name="sourceDir" placeholder="/path/to/rollout_results" required /><button type="button" class="ghost-button" data-pick-eval-dir="sourceDir">选择目录</button></div></label>
-            <div class="training-params-grid">
-              <label><span>对应模型版本</span><select name="modelId" required>${readyModels.map((asset) => `<option value="${escapeHtml(asset.id)}">${escapeHtml(asset.name)} · ${escapeHtml(asset.id)}</option>`).join("")}</select></label>
-              <label><span>评测模式</span><select name="mode"><option value="auto" selected>自动识别 (auto)</option><option value="real">真机自主评测 (real)</option><option value="dagger">DAgger 协同 (dagger)</option><option value="sim">仿真评测 (sim)</option></select></label>
-            </div>
-            <label><span>批次名称（可选）</span><input name="name" placeholder="例如：pi05-20k 真机水果 20 轮评测" /></label>
-            <footer><button type="submit" class="primary-button">${icon("activity")}分析并生成复盘报告</button></footer>
-          </form>` : `<div class="training-info-note">请先在「模型与审计」中登记至少一个模型，再导入评测目录。</div>`}
-        </div>
-      </section>
-
-      <section class="panel qc-wb-card">
-        <div class="panel-heading"><div><span>部署到机械臂</span><small>选择已登记模型、目标工位和任务后启动真机 Rollout</small></div></div>
-        <div class="qc-wb-card-body">
-          ${readyModels.length ? `<form id="model-deploy-form" class="training-form"><label><span>选择模型版本</span><select name="modelId" required>${readyModels.map((asset) => `<option value="${escapeHtml(asset.id)}">${escapeHtml(asset.name)} · ${escapeHtml(asset.purpose || asset.taskName || "未说明用途")} · ${escapeHtml(asset.id)}</option>`).join("")}</select></label><label><span>目标工位</span><select name="stationId" required><option value="">请选择已启用部署能力的工位</option>${state.stations.filter((station) => stationStatus(station) !== "offline" && (station.capabilities || []).some((capability) => ["lerobot.deployment", "lerobot.rollout"].includes(capability))).map((station) => `<option value="${escapeHtml(station.id)}" ${station.id === state.selectedStationId ? "selected" : ""}>${escapeHtml(station.name)} · ${escapeHtml(station.id)}</option>`).join("")}</select></label><label><span>任务描述</span><input name="task" placeholder="例如：把草莓放到红盘" required /></label><div class="training-params-grid"><label><span>运行时长（秒）</span><input name="duration" type="number" min="1" max="3600" value="60" required /></label><label><span>推理帧率</span><input name="fps" type="number" min="1" max="60" value="30" required /></label></div><label class="training-confirm-check"><input name="confirmMotion" type="checkbox" required /><span>我已确认工作区安全，并明确允许机械臂实际运动</span></label><footer><button type="submit" class="primary-button">${icon("play")}启动部署</button></footer></form>` : `<div class="training-info-note">当前没有可部署模型，请先在「模型与权重审计」中登记模型。</div>`}
-        </div>
-      </section>
-    </div>` : ""}
-
-    ${deploymentJobs.length ? `<section class="panel ds-table-panel"><div class="panel-heading"><div><span>部署与评测分析任务记录</span><small>真机 Rollout 部署与本地评测目录解析任务</small></div></div><div class="qc-table-wrap borderless"><table class="ds-table"><thead><tr><th>任务</th><th>类型</th><th>工位</th><th>状态</th><th class="align-right">操作</th></tr></thead><tbody>${deploymentJobs.map((job) => `<tr><td><strong>${escapeHtml(job.name)}</strong><small style="display:block;color:var(--text-muted)">${escapeHtml(job.id)}</small></td><td><span class="ds-format-pill">${job.kind === "eval.analysis" ? "评测分析" : "真机部署"}</span></td><td>${escapeHtml(job.stationId || "--")}</td><td><span class="training-status ${modelJobStatusClass(job.status)}"><i></i>${modelJobStatusLabel(job.status)}</span></td><td class="align-right">${activeJobStatuses.has(job.status) && job.kind === "model.deployment" ? `<button class="table-action danger" data-job-stop="${escapeHtml(job.id)}">${icon("x")}停止</button>` : (job.evalRunId ? `<button type="button" class="ghost-button compact" data-open-eval-workbench="${escapeHtml(job.evalRunId)}">查看报告</button>` : "--")}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
-  </div>`;
-};
-
-export const bindEvalDaggerEvents = ({ refreshData, renderAndBind }) => {
-  const ensureEvalDetailLoaded = (evalRunId) => {
-    if (!evalRunId || state.evalRunCache[evalRunId]) return;
-    void api.getEvalRun(evalRunId).then((full) => {
-      state.evalRunCache[evalRunId] = full;
-      if (state.currentView === "eval" && state.evalDetailId === evalRunId) renderAndBind?.();
-    }).catch(() => {});
+export function bindEvalDaggerEvents({ refreshData, renderAndBind, bindLocalAgentToSession }) {
+  bindEvalReviewEvents({ refreshData, renderAndBind });
+  const root = document.querySelector("#eval-cockpit-root");
+  if (!root || !state.currentUser) return;
+  const $ = (id) => root.querySelector("#fx-" + id);
+  const on = (id, fn) =>
+    ($(id).onclick = () =>
+      Promise.resolve()
+        .then(fn)
+        .catch((e) => {
+          showToast(e.message);
+        }));
+  const text = (id, v) => {
+    if ($(id).textContent !== String(v)) $(id).textContent = String(v);
   };
-
-  if (state.currentView === "eval" && state.evalDetailId) {
-    ensureEvalDetailLoaded(state.evalDetailId);
+  let streamedPhase, streamedIndex, lastTask;
+  const preview = mountPreview(root, (packet) => {
+    if (job?.id !== packet.jobId || (packet.phase === streamedPhase && packet.episodeIndex === streamedIndex)) return;
+    streamedPhase = packet.phase;
+    streamedIndex = packet.episodeIndex;
+    drawStatus();
+  });
+  const streams = {};
+  const r = { root, key: readyKey(), preview, sync, disposeLogs() {
+    for (const stream of Object.values(streams)) stream?.source.close();
+  } };
+  runtime = r;
+  const alive = () => runtime === r && root.isConnected;
+  const storageKey = "htstation.explicitDeploymentModel." + state.currentUser.id;
+  const profiles = new Map();
+  let model,
+    base = {},
+    edits = {},
+    tab = 0,
+    job,
+    lastJob,
+    stationSignature,
+    serialSignature;
+  let service = { state: "stopped" },
+    resident,
+    residentPolicy,
+    busy = false,
+    controlBusy = false,
+    gradeBusy = false,
+    detached = false,
+    selectionTouched = false;
+  let version = 0,
+    profileRequest = 0,
+    polling = false,
+    lastCheck = 0,
+    hydrated,
+    loadingProfile = false,
+    loadedProfileSha,
+    previousPollSha,
+    lastHistory,
+    logBusy = false;
+  const values = () => ({ ...base, ...edits });
+  const setEdit = (k, v) => {
+    if (v === base[k]) delete edits[k];
+    else edits[k] = v;
+  };
+  const station = () => state.stations.find((s) => s.id === $("station").value);
+  const devices = () => station()?.hardwareDevices || station()?.hardwareSnapshot?.devices || [];
+  let hwScanning = false;
+  let scanFailure;
+  const targetId = () => $("station").value || state.boundStationId || state.selectedStationId;
+  const targetStation = () => state.stations.find((s) => s.id === targetId());
+  const activeOnTarget = (kind) => state.jobs.some((j) => j.stationId === targetId() && j.kind === kind && activeJobStatuses.has(j.status));
+  const ownerNote = "部署会话正在占用机械臂和相机，断开会话后可重新检查";
+  function hardwareStatus() {
+    const target = targetStation();
+    return hardwareReadiness({
+      station: target, online: !!target && stationStatus(target) !== "offline",
+      bound: !!target && target.id === state.boundStationId, mode: $("mode").value, mapping: spec().cameraMapping,
+    });
   }
-
-  document.querySelectorAll("[data-open-eval-workbench]").forEach((el) => {
-    el.addEventListener("click", (event) => {
-      if (el.tagName === "TR" && event.target.closest("button, a, input, select, label")) return;
-      event.stopPropagation();
-      const id = el.dataset.openEvalWorkbench || "";
-      if (!id) return;
-      state.evalDetailId = id;
-      state.evalDetailTab = "funnel";
-      state.evalSliceDim = "";
-      window.history.replaceState(null, "", `#eval/${encodeURIComponent(id)}`);
-      renderAndBind?.();
-      window.scrollTo({ top: 0, behavior: "instant" });
-      ensureEvalDetailLoaded(id);
-    });
-  });
-
-  document.querySelector("[data-eval-workbench-back]")?.addEventListener("click", () => {
-    state.evalDetailId = "";
-    window.history.replaceState(null, "", "#eval");
-    renderAndBind?.();
-    window.scrollTo({ top: 0, behavior: "instant" });
-  });
-
-  document.querySelectorAll("[data-eval-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.evalDetailTab = btn.dataset.evalTab || "funnel";
-      renderAndBind?.();
-      if (state.evalDetailId) ensureEvalDetailLoaded(state.evalDetailId);
-    });
-  });
-
-  document.querySelectorAll("[data-eval-slice-dim]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.evalSliceDim = btn.dataset.evalSliceDim || "";
-      renderAndBind?.();
-    });
-  });
-
-  document.querySelectorAll("[data-eval-wall-filter]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.evalWallFilter = btn.dataset.evalWallFilter || "all";
-      renderAndBind?.();
-    });
-  });
-
-  document.querySelectorAll("[data-copy-eval-cli]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(btn.dataset.copyEvalCli || "");
-        showToast("已复制 deployPC 上报命令");
-      } catch {
-        showToast("复制失败，请手动选中复制");
+  function drawHardware() {
+    const hw = hardwareStatus();
+    const scanning = hwScanning || activeOnTarget("hardware.discovery");
+    const owned = activeOnTarget("model.deployment");
+    const canScan = ["operator", "admin"].includes(state.currentUser.role);
+    const failure = scanFailure && scanFailure.stationId === targetId() && scanFailure.checkedAt === targetStation()?.hardwareSummary?.checkedAt;
+    const note = owned ? ownerNote : !canScan ? "硬件检查需要操作员或管理员权限" :
+      !state.boundStationId ? "点击硬件检查将尝试绑定本机 Agent" : "";
+    text("hw-check", scanning ? "检测中…" : "硬件检查");
+    $("hw-check").disabled = scanning || owned || !canScan;
+    $("hw-check").title = note;
+    text("hw-note", note);
+    $("hw-note").hidden = !note;
+    text("hw-badge", scanning ? "检测中…" : failure ? "检查未完成" : hw.label);
+    $("hw-badge").dataset.state = scanning ? "loading" : failure ? "warning" : hw.state;
+    for (const [id, card] of Object.entries(hw.cards)) {
+      $("hw-" + id).dataset.state = card.state;
+      text("hw-" + id + "-text", card.text);
+    }
+    $("hw-autofill-cams").hidden = !hw.autofill;
+    $("hw-autofill-cams").disabled = scanning || owned || !canScan || loadingProfile;
+    const diagnostics = [failure && scanFailure.message, ...hw.errors].filter(Boolean).join(" · ");
+    text("hw-errors", diagnostics);
+    $("hw-errors").hidden = !diagnostics;
+  }
+  async function checkHardware() {
+    if ($("hw-check").disabled) return;
+    hwScanning = true;
+    scanFailure = null;
+    drawStatus();
+    const noAgent = "未检测到在线本机工位 Agent，请确认 start-agent.sh 已运行";
+    try {
+      if (!state.boundStationId && bindLocalAgentToSession) {
+        await bindLocalAgentToSession();
+        await refreshData({ silent: true });
+        if (!alive()) return;
+        stationOptions();
       }
-    });
-  });
-
-  document.querySelectorAll("[data-pick-eval-dir]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const fieldName = btn.dataset.pickEvalDir;
-      const form = btn.closest("form");
-      const input = form?.querySelector(`input[name=${fieldName}]`);
-      btn.disabled = true;
-      try {
-        const res = await api.pickLocalDirectory({ initialPath: input?.value?.trim() || "", title: "选择目录" });
-        if (!res?.cancelled && res?.path && input) {
-          input.value = res.path;
-          showToast("已选择本地目录");
-        }
-      } catch {
-        showToast("当前环境不支持系统目录弹窗，请直接粘贴本地绝对路径");
-      } finally {
-        btn.disabled = false;
+      const target = targetStation();
+      if (!target || stationStatus(target) === "offline" || (state.currentUser.role === "operator" && !state.boundStationId)) throw new Error(noAgent);
+      if (activeOnTarget("model.deployment")) throw new Error(ownerNote);
+      let polled = await api.scanHardware(target.id);
+      const deadline = Date.now() + 15000;
+      while (!["completed", "failed", "cancelled"].includes(polled.status)) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        if (!alive()) return;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error("等待硬件检查超时，结果将在工位上报后更新");
+        polled = await api.getJob(polled.id, { signal: AbortSignal.timeout(remaining) });
       }
-    });
-  });
-
-  const reloadEvalPreservingScroll = async (evalId) => {
-    const prevY = window.scrollY || 0;
-    const freshDetail = await api.getEvalRun(evalId);
-    state.evalRunCache[evalId] = freshDetail;
-    await refreshData({ silent: true, forceRender: true });
-    requestAnimationFrame(() => window.scrollTo({ top: prevY, behavior: "instant" }));
+      const result = await refreshData({ silent: true });
+      if (!alive()) return;
+      if (polled.status !== "completed") throw new Error(polled.error?.message || (polled.status === "cancelled" ? "硬件检查已取消" : "硬件检查失败"));
+      if (result?.ok === false) throw new Error("硬件检查已完成，暂时无法读取工位结果");
+      const hw = hardwareStatus();
+      showToast(hw.state !== "ready" ? "硬件检查需确认：" + hw.reason : $("mode").value === "dry-run" ? "模拟设备就绪" : "硬件检查通过：机械臂与双路相机均已就绪");
+    } catch (e) {
+      if (alive()) {
+        const message = e.name === "TimeoutError" ? "等待硬件检查超时，结果将在工位上报后更新" : e.message;
+        scanFailure = { stationId: targetId(), checkedAt: targetStation()?.hardwareSummary?.checkedAt, message };
+        showToast(message);
+      }
+    } finally {
+      hwScanning = false;
+      if (alive()) drawStatus();
+    }
+  }
+  const serials = () =>
+    devices()
+      .filter((d) => d.kind === "camera" && d.ready)
+      .map((d) => d.serialNumber)
+      .filter(Boolean);
+  const spec = () => {
+    const v = values(),
+      custom = { ...edits };
+    const fps = v["robot.control_hz"] || 30;
+    const maxSteps = v["session.max_steps"] || 600;
+    const duration = Math.max(1, Math.min(3600, maxSteps / fps));
+    if (Math.round(duration * fps) !== maxSteps) custom["session.max_steps"] = maxSteps;
+    delete custom["cameras.head_serial"];
+    delete custom["cameras.wrist_serial"];
+    return {
+      modelId: model?.id,
+      stationId: $("station").value,
+      task: $("task").value.trim(),
+      confirmMotion: $("authorize").checked,
+      fps,
+      maxSteps,
+      duration,
+      cameraMapping: { head: String(v["cameras.head_serial"] || ""), wrist: String(v["cameras.wrist_serial"] || "") },
+      serveMode: $("topology").value,
+      ...($("topology").value === "remote_tcp" && { endpoint: $("address").value.trim() }),
+      device: $("device").value.trim(),
+      fluxvlaSpec: {
+        cockpitSession: true,
+        mode: $("mode").value === "dagger" ? "dagger" : "rollout",
+        dryRun: $("mode").value === "dry-run",
+        profile: $("profile").value,
+        configOverrides: custom,
+        inferenceMode: v["trajectory.inference_mode"],
+        rtcMethod: v["trajectory.rtc_method"],
+        rtcUseVjp: v["trajectory.rtc_use_vjp"],
+        returnToZeroOnExit: v["robot.return_to_zero_on_exit"],
+      },
+    };
   };
-
-  document.querySelectorAll("[data-set-rollout-success]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const evalId = btn.dataset.evalId;
-      const rolloutId = btn.dataset.rolloutId;
-      const success = btn.dataset.setRolloutSuccess === "true";
-      btn.disabled = true;
-      try {
-        await api.updateRolloutAttribution(evalId, rolloutId, { success });
-        await reloadEvalPreservingScroll(evalId);
-        showToast(`${rolloutId} 已标为「${success ? "成功" : "失败"}」，结果分布与切片已重算`);
-      } catch (error) {
-        showToast(`更新判定失败：${error.message}`);
-        btn.disabled = false;
+  const policyKey = (b) =>
+    JSON.stringify([
+      b.modelId,
+      b.stationId,
+      b.serveMode,
+      b.endpoint,
+      b.device,
+      b.fluxvlaSpec.profile,
+      Object.entries(b.fluxvlaSpec.configOverrides)
+        .filter(([k]) => k.startsWith("policy."))
+        .sort(),
+    ]);
+  const policyValues = () => Object.fromEntries(Object.entries(values()).filter(([key]) => key.startsWith("policy.")));
+  const dirty = () => resident && (policyKey(resident) !== policyKey(spec()) ||
+    JSON.stringify(residentPolicy) !== JSON.stringify(policyValues()));
+  function drawer(open) {
+    $("drawer").hidden = !open;
+    $("drawer-toggle").setAttribute("aria-expanded", String(open));
+    text("drawer-toggle", open ? "▲ 收起详细配置" : "▼ 展开详细配置");
+  }
+  function displayTab() {
+    root.querySelectorAll("[data-tab]").forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.tab === tab)));
+    root.querySelectorAll("[data-group]").forEach((g) => (g.hidden = tab !== 0 && +g.dataset.group !== tab));
+  }
+  function drawFields() {
+    if (hydrated) for (const [k, v] of Object.entries(constraints(values(), $("mode").value))) setEdit(k, v);
+    $("fields").innerHTML = configFields(values(), $("mode").value, serials());
+    displayTab();
+    summary();
+  }
+  function summary() {
+    const v = values(),
+      b = spec(),
+      fx = b.fluxvlaSpec;
+    const chips = [
+      v["policy.model"],
+      [v["policy.kernel_backend"] || "默认 Kernel", v["policy.param_dtype"]].join(" / "),
+      $("mode").value,
+      `RTC · ${fx.inferenceMode} · ${fx.rtcMethod} · H${v["trajectory.horizon"]}/E${v["trajectory.execute_steps"]}`,
+      `${String(v["robot.control_mode"] || "—").toUpperCase()} · ${b.fps}/180 Hz`,
+      fx.returnToZeroOnExit ? "结束回零" : "原地保持",
+      `Head …${b.cameraMapping.head.slice(-4)} / Wrist …${b.cameraMapping.wrist.slice(-4)}`,
+      `单轮 ${+(b.maxSteps / b.fps).toFixed(1)} s`,
+    ];
+    $("summary").innerHTML =
+      isFlux(model) && hydrated ? chips.map((c) => `<span>${esc(c || "—")}</span>`).join("") : "";
+    text("count", `已自定义 ${Object.keys(edits).length} 项覆盖`);
+    text("bound-model", model ? model.name + " · " + fx.profile : "请选择模型");
+    if (model) text("cli", cliPreview(b, model, b.endpoint || (!dirty() && service.endpoint) || "<policy-endpoint>", activeProfile()));
+    root
+      .querySelectorAll("[data-serial]")
+      .forEach((el) => (el.textContent = b.cameraMapping[el.dataset.serial] || "—"));
+    drawStatus();
+  }
+  function drawStatus() {
+    drawHardware();
+    const flux = isFlux(model),
+      hasJob = !!job,
+      phase = job?.status === "stopping" ? "stopping" : streamedPhase || job?.runtime?.phase,
+      pending = job?.runtime?.pendingControl;
+    const cameras = cameraSettings(values(), devices());
+    const cameraError = flux && hydrated && $("mode").value !== "dry-run" ? cameras.error : "";
+    text("exposure-info", cameraError || `${cameras.head.info}　/　${cameras.wrist.info}`);
+    $("exposure-info").classList.toggle("fx-camera-error", !!cameraError);
+    for (const button of $("fields").querySelectorAll("[data-sync-from]")) {
+      button.disabled = hasJob || busy || !hydrated || !cameras.canSync;
+    }
+    const isDirty = dirty(),
+      label =
+        { ready: "READY", loading: "WARMING UP", stopping: "STOPPING", failed: "FAILED", stopped: "STOPPED" }[
+          service.state
+        ] || "STOPPED";
+    text("service-state", label);
+    $("service-state").dataset.state = service.state;
+    $("warning").hidden = !isDirty;
+    const reused = service.managed === false && ["ready", "loading"].includes(service.state);
+    $("address-field").hidden = $("topology").value !== "remote_tcp";
+    text("source", reused ? "服务来源 · 自动复用" : service.managed && service.state !== "stopped" ? "服务来源 · 平台托管" : "服务来源 · 待确认");
+    $("restart").disabled = hasJob || busy || reused || loadingProfile;
+    $("serve-start").disabled =
+      !flux || !hydrated || busy || loadingProfile || isDirty || ["loading", "stopping", "ready"].includes(service.state);
+    text("serve-stop", reused ? "断开连接" : "停止服务");
+    $("serve-stop").disabled = busy || hasJob || ["stopped", "stopping"].includes(service.state);
+    const activeValues = resident ? residentPolicy : values();
+    text(
+      "precision",
+      [
+        activeValues["policy.kernel_backend"] || "默认 Kernel",
+        activeValues["policy.param_dtype"],
+      ]
+        .filter(Boolean)
+        .join(" / ") || "—",
+    );
+    text("endpoint", service.endpoint || "—");
+    text("class", service.modelClass || base["policy.model"] || "—");
+    text(
+      "uptime",
+      service.startedAt
+        ? Math.max(0, Math.floor((Date.now() - Date.parse(service.startedAt)) / 1000)) + " s · " + label
+        : label,
+    );
+    serveLogs();
+    text("phase", phaseNames[phase] || phase || "未连接");
+    text(
+      "consent-text",
+      flux
+        ? "确认工作区安全，授权连接 180Hz 伺服进程（连接后保持待命，点下方「开始第 N 轮」才执行运动）"
+        : "确认工作区安全，授权启动 LeRobot 单轮部署并立即执行运动。",
+    );
+    $("connect").disabled =
+      !state.boundStationId ||
+      !model ||
+      hasJob ||
+      busy ||
+      !$("authorize").checked ||
+      !$("station").value ||
+      !$("task").value.trim() ||
+      !!cameraError ||
+      (flux && (!hydrated || loadingProfile || service.state !== "ready" || isDirty));
+    text("connect", flux ? "连接工位并进入待命" : "启动 LeRobot 单轮部署");
+    $("disconnect").disabled = !hasJob || job.status === "stopping";
+    const cockpit = job?.spec.fluxvlaSpec?.cockpitSession === true;
+    $("start").disabled = !cockpit || phase !== "standby" || !!pending || controlBusy;
+    $("end").disabled = !cockpit || phase !== "running" || !!pending || controlBusy;
+    $("hold").disabled = !cockpit || !["running", "homing"].includes(phase);
+    $("update").disabled = !job || !(cockpit || job.spec.fluxvlaSpec?.multiTurn) || !!pending || controlBusy;
+    text("start", `▶ 开始第 ${(streamedIndex ?? job?.runtime?.episodeIndex ?? 0) + 1} 轮执行`);
+    text(
+      "end",
+      ((phase === "running" ? job.runtime?.episodeOptions?.returnToZeroOnExit : null) ??
+        values()["robot.return_to_zero_on_exit"])
+        ? "■ 结束本轮并归零"
+        : "■ 结束本轮原地保持",
+    );
+    for (const id of ["model", "station", "mode", "topology", "address", "device", "profile", "restore"])
+      $(id).disabled = hasJob || busy || (!flux && ["mode", "profile", "restore"].includes(id));
+    $("fields").inert = busy;
+    for (const field of $("fields").querySelectorAll("[data-config]")) {
+      field.dataset.locked ??= String(field.disabled);
+      const episodeOption = [
+        "session.max_steps",
+        "robot.return_to_zero_on_exit",
+        "robot.open_gripper_on_start",
+      ].includes(field.dataset.config);
+      field.disabled =
+        field.dataset.locked === "true" || (hasJob && !(cockpit && phase === "standby" && episodeOption));
+    }
+    $("profile").disabled ||= loadingProfile;
+    $("reload").disabled = $("profile").disabled || !$("profile").value;
+    $("station").disabled ||= hwScanning;
+    $("connect").disabled ||= hwScanning;
+    $("authorize").disabled = hasJob;
+    $("legacy").hidden = flux || !model;
+    $("serve").hidden = $("instruments").hidden = $("actions").hidden = $("drawer-toggle").hidden = !flux;
+    const failedSession = !hasJob && lastJob?.status === "failed" && lastJob.stationId === $("station").value &&
+      lastJob.spec.modelId === model?.id;
+    text(
+      "notice",
+      !model
+        ? "暂无已登记的就绪模型"
+        : !state.boundStationId
+          ? "请在目标工位登录并绑定 Station Agent。"
+          : flux && !hydrated
+            ? loadingProfile
+              ? "正在读取部署 Profile…"
+              : "请选择可读取的部署 Profile。"
+            : cameraError && !hasJob
+              ? cameraError
+              : failedSession
+                ? `上次会话失败：${lastJob.error?.message || "请查看 Runner 日志"}`
+                : "",
+    );
+  }
+  async function pollService(force = false) {
+    if (
+      !alive() ||
+      !isFlux(model) ||
+      !hydrated ||
+      busy ||
+      polling ||
+      detached ||
+      (!force && Date.now() - lastCheck < 1900)
+    )
+      return;
+    const b = resident || spec(),
+      policy = resident ? residentPolicy : policyValues(),
+      token = version;
+    polling = true;
+    lastCheck = Date.now();
+    try {
+      const result = await api.modelService("status", b);
+      if (!alive() || token !== version || busy) return;
+      service = result;
+      if (result.state === "ready") {
+        resident = b;
+        residentPolicy = policy;
+      } else if (["stopped", "failed"].includes(result.state)) resident = null;
+    } catch (e) {
+      if (alive() && token === version) service = { state: "failed", message: e.message };
+    } finally {
+      polling = false;
+      if (alive()) drawStatus();
+    }
+  }
+  async function serve(action) {
+    if (busy) return;
+    const b = spec(),
+      old = resident || b;
+    const reused = service.managed === false;
+    busy = true;
+    ++version;
+    detached = false;
+    if (action !== "stop") {
+      $("serve-details").open = true;
+      service = { state: "loading", message: b.endpoint ? `正在探测 ${b.endpoint}…` : "正在准备模型服务…" };
+    }
+    drawStatus();
+    try {
+      if (action !== "start") {
+        service = await api.modelService("stop", old);
+        resident = null;
+        detached = action === "stop" && reused && old.serveMode === "remote_tcp";
+        if (action === "restart") {
+          const deadline = Date.now() + 60000;
+          while (service.state === "stopping" && alive()) {
+            if (Date.now() > deadline) throw new Error("等待模型服务停止超时");
+            await new Promise((done) => setTimeout(done, 500));
+            service = await api.modelService("status", old);
+          }
+        }
       }
-    });
-  });
-
-  document.querySelectorAll("[data-edit-attribution]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const evalId = btn.dataset.evalId;
-      const rolloutId = btn.dataset.editAttribution;
-      const currentTags = btn.dataset.currentTags || "";
-      const raw = window.prompt(`请编辑 ${rolloutId} 的人工归因标签（逗号分隔，如：抓偏, 撞盘, OOD盘色）`, currentTags);
-      if (raw === null) return;
-      const attributionTags = raw.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
-      btn.disabled = true;
-      try {
-        await api.updateRolloutAttribution(evalId, rolloutId, { attributionTags });
-        await reloadEvalPreservingScroll(evalId);
-        showToast(`已保存 ${rolloutId} 归因标签`);
-      } catch (error) {
-        showToast(`保存归因失败：${error.message}`);
-        btn.disabled = false;
+      if (action !== "stop" && alive()) {
+        service = await api.modelService("start", b);
+        resident = b;
+        residentPolicy = policyValues();
       }
+    } catch (e) {
+      service = { state: "failed", message: e.message };
+      showToast(e.message);
+    } finally {
+      lastCheck = 0;
+      busy = false;
+      if (alive()) summary();
+    }
+  }
+  function activeProfile(path = $("profile").value) {
+    const registered = model?.fluxvlaSpec?.profile || model?.deploymentProfile?.relativePath;
+    return (
+      profiles.get(path) ||
+      (model?.deploymentProfile && (!path || registered === path) ? model.deploymentProfile : null)
+    );
+  }
+  function applyServingDefaults(profile = activeProfile()) {
+    const target = resolveServingTarget({ model, profile, profilePath: $("profile").value });
+    $("topology").value = target.serveMode;
+    $("address").value = target.endpoint;
+  }
+  function chooseProfile(profile, resetTask = true) {
+    const path = $("profile").value;
+    hydrated = !!profile?.sections;
+    if (hydrated && !job) profiles.set(path, profile);
+    loadedProfileSha = profile?.sha256;
+    $("yaml-stale").hidden = true;
+    const defaultTask = base["session.instruction"] || model?.taskName || "";
+    base = { ...flatten(profile?.sections), ...registrationPolicy(model, profile, path) };
+    base["policy.checkpoint"] = model?.checkpointPath || base["policy.checkpoint"];
+    if (resetTask) edits = {};
+    else {
+      for (const [key, value] of Object.entries(edits)) setEdit(key, value);
+    }
+    if (resetTask || (!job && $("task").value === defaultTask)) {
+      $("task").value = base["session.instruction"] || model?.taskName || "";
+    }
+    if (!selectionTouched && !resident && !job) applyServingDefaults(profile);
+    ++version;
+    lastCheck = 0;
+    drawFields();
+  }
+  function profileOptions(selected) {
+    const paths = [
+      ...new Set([selected, model?.fluxvlaSpec?.profile, ...profiles.keys()].filter(Boolean)),
+    ];
+    $("profile").innerHTML = paths.map((p) => option(p, p, p === selected)).join("");
+  }
+  function selectModel(id) {
+    ++profileRequest;
+    loadingProfile = false;
+    previousPollSha = null;
+    model = ready().find((m) => m.id === id);
+    resident = null;
+    service = { state: "stopped" };
+    detached = false;
+    $("model").value = id || "";
+    $("authorize").checked = false;
+    const fx = model?.fluxvlaSpec || {};
+    $("mode").value = fx.dryRun ? "dry-run" : fx.mode || "rollout";
+    selectionTouched = false;
+    const path = fx.profile || model?.deploymentProfile?.relativePath || fallbackProfile;
+    profileOptions(path);
+    chooseProfile(model?.deploymentProfile || activeProfile(path));
+    drawer(false);
+  }
+  function stationOptions() {
+    const list = state.stations.filter(
+      (s) =>
+        (!state.boundStationId || s.id === state.boundStationId) &&
+        (stationStatus(s) !== "offline" ||
+          state.jobs.some(
+            (j) => j.stationId === s.id && j.kind === "model.deployment" && activeJobStatuses.has(j.status),
+          )) &&
+        s.capabilities?.some((c) => ["lerobot.deployment", "lerobot.rollout", "fluxvla.deployment"].includes(c)),
+    );
+    const signature = JSON.stringify(list.map((s) => [s.id, s.name]));
+    if (signature === stationSignature) return;
+    stationSignature = signature;
+    const selected = $("station").value || state.boundStationId || state.selectedStationId;
+    $("station").innerHTML = list.map((s) => option(s.id, s.name + " · " + s.id, s.id === selected)).join("");
+  }
+  function episodes() {
+    const rows = lastJob?.runtime?.episodes || [];
+    const grade = (ep) =>
+      state.evalRuns.find(
+        (run) => run.parameters?.deploymentJobId === lastJob.id && run.parameters?.episodeIndex === ep.episodeIndex,
+      );
+    const remaining = rows.filter((ep) => !grade(ep));
+    const opts = remaining
+      .map((ep) => option(ep.episodeIndex, "#" + ep.episodeIndex))
+      .reverse()
+      .join("");
+    if ($("grade-episode").dataset.options !== opts) {
+      $("grade-episode").dataset.options = opts;
+      $("grade-episode").innerHTML = opts;
+    }
+    $("grade").hidden = !remaining.length;
+    $("success").disabled = $("failure").disabled = gradeBusy;
+    $("episodes").innerHTML = rows
+      .map((ep) => {
+        const g = grade(ep);
+        return `<span>#${esc(ep.episodeIndex)} ${g ? (g.successRate ? "成功" : "失败") + " · " + esc(stages[g.parameters.stage] || "") : "待标记"} (${esc(ep.durationS)}s)</span>`;
+      })
+      .join("");
+  }
+  function paintLog(kind, lines) {
+    const element = $(kind + "-log");
+    const follow = element.scrollHeight - element.scrollTop - element.clientHeight < 24;
+    const value = lines.filter(Boolean).join("\n") || "暂无日志";
+    if (element.textContent === value) return;
+    element.textContent = value;
+    if (follow) element.scrollTop = element.scrollHeight;
+  }
+  function watchLog(kind, id) {
+    if (!$(kind + "-details").open || !globalThis.EventSource) id = null;
+    if ((streams[kind]?.id ?? null) === id) return streams[kind];
+    streams[kind]?.source.close();
+    streams[kind] = null;
+    text(kind + "-feed", "");
+    if (!id) return null;
+    const source = api.logStream(kind === "runner" ? "jobs" : "model-services", id);
+    const stream = { id, source };
+    streams[kind] = stream;
+    source.onmessage = ({ data }) => {
+      if (!alive() || streams[kind] !== stream) return;
+      stream.lines = JSON.parse(data);
+      text(kind + "-feed", "· 实时");
+      if (kind === "serve") serveLogs();
+      else paintLog(kind, stream.lines);
+    };
+    source.onerror = () => {
+      if (!alive() || streams[kind] !== stream) return;
+      stream.lines = null;
+      text(kind + "-feed", "· 轮询更新");
+      // A closed stream falls back to status/events until the panel is reopened.
+    };
+    return stream;
+  }
+  function serveLogs() {
+    const stream = watchLog("serve", service.logId && ["loading", "ready"].includes(service.state) ? service.logId : null);
+    paintLog("serve", [...(stream?.lines || service.logs || []), service.message]);
+  }
+  async function logs() {
+    const stream = watchLog("runner", job?.id || null);
+    if (stream?.lines || logBusy || !$("runner-details").open) return;
+    if (!lastJob) return paintLog("runner", []);
+    const id = lastJob.id;
+    logBusy = true;
+    try {
+      const events = await api.getJobEvents(id);
+      if (alive() && lastJob?.id === id && !streams.runner?.lines)
+        paintLog("runner", events.map((e) => e.message || e.type));
+    } catch (e) {
+      if (alive() && lastJob?.id === id && !streams.runner?.lines) paintLog("runner", [e.message]);
+    } finally {
+      logBusy = false;
+    }
+  }
+  function sync() {
+    if (!alive()) return;
+    stationOptions();
+    const active = state.jobs.find(
+      (j) => j.kind === "model.deployment" && j.stationId === $("station").value && activeJobStatuses.has(j.status),
+    );
+    const attaching = active && active.id !== job?.id;
+    const leavingSnapshot = !active && job?.spec.effectiveConfig?.sections;
+    if (attaching || !active) streamedPhase = streamedIndex = undefined;
+    job = active;
+    if (job) lastJob = job;
+    else if (lastJob) lastJob = state.jobs.find((j) => j.id === lastJob.id) || lastJob;
+    const current = ready().find((m) => m.id === model?.id);
+    if (
+      !active &&
+      !selectionTouched &&
+      !busy &&
+      !resident &&
+      ((!model?.servingDefaults && current?.servingDefaults) || (!model?.deploymentProfile && current?.deploymentProfile))
+    ) {
+      model = current;
+      applyServingDefaults();
+      ++version;
+      lastCheck = 0;
+    }
+    if (attaching) {
+      if (model?.id !== job.spec.modelId) selectModel(job.spec.modelId);
+      const fx = job.spec.fluxvlaSpec || {};
+      const path = fx.profile || $("profile").value;
+      profileOptions(path);
+      $("mode").value = fx.dryRun ? "dry-run" : fx.mode || "rollout";
+      const frozen = job.spec.effectiveConfig;
+      const profile = frozen?.sections ? { sections: frozen.sections, sha256: frozen.profileSha256,
+        explicitPolicyKeys: Object.keys(frozen.sections.policy) } : activeProfile(path);
+      chooseProfile(profile);
+      if (!profile?.sections && isFlux(model)) {
+        const id = job.id;
+        api.getFluxvlaProfiles({profile:path}).then(({selected}) => {
+          if (alive() && job?.id === id && selected) chooseProfile(selected, false);
+        }).catch((err) => { if (alive() && job?.id === id) showToast(err.message); });
+      }
+      edits = { ...fx.configOverrides };
+      const deployed = {
+        "robot.control_hz": fx.configOverrides?.["robot.control_hz"] ?? job.spec.fps,
+        "session.max_steps": fx.configOverrides?.["session.max_steps"] ?? Math.round(job.spec.fps * job.spec.duration),
+        "robot.return_to_zero_on_exit": fx.configOverrides?.["robot.return_to_zero_on_exit"] ?? fx.returnToZeroOnExit,
+        "trajectory.inference_mode": fx.configOverrides?.["trajectory.inference_mode"] ?? fx.inferenceMode,
+        "trajectory.rtc_method": fx.configOverrides?.["trajectory.rtc_method"] ?? fx.rtcMethod,
+        "trajectory.rtc_use_vjp": fx.configOverrides?.["trajectory.rtc_use_vjp"] ?? fx.rtcUseVjp,
+        "cameras.head_serial": job.spec.resolvedCameras?.head,
+        "cameras.wrist_serial": job.spec.resolvedCameras?.wrist,
+      };
+      for (const [k, v] of Object.entries(deployed)) if (v != null) setEdit(k, v);
+      const ep = job.runtime?.episodeOptions || {};
+      for (const [k, v] of [
+        ["session.max_steps", ep.maxSteps],
+        ["robot.return_to_zero_on_exit", ep.returnToZeroOnExit],
+        ["robot.open_gripper_on_start", ep.openGripperOnStart],
+      ]) {
+        if (v !== undefined) setEdit(k, v);
+      }
+      lastTask = job.runtime?.currentTask || job.spec.task;
+      $("task").value = lastTask;
+      $("topology").value = job.spec.serveMode && job.spec.serveMode !== "local_ipc" ? "remote_tcp" : "local_ipc";
+      $("address").value = fx.endpoint || "";
+      $("device").value = job.spec.device || "";
+      drawer(false);
+      drawFields();
+    } else if (leavingSnapshot && activeProfile()) {
+      chooseProfile(activeProfile(), false);
+    } else if (
+      !hydrated &&
+      current?.deploymentProfile?.sections &&
+      !loadingProfile &&
+      $("profile").value === (current.fluxvlaSpec?.profile || current.deploymentProfile.relativePath)
+    ) {
+      model = current;
+      chooseProfile(current.deploymentProfile, !job);
+    }
+    const disk = current?.deploymentProfile;
+    if (!job && !loadingProfile && disk?.sha256 && $("profile").value === (current.fluxvlaSpec?.profile || disk.relativePath)) {
+      // A manual read can be newer than the last /models poll. Wait for it to catch up.
+      if (disk.sha256 !== previousPollSha) {
+        previousPollSha = null;
+        const changed = disk.sha256 !== loadedProfileSha;
+        $("yaml-stale").hidden = !changed;
+        if (changed && !resident && !busy && !Object.keys(edits).length) {
+          model = current;
+          chooseProfile(disk, false);
+          showToast("检测到磁盘 YAML 已更新，已自动同步");
+        }
+      }
+    } else if (job) $("yaml-stale").hidden = true;
+    if (job?.runtime?.currentTask && job.runtime.currentTask !== lastTask) {
+      if (document.activeElement !== $("task") && $("task").value === lastTask) $("task").value = job.runtime.currentTask;
+      lastTask = job.runtime.currentTask;
+    }
+    const sig = JSON.stringify(serials().sort());
+    if (serialSignature !== sig) {
+      serialSignature = sig;
+      for (const role of ["head", "wrist"]) {
+        const key = "cameras." + role + "_serial";
+        const field = $("fields").querySelector(`[data-config="${key}"]`);
+        if (!field) continue;
+        const current = values()[key];
+        const choices = [...new Set([current, ...serials()].filter(Boolean))];
+        field.innerHTML = choices.map((v) => option(v, v, v === current)).join("");
+      }
+    }
+    // Agent 领取任务前还没有可订阅的预览，等 Runner 连接成功再打开实时流。
+    r.preview.attach(job?.spec.fluxvlaSpec?.cockpitSession && job.status === "running" ? job.id : null);
+    episodes();
+    drawStatus();
+    void pollService();
+    void logs();
+    text("history-tab", `评测分析与历史复盘 (${state.evalRuns.length})`);
+    const historySig = JSON.stringify([
+      state.evalRuns,
+      state.jobs.filter((j) => ["model.deployment", "eval.analysis"].includes(j.kind)),
+    ]);
+    if (!$("history").hidden && lastHistory !== historySig && !$("history").contains(document.activeElement)) {
+      lastHistory = historySig;
+      $("history").innerHTML = renderEvalReviewSection();
+      bindEvalReviewEvents({ refreshData, renderAndBind });
+    }
+  }
+  async function control(command) {
+    if (!job) return;
+    const b = spec(),
+      payload =
+        command === "start_episode"
+          ? {
+              task: b.task,
+              maxSteps: b.maxSteps,
+              returnToZeroOnExit: b.fluxvlaSpec.returnToZeroOnExit,
+              openGripperOnStart: values()["robot.open_gripper_on_start"],
+            }
+          : command === "update_task"
+            ? { task: b.task }
+            : {};
+    controlBusy = true;
+    drawStatus();
+    try {
+      await api.controlLerobotJob(job.id, command, payload);
+      await refreshData({ silent: true });
+    } finally {
+      controlBusy = false;
+      if (alive()) drawStatus();
+    }
+  }
+  async function grade(success) {
+    if (gradeBusy) return;
+    const ep = lastJob?.runtime?.episodes?.find((e) => e.episodeIndex === +$("grade-episode").value);
+    if (!ep) return;
+    const stage = $("stage").value,
+      fx = lastJob.spec.fluxvlaSpec;
+    gradeBusy = true;
+    episodes();
+    try {
+      await api.createEvalRun({
+        modelId: lastJob.spec.modelId,
+        stationId: lastJob.stationId,
+        taskName: ep.task,
+        name: `${lastJob.spec.modelName} · #${ep.episodeIndex}`,
+        mode: fx.dryRun ? "sim" : fx.mode === "dagger" ? "dagger" : "real",
+        parameters: {
+          deploymentJobId: lastJob.id,
+          episodeIndex: ep.episodeIndex,
+          stage,
+          directory: ep.directory,
+          durationS: ep.durationS,
+        },
+        funnelSummary: { [stage]: 1 },
+        rollouts: [
+          {
+            episodeIndex: ep.episodeIndex,
+            task: ep.task,
+            success,
+            humanSteps: ep.humanSteps,
+            zeroInterventionSuccess: success && (ep.humanSteps === 0 || fx.mode === "rollout"),
+            totalSteps: ep.steps,
+            funnelStage: stage,
+          },
+        ],
+      });
+      await refreshData({ silent: true });
+    } finally {
+      gradeBusy = false;
+      if (alive()) episodes();
+    }
+  }
+  $("model").onchange = () => {
+    lastJob = null;
+    sessionStorage.setItem(storageKey, $("model").value);
+    selectModel($("model").value);
+    sync();
+  };
+  async function readProfile(refresh) {
+    const path = $("profile").value,
+      token = ++profileRequest;
+    ++version;
+    loadingProfile = true;
+    if (!refresh) hydrated = false;
+    drawStatus();
+    try {
+      const result = await api.getFluxvlaProfiles({ profile: path });
+      if (alive() && profileRequest === token && !job) {
+        const changed = result.selected.sha256 !== loadedProfileSha;
+        const polled = ready().find((m) => m.id === model.id)?.deploymentProfile?.sha256;
+        previousPollSha = polled !== result.selected.sha256 ? polled : null;
+        if (!refresh && !resident) selectionTouched = false;
+        chooseProfile(result.selected, !refresh);
+        detached = false;
+        if (refresh) showToast(changed ? "已重新读取最新 YAML 配置" : "YAML 内容未变化");
+      }
+    } catch (e) {
+      if (alive() && profileRequest === token) {
+        if (!refresh && !job) chooseProfile(null);
+        showToast(e.message);
+      }
+    } finally {
+      if (alive() && profileRequest === token) {
+        loadingProfile = false;
+        sync();
+      }
+    }
+  }
+  $("profile").onchange = () => readProfile(false);
+  on("reload", () => readProfile(true));
+  $("fields").onclick = ({ target }) => {
+    if (!target.dataset.syncFrom || job || busy || !hydrated) return;
+    try {
+      const changes = syncCameraExposure(cameraSettings(values(), devices()), target.dataset.syncFrom);
+      for (const [key, value] of Object.entries(changes)) setEdit(key, value);
+      drawFields();
+      showToast("已同步曝光时长和增益，下次连接生效");
+    } catch (error) {
+      showToast(error.message);
+    }
+  };
+  $("fields").onchange = ({ target }) => {
+    const { config: k, type } = target.dataset;
+    if (!k) return;
+    const v =
+      target.value === "" && type === "number"
+        ? k === "cameras.power_line_frequency"
+          ? base[k]
+          : null
+        : type === "number"
+          ? Number(target.value)
+          : type === "boolean"
+            ? target.value === "true"
+            : target.value;
+    setEdit(k, v);
+    // Keep the sync button mounted when clicking it commits a camera input on blur.
+    if (k.startsWith("cameras.")) summary();
+    else drawFields();
+  };
+  $("mode").onchange = () => {
+    $("authorize").checked = false;
+    drawFields();
+  };
+  for (const key of ["station", "device", "topology", "address"])
+    $(key).onchange = () => {
+      version++;
+      selectionTouched = true;
+      resident = null;
+      service = { state: "stopped" };
+      detached = false;
+      lastCheck = 0;
+      $("authorize").checked = false;
+      sync();
+      summary();
+    };
+  $("authorize").onchange = drawStatus;
+  $("task").oninput = summary;
+  root.querySelectorAll("[data-tab]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        tab = +b.dataset.tab;
+        displayTab();
+      }),
+  );
+  on("drawer-toggle", () => drawer($("drawer").hidden));
+  on("hw-check", checkHardware);
+  on("hw-autofill-cams", () => {
+    const mapping = hardwareStatus().autofill;
+    if (!mapping || $("hw-autofill-cams").disabled) return;
+    for (const [role, serial] of Object.entries(mapping)) setEdit("cameras." + role + "_serial", serial);
+    drawFields();
+  });
+  on("restore", () => {
+    edits = {};
+    drawFields();
+  });
+  on("serve-start", () => serve("start"));
+  on("serve-stop", () => serve("stop"));
+  on("restart", () => serve("restart"));
+  on("live-tab", () => {
+    state.evalCockpitTab = "live";
+    $("live").hidden = false;
+    $("history").hidden = true;
+  });
+  on("history-tab", () => {
+    state.evalCockpitTab = "history";
+    $("history").hidden = false;
+    $("live").hidden = true;
+    sync();
+  });
+  on("connect", async () => {
+    const b = spec();
+    if (!b.confirmMotion || job || busy) return;
+    busy = true;
+    drawStatus();
+    try {
+      const created = await api.createDeployment(
+        isFlux(model)
+          ? b
+          : {
+              modelId: b.modelId,
+              stationId: b.stationId,
+              task: b.task,
+              confirmMotion: true,
+              fps: Number($("legacy-fps").value),
+              duration: Number($("legacy-duration").value),
+            },
+      );
+      state.jobs = [created, ...state.jobs.filter((j) => j.id !== created.id)];
+      $("authorize").checked = false;
+      if (alive()) sync();
+      await refreshData({ silent: true });
+    } finally {
+      busy = false;
+      if (alive()) drawStatus();
+    }
+  });
+  on("disconnect", async () => {
+    if (job) await api.stopJob(job.id);
+    await refreshData({ silent: true });
+  });
+  for (const [id, cmd] of [
+    ["start", "start_episode"],
+    ["end", "end_episode"],
+    ["hold", "emergency_hold"],
+    ["update", "update_task"],
+  ])
+    on(id, () => control(cmd));
+  on("success", () => grade(true));
+  on("failure", () => grade(false));
+  $("runner-details").ontoggle = logs;
+  $("serve-details").ontoggle = serveLogs;
+  const presets = [
+    ...new Set(
+      [
+        ...ready().map((m) => m.taskName),
+        "Pick up the apple and place it on the white plate.",
+        "Pick the white cylindrical bottle up and set it onto the blue pad",
+      ].filter(Boolean),
+    ),
+  ];
+  $("presets").innerHTML = presets.map((t) => `<button data-task="${esc(t)}">${esc(t)}</button>`).join("");
+  $("presets").onclick = (e) => {
+    if (e.target.dataset.task) {
+      $("task").value = e.target.dataset.task;
+      summary();
+    }
+  };
+  stationOptions();
+  const id = sessionStorage.getItem(storageKey);
+  selectModel(ready().some((m) => m.id === id) ? id : ready()[0]?.id);
+  sync();
+  api
+    .getFluxvlaProfiles()
+    .then((result) => {
+      if (!alive()) return;
+      for (const item of result.profiles) if (!profiles.has(item.profile)) profiles.set(item.profile, item);
+      const path = $("profile").value;
+      profileOptions(path);
+      const profile = activeProfile(path);
+      if (!hydrated && !loadingProfile) chooseProfile(profile, !job);
+      else if (!selectionTouched && !resident && !busy && !job && profile) applyServingDefaults(profile);
+      sync();
+    })
+    .catch((e) => {
+      if (alive()) showToast(e.message);
     });
-  });
-
-  document.querySelector("#eval-analyze-form")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    const submit = form.querySelector("button[type=submit]");
-    submit.disabled = true;
-    try {
-      const modeVal = String(data.get("mode") || "auto");
-      const job = await api.analyzeEvalRun({
-        sourceDir: String(data.get("sourceDir") || "").trim(),
-        modelId: String(data.get("modelId") || "").trim(),
-        mode: modeVal === "auto" ? null : modeVal,
-        name: String(data.get("name") || "").trim() || null,
-        stationId: state.selectedStationId || state.boundStationId || null,
-      });
-      await refreshData({ silent: true, forceRender: true });
-      showToast(`已启动评测分析任务 ${job.id}，完成后将出现在评测批次列表`);
-    } catch (error) {
-      showToast(`启动评测分析失败：${error.message}`);
-    } finally {
-      submit.disabled = false;
-    }
-  });
-
-  document.querySelector("#dagger-register-form")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const evalId = form.dataset.daggerEvalId;
-    const data = new FormData(form);
-    const submit = form.querySelector("button[type=submit]");
-    submit.disabled = true;
-    try {
-      const ds = await api.registerDaggerDataset(evalId, {
-        datasetDir: String(data.get("datasetDir") || "").trim(),
-        name: String(data.get("name") || "").trim() || null,
-      });
-      await reloadEvalPreservingScroll(evalId);
-      showToast(`DAgger 纠偏数据集 ${ds.id} 已入库并关联到本轮评测`);
-    } catch (error) {
-      showToast(`登记 DAgger 数据集失败：${error.message}`);
-    } finally {
-      submit.disabled = false;
-    }
-  });
-
-  document.querySelector("#model-deploy-form")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    const stationId = String(data.get("stationId") || "");
-    const task = String(data.get("task") || "").trim();
-    if (!stationId || !task || data.get("confirmMotion") !== "on") return;
-    const submit = form.querySelector("button[type=submit]");
-    submit.disabled = true;
-    try {
-      const job = await api.createDeployment({
-        modelId: String(data.get("modelId") || ""),
-        stationId,
-        task,
-        duration: Number(data.get("duration") || 60),
-        fps: Number(data.get("fps") || 30),
-        confirmMotion: true,
-      });
-      await refreshData({ silent: true, forceRender: true });
-      showToast(`部署任务 ${job.id} 已创建，等待工位 Agent 启动`);
-    } catch (error) {
-      showToast(`创建部署失败：${error.message}`);
-    } finally {
-      submit.disabled = false;
-    }
-  });
-
-  document.querySelectorAll("[data-job-stop]").forEach((button) => button.addEventListener("click", async () => {
-    const jobId = button.dataset.jobStop;
-    if (!jobId || !window.confirm("确认停止这次模型部署？")) return;
-    button.disabled = true;
-    try {
-      await api.stopJob(jobId);
-      await refreshData({ silent: true, forceRender: true });
-      showToast("部署停止请求已发送");
-    } catch (error) {
-      showToast(`停止部署失败：${error.message}`);
-      button.disabled = false;
-    }
-  }));
-};
+}
