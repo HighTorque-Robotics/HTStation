@@ -6,11 +6,13 @@ import { createAppServer } from "./app.mjs";
 import { MockRoboTwinAdapter } from "./adapters/robotwin.mjs";
 import { AuthService } from "./auth-service.mjs";
 import { DataService } from "./data-service.mjs";
+import { DistributionOverlayService } from "./distribution-overlay-service.mjs";
 import { EvalService } from "./eval-service.mjs";
 import { FluxvlaServingManager } from "./fluxvla-serving-manager.mjs";
 import { JobService } from "./job-service.mjs";
 import { ModelAuditService } from "./model-audit-service.mjs";
 import { QcService } from "./qc-service.mjs";
+import { RolloutPlayerService } from "./rollout-player-service.mjs";
 import { createInitialState, robotwinCatalog } from "./seed.mjs";
 import { JsonStore } from "./store.mjs";
 import { PostgresStore } from "./postgres-store.mjs";
@@ -123,6 +125,8 @@ export const createHTStation = async ({
   const qcService = new QcService({ store, dataRoot });
   const modelAuditService = new ModelAuditService({ store, dataRoot });
   const evalService = new EvalService({ store, dataRoot });
+  const rolloutPlayerService = new RolloutPlayerService({ evalService });
+  const distributionOverlayService = new DistributionOverlayService({ store, evalService, qcService, dataRoot });
   const fluxvlaServing = new FluxvlaServingManager({ ...fluxvlaOptions, store, dataRoot });
   const service = new JobService({
     fluxvlaServing,
@@ -143,15 +147,27 @@ export const createHTStation = async ({
     : null;
   lifecycleTimer?.unref();
   if (recoverInterrupted) await service.recoverInterruptedJobs();
-  const server = createAppServer({ root, service, auth, storage, qcService, modelAuditService, evalService });
+  const server = createAppServer({
+    root,
+    service,
+    auth,
+    storage,
+    qcService,
+    modelAuditService,
+    evalService,
+    rolloutPlayerService,
+    distributionOverlayService,
+  });
 
   return {
     adapter,
     auth,
+    distributionOverlayService,
     evalService,
     fluxvlaServing,
     modelAuditService,
     qcService,
+    rolloutPlayerService,
     server,
     service,
     storage,

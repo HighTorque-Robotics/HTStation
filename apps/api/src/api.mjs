@@ -220,15 +220,26 @@ export const requireJobStationAccess = (user, job) => {
   );
 };
 
-export const createApiHandler = (service, auth, storage, { qcService = null, modelAuditService = null, evalService = null } = {}) => async (request, response) => {
+export const createApiHandler = (
+  service,
+  auth,
+  storage,
+  {
+    qcService = null,
+    modelAuditService = null,
+    evalService = null,
+    rolloutPlayerService = null,
+    distributionOverlayService = null,
+  } = {},
+) => async (request, response) => {
   const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
   if (!url.pathname.startsWith("/api/")) return false;
 
   if (request.method === "OPTIONS") {
     response.writeHead(204, {
-      Allow: "GET, POST, PUT, DELETE, OPTIONS",
+      Allow: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, X-HTStation-Agent-Token, X-HTStation-Reporter-Token",
-      "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
     });
     response.end();
     return true;
@@ -771,6 +782,23 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
       }
       if (request.method === "GET" && segments.length === 4) {
         sendJson(response, 200, { data: await evalService.getEvalRun(segments[3]) });
+        return true;
+      }
+      if (request.method === "GET" && segments.length === 5 && segments[4] === "distribution-overlay" && distributionOverlayService) {
+        const data = await distributionOverlayService.computeOverlay(segments[3], {
+          datasetId: url.searchParams.get("datasetId") || null,
+        });
+        sendJson(response, 200, { data });
+        return true;
+      }
+      if (request.method === "GET" && segments.length === 7 && segments[4] === "rollouts" && segments[6] === "telemetry" && rolloutPlayerService) {
+        const data = await rolloutPlayerService.getRolloutTelemetry(segments[3], segments[5]);
+        sendJson(response, 200, { data });
+        return true;
+      }
+      if (request.method === "GET" && segments.length === 8 && segments[4] === "rollouts" && segments[6] === "video" && rolloutPlayerService) {
+        const videoPath = await rolloutPlayerService.resolveRolloutVideoPath(segments[3], segments[5], segments[7]);
+        await sendFile(request, response, videoPath);
         return true;
       }
       if (request.method === "PATCH" && segments.length === 6 && segments[4] === "rollouts") {

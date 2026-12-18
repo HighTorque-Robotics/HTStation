@@ -57,3 +57,10 @@
 
 - `GET /model-services/{logId}/logs` 使用 `start` 或 `status` 返回的 `logId`。中心服务推送最近 40 行 stdout 和 stderr。工位 Agent 合并短时间内的输出，约每 200 ms 上报有变更的最近 30 行。复用外部进程时只能显示探测结果，进程输出在原启动终端查看。
 - `GET /jobs/{jobId}/logs` 推送最近 100 条部署事件的消息，包含 Runner 标准输出、错误和阶段变化。操作员限当前绑定工位。日志流不可用时，执行舱回退到状态和事件接口轮询。
+
+## 评测复盘、多模态同步回放与分布包络对比
+
+- `POST /jobs/{id}/stop` 同时支持终止进行中的本地分析子进程任务（`dataset.qc`、`model.audit`、`eval.analysis`），将其标记为 `cancelled` 并跳过后续报告写入。
+- `GET /eval-runs/{evalRunId}/rollouts/{rolloutId}/telemetry` 解析单条 Rollout 的 `rollout.jsonl`、`episode_meta.json`、`parameters.json` 及 `cam_*/frames.jsonl`，返回 7 轴目标/实测关节序列、跟踪偏差、控制来源区间（`policy` / `human` / `braking` / `hold`）、异步推理预测锚点与可用相机列表。
+- `GET /eval-runs/{evalRunId}/rollouts/{rolloutId}/video/{cameraId}` 安全校验路径不越出 `sourceDir` 后，以 `video/mp4` 和 HTTP `Range` (`206 Partial Content`) 流式传输对应相机（如 `cam_high`、`cam_left_wrist`、`main`）的录制视频。
+- `GET /eval-runs/{evalRunId}/distribution-overlay?datasetId=<optional>` 将评测批次实测关节状态（`measured_positions`）与参照训练集统计量（`meta/stats.json`、质检 `normStatsAudit.current` 或模型 `dataset_statistics.json` / `norm_stats.json`）的 `[q01, q99]`（或 `[min, max]`）区间做逐轴客观分位数与越界步数对比，支持按单条 Rollout 叠加查看。

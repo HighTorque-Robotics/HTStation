@@ -108,8 +108,24 @@ const attachPreviewProxy = (server, auth) => {
   };
 };
 
-export const createAppServer = ({ root, service, auth, storage, qcService = null, modelAuditService = null, evalService = null }) => {
-  const handleApi = createApiHandler(service, auth, storage, { qcService, modelAuditService, evalService });
+export const createAppServer = ({
+  root,
+  service,
+  auth,
+  storage,
+  qcService = null,
+  modelAuditService = null,
+  evalService = null,
+  rolloutPlayerService = null,
+  distributionOverlayService = null,
+}) => {
+  const handleApi = createApiHandler(service, auth, storage, {
+    qcService,
+    modelAuditService,
+    evalService,
+    rolloutPlayerService,
+    distributionOverlayService,
+  });
   const server = createServer((request, response) => {
     void handleApi(request, response)
       .then((handled) => {

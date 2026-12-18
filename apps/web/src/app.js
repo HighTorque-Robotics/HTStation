@@ -614,6 +614,9 @@ const renderAndBind = () => {
   cleanupCaptureRuntime();
   cleanupTrajectoryRuntime();
   cleanupEvalCockpitRuntime();
+  if (state.currentView !== "eval") {
+    document.querySelectorAll("body > #rollout-sync-player-modal").forEach((el) => el.remove());
+  }
   const renderView = () => {
     renderApp();
     syncShellChrome();
@@ -640,7 +643,7 @@ const renderAndBind = () => {
   else startAgentStatusPolling();
 };
 
-const isModalOpen = () => Boolean(document.querySelector(".modal-backdrop:not(.hidden)"));
+const isModalOpen = () => Boolean(document.querySelector(".modal-backdrop:not(.hidden), #rollout-sync-player-modal"));
 const isUserContextMenuOpen = () => Boolean(document.querySelector("#user-context-menu:not(.hidden)"));
 const hasFocusedForm = () => Boolean(document.querySelector("form:focus-within"));
 const hasActiveTextSelection = () => {

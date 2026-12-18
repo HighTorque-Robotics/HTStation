@@ -1,4 +1,14 @@
 import { api } from "../api.js";
+import {
+  bindDistributionOverlayEvents,
+  invalidateDistributionOverlayCache,
+  renderDistributionOverlayTab,
+} from "../components/distribution-overlay-panel.js";
+import {
+  bindRolloutSyncPlayerEvents,
+  openRolloutSyncPlayer,
+  renderRolloutSyncPlayerModal,
+} from "../components/rollout-sync-player.js";
 import { activeJobStatuses, state } from "../state.js";
 import {
   escapeHtml,
@@ -119,6 +129,7 @@ const renderFunnelTab = (run, detail) => {
       </div>
       <div class="qc-verdict-actions">
         <button type="button" class="ghost-button compact" data-eval-tab="wall">查看 6 帧对比墙</button>
+        <button type="button" class="ghost-button compact" data-eval-tab="overlay">分布包络对比</button>
         <button type="button" class="secondary-button compact" data-eval-tab="cli">登记 DAgger 回流数据</button>
       </div>
     </div>
@@ -290,6 +301,7 @@ const renderWallTab = (run, detail, canManage) => {
               ${ro.actionQuality?.inferenceLatencyP50Ms != null ? `<span>推理 ${ro.actionQuality.inferenceLatencyP50Ms}ms</span>` : ""}
               ${ro.actionQuality?.peakLiftM != null ? `<span>抬升 ${(ro.actionQuality.peakLiftM * 100).toFixed(1)}cm</span>` : ""}
               ${ro.actionQuality?.durationSec != null ? `<span>时长 ${ro.actionQuality.durationSec}s</span>` : ""}
+              <button type="button" class="secondary-button compact" data-open-rollout-player="${escapeHtml(ro.rolloutId)}" data-eval-id="${escapeHtml(run.id)}">${icon("play")}同步回放</button>
               ${canManage ? `
                 <button type="button" class="ghost-button compact" data-set-rollout-success="true" data-eval-id="${escapeHtml(run.id)}" data-rollout-id="${escapeHtml(ro.rolloutId)}">标为成功</button>
                 <button type="button" class="ghost-button compact" data-set-rollout-success="false" data-eval-id="${escapeHtml(run.id)}" data-rollout-id="${escapeHtml(ro.rolloutId)}">标为失败</button>
@@ -321,7 +333,7 @@ const renderRolloutsTableTab = (run, detail, canManage) => {
   return `
     <section class="panel ds-table-panel">
       ${rollouts.length ? `<div class="qc-table-wrap borderless"><table class="ds-table">
-        <thead><tr><th>Rollout</th><th>结果</th><th>${hasGtFunnel ? "到达阶段" : "时长 / 步数"}</th><th>人工接管</th><th>时延 / 抬升</th><th>|J5| / |J6| P95</th><th>跟踪偏差 / 误差</th><th>标签与归因</th>${canManage ? `<th class="align-right">操作</th>` : ""}</tr></thead>
+        <thead><tr><th>Rollout</th><th>结果</th><th>${hasGtFunnel ? "到达阶段" : "时长 / 步数"}</th><th>人工接管</th><th>时延 / 抬升</th><th>|J5| / |J6| P95</th><th>跟踪偏差 / 误差</th><th>标签与归因</th><th class="align-right">操作</th></tr></thead>
         <tbody>${rollouts.map((ro) => `<tr class="${ro.success === false ? "row-flagged" : ""}">
           <td><strong>${escapeHtml(ro.rolloutId)}</strong><small style="display:block;color:var(--text-muted)">${escapeHtml(ro.task || "--")}</small></td>
           <td>${rolloutStatusBadge(ro)}</td>
@@ -331,11 +343,14 @@ const renderRolloutsTableTab = (run, detail, canManage) => {
           <td>${ro.actionQuality?.absJ5P95 ?? "--"} / ${ro.actionQuality?.absJ6P95 ?? "--"}</td>
           <td>${ro.actionQuality?.trackingErrorP95Rad != null ? `${ro.actionQuality.trackingErrorP95Rad} rad` : (ro.endpointErrorMm != null ? `${ro.endpointErrorMm} mm` : "--")}</td>
           <td>${(ro.attributionTags || []).map((t) => `<span class="qc-chip warn">${escapeHtml(t)}</span>`).join(" ") || "--"}</td>
-          ${canManage ? `<td class="align-right">
-            <button type="button" class="ghost-button compact" data-set-rollout-success="true" data-eval-id="${escapeHtml(run.id)}" data-rollout-id="${escapeHtml(ro.rolloutId)}">成功</button>
-            <button type="button" class="ghost-button compact" data-set-rollout-success="false" data-eval-id="${escapeHtml(run.id)}" data-rollout-id="${escapeHtml(ro.rolloutId)}">失败</button>
-            <button type="button" class="ghost-button compact" data-edit-attribution="${escapeHtml(ro.rolloutId)}" data-eval-id="${escapeHtml(run.id)}" data-current-tags="${escapeHtml((ro.attributionTags || []).join(", "))}">归因</button>
-          </td>` : ""}
+          <td class="align-right">
+            <button type="button" class="secondary-button compact" data-open-rollout-player="${escapeHtml(ro.rolloutId)}" data-eval-id="${escapeHtml(run.id)}">同步回放</button>
+            ${canManage ? `
+              <button type="button" class="ghost-button compact" data-set-rollout-success="true" data-eval-id="${escapeHtml(run.id)}" data-rollout-id="${escapeHtml(ro.rolloutId)}">成功</button>
+              <button type="button" class="ghost-button compact" data-set-rollout-success="false" data-eval-id="${escapeHtml(run.id)}" data-rollout-id="${escapeHtml(ro.rolloutId)}">失败</button>
+              <button type="button" class="ghost-button compact" data-edit-attribution="${escapeHtml(ro.rolloutId)}" data-eval-id="${escapeHtml(run.id)}" data-current-tags="${escapeHtml((ro.attributionTags || []).join(", "))}">归因</button>
+            ` : ""}
+          </td>
         </tr>`).join("")}</tbody>
       </table></div>` : `<div class="qc-empty-state"><span>${icon("layers")}</span><h3>暂无 Rollout 明细</h3></div>`}
     </section>
@@ -383,7 +398,7 @@ const profileSubtitleHtml = (parameters = {}) => {
 export const renderEvalWorkbench = (run) => {
   const detail = state.evalRunCache?.[run.id]?.detail || null;
   const canManage = ["admin", "operator"].includes(state.currentUser?.role);
-  const activeTab = ["funnel", "wall", "rollouts", "cli"].includes(state.evalDetailTab) ? state.evalDetailTab : "funnel";
+  const activeTab = ["funnel", "wall", "overlay", "rollouts", "cli"].includes(state.evalDetailTab) ? state.evalDetailTab : "funnel";
   const model = (state.modelAssets || []).find((m) => m.id === run.modelId);
 
   return `
@@ -413,6 +428,7 @@ export const renderEvalWorkbench = (run) => {
       <nav class="ds-wb-tabs" role="tablist" aria-label="评测与 DAgger 工作台视图">
         <button type="button" class="ds-wb-tab ${activeTab === "funnel" ? "active" : ""}" data-eval-tab="funnel">${(detail?.funnelSummary || run.funnelSummary)?.hasGroundTruthFunnel ? "阶段漏斗与切片" : "结果分布与切片"}</button>
         <button type="button" class="ds-wb-tab ${activeTab === "wall" ? "active" : ""}" data-eval-tab="wall">6 帧对比墙<span class="tab-pill">${run.rolloutCount || 0}</span></button>
+        <button type="button" class="ds-wb-tab ${activeTab === "overlay" ? "active" : ""}" data-eval-tab="overlay">分布包络对比 (q01–q99)</button>
         <button type="button" class="ds-wb-tab ${activeTab === "rollouts" ? "active" : ""}" data-eval-tab="rollouts">Rollout 明细与归因<span class="tab-pill">${run.rolloutCount || 0}</span></button>
         <button type="button" class="ds-wb-tab ${activeTab === "cli" ? "active" : ""}" data-eval-tab="cli">deployPC 上报与 DAgger 回流</button>
       </nav>
@@ -422,10 +438,13 @@ export const renderEvalWorkbench = (run) => {
           ? renderFunnelTab(run, detail)
           : activeTab === "wall"
             ? renderWallTab(run, detail, canManage)
-            : activeTab === "rollouts"
-              ? renderRolloutsTableTab(run, detail, canManage)
-              : renderEvalCliDaggerTab(run, canManage)}
+            : activeTab === "overlay"
+              ? renderDistributionOverlayTab(run)
+              : activeTab === "rollouts"
+                ? renderRolloutsTableTab(run, detail, canManage)
+                : renderEvalCliDaggerTab(run, canManage)}
       </div>
+      ${renderRolloutSyncPlayerModal({ canManage })}
     </div>
   `;
 };
@@ -452,7 +471,7 @@ export const renderEvalReviewSection = () => {
     </section>
 
     <section class="panel ds-directory-panel">
-      <div class="panel-heading"><div><span>评测批次列表</span><small>点击任意批次进入全宽复盘工作台（客观结果分布、多维切片、6 帧时间点对比墙、在线判定与 DAgger 回流）</small></div></div>
+      <div class="panel-heading"><div><span>评测批次列表</span><small>点击任意批次进入全宽复盘工作台（客观结果分布、多维切片、6 帧对比墙、单条多模态同步回放、训练集 q01–q99 分布对比与 DAgger 回流）</small></div></div>
       ${evalRuns.length ? `<div class="qc-table-wrap borderless"><table class="ds-table">
         <thead><tr><th>评测批次 / 任务</th><th>模型 / YAML 快照</th><th>模式</th><th>Rollout 数</th><th>总成功率</th><th>零介入自主率</th><th class="align-right">操作</th></tr></thead>
         <tbody>${evalRuns.map((run) => {
@@ -491,7 +510,7 @@ export const renderEvalReviewSection = () => {
       </div>
     </section>` : ""}
 
-    ${deploymentJobs.length ? `<section class="panel ds-table-panel"><div class="panel-heading"><div><span>部署与评测分析任务记录</span><small>真机执行舱会话与本地评测目录解析任务</small></div></div><div class="qc-table-wrap borderless"><table class="ds-table"><thead><tr><th>任务</th><th>类型</th><th>工位</th><th>状态</th><th class="align-right">操作</th></tr></thead><tbody>${deploymentJobs.map((job) => `<tr><td><strong>${escapeHtml(job.name)}</strong><small style="display:block;color:var(--text-muted)">${escapeHtml(job.id)}</small></td><td><span class="ds-format-pill">${job.kind === "eval.analysis" ? "评测分析" : "真机部署"}</span></td><td>${escapeHtml(job.stationId || "--")}</td><td><span class="training-status ${modelJobStatusClass(job.status)}"><i></i>${modelJobStatusLabel(job.status)}</span></td><td class="align-right">${activeJobStatuses.has(job.status) && job.kind === "model.deployment" ? `<button class="table-action danger" data-job-stop="${escapeHtml(job.id)}">${icon("x")}停止</button>` : (job.evalRunId ? `<button type="button" class="ghost-button compact" data-open-eval-workbench="${escapeHtml(job.evalRunId)}">查看报告</button>` : "--")}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
+    ${deploymentJobs.length ? `<section class="panel ds-table-panel"><div class="panel-heading"><div><span>部署与评测分析任务记录</span><small>真机执行舱会话与本地评测目录解析任务</small></div></div><div class="qc-table-wrap borderless"><table class="ds-table"><thead><tr><th>任务</th><th>类型</th><th>工位</th><th>状态</th><th class="align-right">操作</th></tr></thead><tbody>${deploymentJobs.map((job) => `<tr><td><strong>${escapeHtml(job.name)}</strong><small style="display:block;color:var(--text-muted)">${escapeHtml(job.id)}</small></td><td><span class="ds-format-pill">${job.kind === "eval.analysis" ? "评测分析" : "真机部署"}</span></td><td>${escapeHtml(job.stationId || "--")}</td><td><span class="training-status ${modelJobStatusClass(job.status)}"><i></i>${modelJobStatusLabel(job.status)}</span></td><td class="align-right">${activeJobStatuses.has(job.status) && canManage ? `<button class="table-action danger" data-job-stop="${escapeHtml(job.id)}" data-job-kind="${escapeHtml(job.kind)}">${icon("x")}${job.kind === "eval.analysis" ? "取消" : "停止"}</button>` : (job.evalRunId ? `<button type="button" class="ghost-button compact" data-open-eval-workbench="${escapeHtml(job.evalRunId)}">查看报告</button>` : "--")}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
   </div>`;
 };
 
@@ -506,7 +525,34 @@ export const bindEvalReviewEvents = ({ refreshData, renderAndBind }) => {
 
   if (state.currentView === "eval" && state.evalDetailId) {
     ensureEvalDetailLoaded(state.evalDetailId);
+    if (state.evalDetailTab === "overlay") {
+      bindDistributionOverlayEvents(state.evalDetailId, { renderAndBind });
+    }
   }
+
+  document.querySelectorAll("[data-open-rollout-player]").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const evalId = btn.dataset.evalId || state.evalDetailId || "";
+      const rolloutId = btn.dataset.openRolloutPlayer || "";
+      if (!evalId || !rolloutId) return;
+      void openRolloutSyncPlayer(evalId, rolloutId, { renderAndBind });
+    });
+  });
+
+  bindRolloutSyncPlayerEvents({
+    refreshData,
+    renderAndBind,
+    onRolloutUpdated: async (_updated, { evalRunId } = {}) => {
+      if (evalRunId) {
+        invalidateDistributionOverlayCache(evalRunId);
+        const fresh = await api.getEvalRun(evalRunId);
+        state.evalRunCache[evalRunId] = fresh;
+        const { detail: _detail, ...summary } = fresh || {};
+        state.evalRuns = (state.evalRuns || []).map((r) => (r.id === evalRunId ? { ...r, ...summary } : r));
+      }
+    },
+  });
 
   document.querySelectorAll("[data-open-eval-workbench]").forEach((el) => {
     el.addEventListener("click", (event) => {
@@ -587,6 +633,7 @@ export const bindEvalReviewEvents = ({ refreshData, renderAndBind }) => {
 
   const reloadEvalPreservingScroll = async (evalId) => {
     const prevY = window.scrollY || 0;
+    invalidateDistributionOverlayCache(evalId);
     const freshDetail = await api.getEvalRun(evalId);
     state.evalRunCache[evalId] = freshDetail;
     await refreshData({ silent: true, forceRender: true });
@@ -704,14 +751,15 @@ export const bindEvalReviewEvents = ({ refreshData, renderAndBind }) => {
 
   document.querySelectorAll("[data-job-stop]").forEach((button) => button.addEventListener("click", async () => {
     const jobId = button.dataset.jobStop;
-    if (!jobId || !window.confirm("确认停止这次模型部署？")) return;
+    const isAnalysis = button.dataset.jobKind === "eval.analysis";
+    if (!jobId || !window.confirm(isAnalysis ? "确认取消这次评测目录分析任务？" : "确认停止这次模型部署？")) return;
     button.disabled = true;
     try {
       await api.stopJob(jobId);
       await refreshData({ silent: true, forceRender: true });
-      showToast("部署停止请求已发送");
+      showToast(isAnalysis ? "已取消评测分析任务" : "部署停止请求已发送");
     } catch (error) {
-      showToast(`停止部署失败：${error.message}`);
+      showToast(`${isAnalysis ? "取消分析" : "停止部署"}失败：${error.message}`);
       button.disabled = false;
     }
   }));

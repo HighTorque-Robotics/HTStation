@@ -210,6 +210,7 @@ export const closeRolloutSyncPlayer = ({ renderAndBind } = {}) => {
         // ignore
       }
     });
+    document.querySelectorAll("body > #rollout-sync-player-modal").forEach((el) => el.remove());
   }
   teardownActiveBindings();
   playerState.requestSeq += 1;
@@ -1001,7 +1002,20 @@ const drawTelemetryCanvas = (canvas, telemetry, currentTime, durationSec, select
 
 export const bindRolloutSyncPlayerEvents = ({ refreshData, renderAndBind, onRolloutUpdated } = {}) => {
   teardownActiveBindings();
-  if (!playerState.open || typeof document === "undefined") return;
+  if (typeof document === "undefined") return;
+  if (!playerState.open) {
+    document.querySelectorAll("body > #rollout-sync-player-modal").forEach((el) => el.remove());
+    return;
+  }
+
+  // Portal freshly rendered modal onto document.body so it escapes .workspace/.page stacking contexts
+  const inlineModal = document.querySelector(".ds-workbench #rollout-sync-player-modal");
+  if (inlineModal && document.body) {
+    document.querySelectorAll("body > #rollout-sync-player-modal").forEach((el) => {
+      if (el !== inlineModal) el.remove();
+    });
+    document.body.appendChild(inlineModal);
+  }
 
   const modal = document.getElementById("rollout-sync-player-modal");
   if (!modal) return;
