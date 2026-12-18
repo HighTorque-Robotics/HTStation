@@ -12,6 +12,7 @@ import {
   icon,
   isConvertedDataset,
   qcStatusLabel,
+  showToast,
   trajectorySourceLabel,
   trajectoryStatus,
 } from "../ui-helpers.js";
@@ -177,6 +178,7 @@ const renderQcReportTab = (selected, latestQc, qcDetail, activeQcJob, canEdit, o
         <label class="qc-inline-field"><span>Action Horizon</span><input type="number" min="1" max="500" value="${Number(state.qcActionHorizon) || 50}" data-qc-horizon /></label>
         <label class="qc-inline-field"><span>对照集 (norm_stats)</span><select data-qc-ref-dataset><option value="">不对比</option>${otherDatasets.map((item) => `<option value="${escapeHtml(item.id)}" ${state.qcReferenceDatasetId === item.id ? "selected" : ""}>${escapeHtml(item.name || item.id)} (${escapeHtml(item.format || "hdf5")})</option>`).join("")}</select></label>
         <button type="button" class="primary-button" data-run-qc="${escapeHtml(selected.id)}" ${activeQcJob || selected.status !== "ready" ? "disabled" : ""}>${icon("activity")}${activeQcJob ? `质检中 ${activeQcJob.progress?.percent ?? 0}%` : (latestQc ? "重新质检" : "运行入库质检")}</button>
+        ${activeQcJob ? `<button type="button" class="ghost-button compact" data-cancel-qc-job="${escapeHtml(activeQcJob.id)}">${icon("x")}取消</button>` : ""}
       </div>` : ""}
     </div>
   `;
@@ -638,7 +640,7 @@ const renderDatasetWorkbench = (selected) => {
         </div>
       </header>
 
-      ${activeQcJob ? `<div class="ds-wb-job-banner">${icon("activity")}<div><strong>入库质检执行中 (${escapeHtml(activeQcJob.id)})</strong><small>已扫描 ${activeQcJob.progress?.completed ?? 0} / ${activeQcJob.progress?.target ?? epCount} 条 Episode · ${activeQcJob.progress?.percent ?? 0}%</small></div></div>` : ""}
+      ${activeQcJob ? `<div class="ds-wb-job-banner">${icon("activity")}<div style="flex:1;min-width:0"><strong>入库质检执行中 (${escapeHtml(activeQcJob.id)})</strong><small>已扫描 ${activeQcJob.progress?.completed ?? 0} / ${activeQcJob.progress?.target ?? epCount} 条 Episode · ${activeQcJob.progress?.percent ?? 0}%</small></div>${canEdit ? `<button type="button" class="ghost-button compact" data-cancel-qc-job="${escapeHtml(activeQcJob.id)}">${icon("x")}取消</button>` : ""}</div>` : ""}
       ${activeConversionJob ? `<div class="ds-wb-job-banner">${icon("layers")}<div><strong>HDF5 → LeRobot v2.1 转换中 (${escapeHtml(activeConversionJob.id)})</strong><small>已完成 ${activeConversionJob.progress?.completed ?? 0} / ${activeConversionJob.progress?.target ?? epCount} 条 Episode · ${activeConversionJob.progress?.percent ?? 0}%</small></div></div>` : ""}
 
       <nav class="ds-wb-tabs" role="tablist" aria-label="数据集工作台视图">
@@ -815,4 +817,47 @@ export const renderTrajectoryPage = () => {
     </div>
     <section class="panel inspection-timeline-panel"><div class="inspection-timeline-meta"><span><strong data-inspection-frame>第 0 帧</strong> / ${frameCount || "--"}</span><span><strong data-inspection-time>00:00.0</strong> / ${formatDuration(duration)}</span><span>轨迹：${trajectoryStatus(hasTrajectory, hasTrajectory ? "可用" : "缺失")} · 视频：${trajectoryStatus(hasVideo, hasVideo ? "可用" : "缺失")}</span></div><input class="inspection-range" data-inspection-range type="range" min="0" max="${Math.max(frameCount - 1, 0)}" value="0" ${frameCount ? "" : "disabled"} /><div class="inspection-controls"><button class="primary-button" data-inspection-play>${icon("play")}播放</button><span>当前帧变化时，三维视图和视频窗口同步更新。</span></div></section>
   </div>`;
+};
+
+let latestQcRefreshData = null;
+let qcCancelDelegated = false;
+
+const cancelQcJobFromButton = async (button) => {
+  const jobId = button?.dataset?.cancelQcJob;
+  if (!jobId || button.disabled) return;
+  button.disabled = true;
+  try {
+    await api.stopJob(jobId);
+    showToast(`已取消质检任务 ${jobId}`);
+    await latestQcRefreshData?.({ silent: true, forceRender: true });
+  } catch (error) {
+    showToast(`取消质检任务失败：${error.message}`);
+    button.disabled = false;
+  }
+};
+
+const ensureQcCancelDelegation = () => {
+  if (qcCancelDelegated || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  qcCancelDelegated = true;
+  document.addEventListener("click", (event) => {
+    const button = event.target?.closest?.("[data-cancel-qc-job]");
+    if (!button || button.dataset.cancelBound === "1") return;
+    event.stopPropagation();
+    void cancelQcJobFromButton(button);
+  });
+};
+ensureQcCancelDelegation();
+
+export const bindDatasetQcCancelEvents = ({ refreshData } = {}) => {
+  if (refreshData) latestQcRefreshData = refreshData;
+  ensureQcCancelDelegation();
+  if (typeof document === "undefined") return;
+  document.querySelectorAll("[data-cancel-qc-job]").forEach((button) => {
+    if (button.dataset.cancelBound === "1") return;
+    button.dataset.cancelBound = "1";
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void cancelQcJobFromButton(button);
+    });
+  });
 };

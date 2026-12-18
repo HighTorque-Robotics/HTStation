@@ -16,6 +16,12 @@ const isoNow = () => new Date().toISOString();
 const createId = (prefix = "EVAL") => `${prefix}-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 6).toUpperCase()}`;
 const nonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
 const rolloutAnalyzeScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/rollout_analyze.py");
+const createAbortError = (message = "评测分析任务已取消") => {
+  const err = new Error(message);
+  err.aborted = true;
+  err.code = "JOB_ABORTED";
+  return err;
+};
 
 export class EvalService {
   constructor({
@@ -40,22 +46,75 @@ export class EvalService {
     ].filter((item, index, all) => item && all.indexOf(item) === index);
   }
 
-  async #runAnalyzeScript(args, { python = null, timeout = 15 * 60 * 1000, onProgress = null } = {}) {
+  async #runAnalyzeScript(args, { python = null, timeout = 15 * 60 * 1000, onProgress = null, signal = null } = {}) {
+    if (signal?.aborted) throw createAbortError();
     let lastError = null;
     for (const candidate of this.#pythonCandidates(python)) {
+      if (signal?.aborted) throw createAbortError();
       try {
         const stdout = await new Promise((resolveRun, rejectRun) => {
+          if (signal?.aborted) {
+            rejectRun(createAbortError());
+            return;
+          }
           const child = spawn(candidate, ["-u", rolloutAnalyzeScript, ...args], { stdio: ["ignore", "pipe", "pipe"] });
           let outBuf = "";
           let errBuf = "";
           let errLineBuf = "";
+          let settled = false;
+          let aborted = false;
+          let killTimer = null;
+          let forceRejectTimer = null;
+          let onAbort = null;
+          const cleanup = () => {
+            clearTimeout(timer);
+            if (killTimer) {
+              clearTimeout(killTimer);
+              killTimer = null;
+            }
+            if (forceRejectTimer) {
+              clearTimeout(forceRejectTimer);
+              forceRejectTimer = null;
+            }
+            if (signal && onAbort) {
+              signal.removeEventListener("abort", onAbort);
+            }
+          };
+          const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            fn(value);
+          };
           const timer = setTimeout(() => {
-            child.kill("SIGKILL");
-            rejectRun(new Error(`评测分析脚本执行超时（>${Math.round(timeout / 1000)}s）`));
+            try { child.kill("SIGKILL"); } catch { /* ignore */ }
+            finish(rejectRun, new Error(`评测分析脚本执行超时（>${Math.round(timeout / 1000)}s）`));
           }, timeout);
           timer.unref?.();
+          if (signal) {
+            onAbort = () => {
+              aborted = true;
+              clearTimeout(timer);
+              try { child.kill("SIGTERM"); } catch { /* ignore */ }
+              killTimer = setTimeout(() => {
+                if (child.exitCode === null && child.signalCode === null) {
+                  try { child.kill("SIGKILL"); } catch { /* ignore */ }
+                }
+              }, 500);
+              killTimer.unref?.();
+              forceRejectTimer = setTimeout(() => {
+                finish(rejectRun, createAbortError());
+              }, 1000);
+              forceRejectTimer.unref?.();
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+            if (signal.aborted) {
+              onAbort();
+            }
+          }
           child.stdout.on("data", (chunk) => { outBuf += chunk.toString(); });
           child.stderr.on("data", (chunk) => {
+            if (aborted || signal?.aborted) return;
             const text = chunk.toString();
             errBuf += text;
             errLineBuf += text;
@@ -77,24 +136,33 @@ export class EvalService {
             }
           });
           child.on("error", (err) => {
-            clearTimeout(timer);
-            rejectRun(err);
+            if (aborted || signal?.aborted) {
+              finish(rejectRun, createAbortError());
+              return;
+            }
+            finish(rejectRun, err);
           });
           child.on("close", (code) => {
-            clearTimeout(timer);
+            if (aborted || signal?.aborted) {
+              finish(rejectRun, createAbortError());
+              return;
+            }
             if (code === 0) {
-              resolveRun(outBuf);
+              finish(resolveRun, outBuf);
               return;
             }
             const err = new Error(`评测分析脚本退出码 ${code}`);
             err.stdout = outBuf;
             err.stderr = errBuf;
-            rejectRun(err);
+            finish(rejectRun, err);
           });
         });
         const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
         return JSON.parse(lines.at(-1));
       } catch (error) {
+        if (error?.aborted || error?.code === "JOB_ABORTED" || signal?.aborted) {
+          throw error?.aborted ? error : createAbortError();
+        }
         lastError = error;
       }
     }
@@ -342,7 +410,7 @@ export class EvalService {
     });
   }
 
-  async analyzeRolloutDir(input = {}, actorId = "operator") {
+  async analyzeRolloutDir(input = {}, actorId = "operator", options = {}) {
     invariant(nonEmptyString(input.modelId), 400, "MODEL_REQUIRED", "必须选择评测对应的模型资产");
     invariant(nonEmptyString(input.sourceDir), 400, "SOURCE_DIR_REQUIRED", "必须提供本地 Rollout 目录路径");
     const model = (this.store.snapshot().modelAssets || []).find((item) => item.id === input.modelId.trim());
@@ -351,10 +419,12 @@ export class EvalService {
     const exists = await stat(sourceDir).then((s) => s.isDirectory()).catch(() => false);
     invariant(exists, 404, "ROLLOUT_DIR_MISSING", `本地 Rollout 目录不存在：${sourceDir}`);
 
+    const signal = options?.signal || input?.signal || null;
     const id = createId("EVAL");
     const reportDir = this.reports.dirFor(REPORT_STORAGE_DIRS.eval, id);
     await mkdir(reportDir, { recursive: true });
     try {
+      if (signal?.aborted) throw createAbortError();
       const cliArgs = [
         sourceDir,
         "--model-id", model.id,
@@ -368,7 +438,15 @@ export class EvalService {
       const analyzed = await this.#runAnalyzeScript(cliArgs, {
         python: input.python || null,
         onProgress: input.onProgress || null,
+        signal,
       });
+      if (signal?.aborted) throw createAbortError();
+      if (nonEmptyString(input.deploymentJobId)) {
+        analyzed.parameters = {
+          ...(analyzed.parameters || {}),
+          deploymentJobId: input.deploymentJobId.trim(),
+        };
+      }
       return await this.createEvalRun(analyzed, actorId, { presetId: id });
     } catch (error) {
       await rm(reportDir, { recursive: true, force: true }).catch(() => undefined);

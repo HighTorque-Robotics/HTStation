@@ -1,3 +1,4 @@
+import { api } from "../api.js";
 import { activeJobStatuses, state } from "../state.js";
 import {
   assetStatusClass,
@@ -8,11 +9,14 @@ import {
   hardwareStatusLabel,
   icon,
   isConvertedDataset,
+  showToast,
   stationLabel,
   stationRoleLabel,
   stationStatus,
   stationType,
 } from "../ui-helpers.js";
+
+const cancelableAnalysisKinds = new Set(["dataset.qc", "model.audit", "eval.analysis"]);
 
 const overviewJobStatus = {
   queued: ["排队中", "cyan"],
@@ -119,14 +123,28 @@ export const renderOverviewPage = () => {
     if (leftActive !== rightActive) return rightActive - leftActive;
     return new Date(right.updatedAt || right.createdAt || 0) - new Date(left.updatedAt || left.createdAt || 0);
   }).slice(0, 6);
+  const canCancelJobs = ["admin", "operator"].includes(state.currentUser?.role);
   const jobActivityRows = orderedJobs.map((job) => {
     const meta = jobKindMeta(job.kind);
-    const [statusLabel, statusTone] = overviewJobStatus[job.status] || [job.status || "未知", "muted"];
+    const isCancelableAnalysis = cancelableAnalysisKinds.has(job.kind);
+    const [rawStatusLabel, statusTone] = overviewJobStatus[job.status] || [job.status || "未知", "muted"];
+    const statusLabel = isCancelableAnalysis && job.status === "cancelled" ? "已取消" : rawStatusLabel;
     const stationLabelText = job.stationId || job.spec?.initiatedStationId || "平台服务";
     const ownerText = job.requestedByName || job.requestedBy || "--";
     const progressText = activeJobStatuses.has(job.status) && job.progress?.target > 0
       ? ` ${job.progress.completed ?? 0}/${job.progress.target} (${job.progress.percent ?? 0}%)`
       : "";
+    const showCancelAction = canCancelJobs && isCancelableAnalysis && ["queued", "preparing", "running"].includes(job.status);
+    if (showCancelAction) {
+      return `<div class="overview-job-row" role="button" tabindex="0" data-overview-route="${meta.route}">
+        <span class="overview-job-kind ${meta.tone}">${meta.label}</span>
+        <span class="overview-job-main"><strong>${escapeHtml(job.name || job.id)}</strong><small>${escapeHtml(stationLabelText)} · ${escapeHtml(ownerText)} · ${escapeHtml(job.id)}</small></span>
+        <span style="display:inline-flex;align-items:center;gap:8px">
+          <span class="overview-job-status ${statusTone}"><i></i>${statusLabel}${progressText}</span>
+          <button type="button" class="ghost-button compact" data-cancel-analysis-job="${escapeHtml(job.id)}">取消</button>
+        </span>
+      </div>`;
+    }
     return `<button class="overview-job-row" data-overview-route="${meta.route}">
       <span class="overview-job-kind ${meta.tone}">${meta.label}</span>
       <span class="overview-job-main"><strong>${escapeHtml(job.name || job.id)}</strong><small>${escapeHtml(stationLabelText)} · ${escapeHtml(ownerText)} · ${escapeHtml(job.id)}</small></span>
@@ -224,4 +242,47 @@ export const renderStationManagementPage = () => {
       </section>
     </div>
   `;
+};
+
+let latestFleetRefreshData = null;
+let fleetCancelDelegated = false;
+
+const cancelFleetAnalysisFromButton = async (button) => {
+  const jobId = button?.dataset?.cancelAnalysisJob;
+  if (!jobId || button.disabled) return;
+  button.disabled = true;
+  try {
+    await api.stopJob(jobId);
+    showToast(`已取消后台分析任务 ${jobId}`);
+    await latestFleetRefreshData?.({ silent: true, forceRender: true });
+  } catch (error) {
+    showToast(`取消分析任务失败：${error.message}`);
+    button.disabled = false;
+  }
+};
+
+const ensureFleetCancelDelegation = () => {
+  if (fleetCancelDelegated || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  fleetCancelDelegated = true;
+  document.addEventListener("click", (event) => {
+    const button = event.target?.closest?.("[data-cancel-analysis-job]");
+    if (!button || button.dataset.cancelBound === "1") return;
+    event.stopPropagation();
+    void cancelFleetAnalysisFromButton(button);
+  });
+};
+ensureFleetCancelDelegation();
+
+export const bindFleetCancelEvents = ({ refreshData } = {}) => {
+  if (refreshData) latestFleetRefreshData = refreshData;
+  ensureFleetCancelDelegation();
+  if (typeof document === "undefined") return;
+  document.querySelectorAll("[data-cancel-analysis-job]").forEach((button) => {
+    if (button.dataset.cancelBound === "1") return;
+    button.dataset.cancelBound = "1";
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void cancelFleetAnalysisFromButton(button);
+    });
+  });
 };

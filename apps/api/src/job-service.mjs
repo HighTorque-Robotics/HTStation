@@ -9,6 +9,7 @@ import { getPolicy, listPolicies } from "./policy-catalog.mjs";
 
 export const activeJobStatuses = new Set(["queued", "preparing", "running", "uploading", "stopping"]);
 const stoppableJobStatuses = new Set(["queued", "preparing", "running", "stopping"]);
+const cancelableAnalysisKinds = new Set(["dataset.qc", "model.audit", "eval.analysis"]);
 const lerobotPhases = new Set(["connecting", "ready", "recording", "saving", "resetting", "finalizing"]);
 const lerobotControlCommands = new Set(["start_episode", "end_episode", "rerecord_episode", "stop_recording", "stop_deployment", "update_task", "emergency_hold"]);
 
@@ -345,6 +346,7 @@ export class JobService {
     this.storage = storage;
     this.fluxvlaServing = fluxvlaServing;
     this.warmingStations = new Set();
+    this.localJobControllers = new Map();
     this.qcService = qcService;
     this.modelAuditService = modelAuditService;
     this.evalService = evalService;
@@ -1477,13 +1479,17 @@ export class JobService {
       appendEvent(draft, nextJob, { type: "job.created", message: `已创建入库质检任务（H=${actionHorizon}）` });
       return nextJob;
     });
-    void this.#runDatasetQcJob(job);
+    const controller = new AbortController();
+    this.localJobControllers.set(job.id, controller);
+    void this.#runDatasetQcJob(job, controller);
     return job;
   }
 
-  async #runDatasetQcJob(job) {
+  async #runDatasetQcJob(job, controller) {
     try {
+      if (controller.signal.aborted || this.store.snapshot().jobs.find((item) => item.id === job.id)?.status === "cancelled") return;
       await this.reportJobEvent(job.id, { status: "running", message: "正在运行 L1–L4 数据质检并生成 Contact Sheet" });
+      if (controller.signal.aborted) return;
       const report = await this.qcService.runDatasetQc(job.spec.datasetId, {
         actionHorizon: job.spec.actionHorizon,
         referenceDatasetId: job.spec.referenceDatasetId,
@@ -1491,6 +1497,7 @@ export class JobService {
         validGraspMax: job.spec.validGraspMax,
         emptyCloseThreshold: job.spec.emptyCloseThreshold,
         unclosedThreshold: job.spec.unclosedThreshold,
+        signal: controller.signal,
         onProgress: ({ completed, total }) => this.reportJobEvent(job.id, {
           type: "progress.updated",
           completed,
@@ -1498,18 +1505,27 @@ export class JobService {
           message: `正在质检：已扫描 ${completed}/${total} 条 Episode`,
         }).catch(() => undefined),
       }, job.requestedBy || "operator");
+      if (controller.signal.aborted || this.store.snapshot().jobs.find((item) => item.id === job.id)?.status === "cancelled") return;
       await this.store.transaction((draft) => {
         const current = draft.jobs.find((item) => item.id === job.id);
-        if (current) current.qcReportId = report.id;
+        if (current && current.status !== "cancelled") current.qcReportId = report.id;
         return current;
       });
       await this.reportJobEvent(job.id, { status: "completed", message: `质检完成，生成报告 ${report.id}（状态：${report.status}）` });
     } catch (error) {
+      const current = this.store.snapshot().jobs.find((item) => item.id === job.id);
+      if (current?.status === "cancelled" || error?.aborted || error?.code === "JOB_ABORTED" || controller.signal.aborted) {
+        return;
+      }
       await this.reportJobEvent(job.id, {
         status: "failed",
         code: error.code || "DATASET_QC_FAILED",
         message: error.message || String(error),
       }).catch(() => undefined);
+    } finally {
+      if (this.localJobControllers.get(job.id) === controller) {
+        this.localJobControllers.delete(job.id);
+      }
     }
   }
 
@@ -1568,19 +1584,24 @@ export class JobService {
       appendEvent(draft, nextJob, { type: "job.created", message: `已创建权重审计任务${basePath ? "（含基座 Weight Diff）" : ""}` });
       return nextJob;
     });
-    void this.#runModelAuditJob(job);
+    const controller = new AbortController();
+    this.localJobControllers.set(job.id, controller);
+    void this.#runModelAuditJob(job, controller);
     return job;
   }
 
-  async #runModelAuditJob(job) {
+  async #runModelAuditJob(job, controller) {
     try {
+      if (controller.signal.aborted || this.store.snapshot().jobs.find((item) => item.id === job.id)?.status === "cancelled") return;
       await this.reportJobEvent(job.id, { status: "running", message: "正在扫描权重张量、冻结层与 norm_stats" });
+      if (controller.signal.aborted) return;
       const report = await this.modelAuditService.runModelAudit(job.spec.modelId, {
         basePath: job.spec.basePath,
         datasetId: job.spec.datasetId,
         freezeModules: job.spec.freezeModules,
         expectUpdatedModules: job.spec.expectUpdatedModules,
         freezeTol: job.spec.freezeTol,
+        signal: controller.signal,
         onProgress: ({ completed, total }) => this.reportJobEvent(job.id, {
           type: "progress.updated",
           completed,
@@ -1588,18 +1609,27 @@ export class JobService {
           message: `正在审计权重：已检查 ${completed}/${total} 个张量`,
         }).catch(() => undefined),
       }, job.requestedBy || "operator");
+      if (controller.signal.aborted || this.store.snapshot().jobs.find((item) => item.id === job.id)?.status === "cancelled") return;
       await this.store.transaction((draft) => {
         const current = draft.jobs.find((item) => item.id === job.id);
-        if (current) current.auditReportId = report.id;
+        if (current && current.status !== "cancelled") current.auditReportId = report.id;
         return current;
       });
       await this.reportJobEvent(job.id, { status: "completed", message: `权重审计完成，生成报告 ${report.id}（状态：${report.status}）` });
     } catch (error) {
+      const current = this.store.snapshot().jobs.find((item) => item.id === job.id);
+      if (current?.status === "cancelled" || error?.aborted || error?.code === "JOB_ABORTED" || controller.signal.aborted) {
+        return;
+      }
       await this.reportJobEvent(job.id, {
         status: "failed",
         code: error.code || "MODEL_AUDIT_FAILED",
         message: error.message || String(error),
       }).catch(() => undefined);
+    } finally {
+      if (this.localJobControllers.get(job.id) === controller) {
+        this.localJobControllers.delete(job.id);
+      }
     }
   }
 
@@ -1612,6 +1642,7 @@ export class JobService {
     const sourceDir = input.sourceDir.trim();
     const mode = ["sim", "real", "dagger"].includes(input.mode) ? input.mode : "real";
     const stationId = nonEmptyString(input.stationId) ? input.stationId.trim().toUpperCase() : null;
+    const deploymentJobId = nonEmptyString(input.deploymentJobId) ? input.deploymentJobId.trim() : null;
     const createdAt = isoNow();
     const jobId = createId("EVJ");
     const job = await this.store.transaction((draft) => {
@@ -1634,6 +1665,7 @@ export class JobService {
           taskName: nonEmptyString(input.taskName) ? input.taskName.trim() : null,
           stationId,
           daggerDatasetId: nonEmptyString(input.daggerDatasetId) ? input.daggerDatasetId.trim() : null,
+          deploymentJobId,
         },
         evalRunId: null,
         createdAt,
@@ -1646,15 +1678,20 @@ export class JobService {
       appendEvent(draft, nextJob, { type: "job.created", message: `已创建评测漏斗与 6 帧墙分析任务（${mode}）` });
       return nextJob;
     });
-    void this.#runEvalAnalyzeJob(job);
+    const controller = new AbortController();
+    this.localJobControllers.set(job.id, controller);
+    void this.#runEvalAnalyzeJob(job, controller);
     return job;
   }
 
-  async #runEvalAnalyzeJob(job) {
+  async #runEvalAnalyzeJob(job, controller) {
     try {
+      if (controller.signal.aborted || this.store.snapshot().jobs.find((item) => item.id === job.id)?.status === "cancelled") return;
       await this.reportJobEvent(job.id, { status: "running", message: "正在解析 Rollout 漏斗、多维切片与 6 帧对比墙" });
+      if (controller.signal.aborted) return;
       const evalRun = await this.evalService.analyzeRolloutDir({
         ...job.spec,
+        signal: controller.signal,
         onProgress: ({ completed, total }) => this.reportJobEvent(job.id, {
           type: "progress.updated",
           completed,
@@ -1662,18 +1699,27 @@ export class JobService {
           message: `正在分析 Rollout：已处理 ${completed}/${total} 条`,
         }).catch(() => undefined),
       }, job.requestedBy || "operator");
+      if (controller.signal.aborted || this.store.snapshot().jobs.find((item) => item.id === job.id)?.status === "cancelled") return;
       await this.store.transaction((draft) => {
         const current = draft.jobs.find((item) => item.id === job.id);
-        if (current) current.evalRunId = evalRun.id;
+        if (current && current.status !== "cancelled") current.evalRunId = evalRun.id;
         return current;
       });
       await this.reportJobEvent(job.id, { status: "completed", message: `评测分析完成，生成批次 ${evalRun.id}（共 ${evalRun.rolloutCount} 条 Rollout）` });
     } catch (error) {
+      const current = this.store.snapshot().jobs.find((item) => item.id === job.id);
+      if (current?.status === "cancelled" || error?.aborted || error?.code === "JOB_ABORTED" || controller.signal.aborted) {
+        return;
+      }
       await this.reportJobEvent(job.id, {
         status: "failed",
         code: error.code || "EVAL_ANALYSIS_FAILED",
         message: error.message || String(error),
       }).catch(() => undefined);
+    } finally {
+      if (this.localJobControllers.get(job.id) === controller) {
+        this.localJobControllers.delete(job.id);
+      }
     }
   }
 
@@ -1707,6 +1753,12 @@ export class JobService {
       const current = draft.jobs.find((item) => item.id === jobId);
       invariant(current, 404, "JOB_NOT_FOUND", `任务 ${jobId} 不存在`);
       invariant(stoppableJobStatuses.has(current.status), 409, "JOB_NOT_ACTIVE", "任务当前不处于可停止状态");
+      if (cancelableAnalysisKinds.has(current.kind)) {
+        invariant(["queued", "preparing", "running"].includes(current.status), 409, "JOB_NOT_ACTIVE", "任务当前不处于可停止状态");
+        setJobStatus(current, "cancelled");
+        appendEvent(draft, current, { type: "job.cancelled", message: "用户已取消后台分析任务" });
+        return current;
+      }
       if (current.spec?.executor === "fluxvla" && current.status === "queued") {
         setJobStatus(current, "cancelled");
         current.runtime.phase = "cancelled";
@@ -1724,6 +1776,13 @@ export class JobService {
       appendEvent(draft, current, { type: "job.stop_requested", message: "用户请求停止任务" });
       return current;
     });
+
+    if (cancelableAnalysisKinds.has(job.kind)) {
+      const controller = this.localJobControllers.get(jobId);
+      this.localJobControllers.delete(jobId);
+      controller?.abort();
+      return this.getJob(jobId);
+    }
 
     if (job.kind === "model.deployment") return this.getJob(jobId);
 
@@ -1875,10 +1934,11 @@ export class JobService {
         }
         if (job.progress.completed >= job.progress.target) setJobStatus(job, "completed");
       } else if (event.type === "progress.updated") {
-        invariant(["robotwin.collection", "dataset.conversion", "dataset.qc"].includes(job.kind), 409, "INVALID_EVENT", "只有采集、数据转换或质检任务可以上报进度");
+        const localProgressKinds = ["dataset.conversion", "dataset.qc", "model.audit", "eval.analysis"];
+        invariant(["robotwin.collection", ...localProgressKinds].includes(job.kind), 409, "INVALID_EVENT", "只有采集、数据转换或分析任务可以上报进度");
         const completed = Number(event.completed);
         const target = Number(event.target ?? job.progress.target);
-        if (["dataset.conversion", "dataset.qc"].includes(job.kind) && Number.isInteger(target) && target > 0) {
+        if (localProgressKinds.includes(job.kind) && Number.isInteger(target) && target > 0) {
           job.progress.target = target;
         }
         invariant(Number.isInteger(completed) && completed >= 0 && completed <= job.progress.target, 400, "INVALID_PROGRESS", "任务进度无效");
@@ -1886,8 +1946,8 @@ export class JobService {
         invariant(["preparing", "running", "stopping"].includes(job.status), 409, "INVALID_EVENT", "任务当前不能上报进度");
         job.progress.completed = Math.max(job.progress.completed, completed);
         const rawPercent = Math.round((job.progress.completed / job.progress.target) * 100);
-        // 数据转换与质检在全部 Episode 扫描后还需落盘与汇总，未 completed 前最高显示 99%。
-        job.progress.percent = ["dataset.conversion", "dataset.qc"].includes(job.kind) ? Math.min(99, rawPercent) : rawPercent;
+        // 数据转换与分析任务在全部扫描后还需落盘与汇总，未 completed 前最高显示 99%。
+        job.progress.percent = localProgressKinds.includes(job.kind) ? Math.min(99, rawPercent) : rawPercent;
         job.updatedAt = isoNow();
       } else if (event.type === "upload.progress") {
         const uploadedBytes = Number(event.uploadedBytes);

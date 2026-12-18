@@ -17,6 +17,12 @@ const createId = (prefix) => `${prefix}-${new Date().toISOString().slice(2, 10).
 const nonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
 const isPlainObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const weightAuditScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/weight_audit.py");
+const createAbortError = (message = "权重审计任务已取消") => {
+  const err = new Error(message);
+  err.aborted = true;
+  err.code = "JOB_ABORTED";
+  return err;
+};
 
 export class ModelAuditService {
   constructor({
@@ -41,22 +47,75 @@ export class ModelAuditService {
     ].filter((item, index, all) => item && all.indexOf(item) === index);
   }
 
-  async #runAuditScript(args, { python = null, timeout = 15 * 60 * 1000, onProgress = null } = {}) {
+  async #runAuditScript(args, { python = null, timeout = 15 * 60 * 1000, onProgress = null, signal = null } = {}) {
+    if (signal?.aborted) throw createAbortError();
     let lastError = null;
     for (const candidate of this.#pythonCandidates(python)) {
+      if (signal?.aborted) throw createAbortError();
       try {
         const stdout = await new Promise((resolveRun, rejectRun) => {
+          if (signal?.aborted) {
+            rejectRun(createAbortError());
+            return;
+          }
           const child = spawn(candidate, ["-u", weightAuditScript, ...args], { stdio: ["ignore", "pipe", "pipe"] });
           let outBuf = "";
           let errBuf = "";
           let errLineBuf = "";
+          let settled = false;
+          let aborted = false;
+          let killTimer = null;
+          let forceRejectTimer = null;
+          let onAbort = null;
+          const cleanup = () => {
+            clearTimeout(timer);
+            if (killTimer) {
+              clearTimeout(killTimer);
+              killTimer = null;
+            }
+            if (forceRejectTimer) {
+              clearTimeout(forceRejectTimer);
+              forceRejectTimer = null;
+            }
+            if (signal && onAbort) {
+              signal.removeEventListener("abort", onAbort);
+            }
+          };
+          const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            fn(value);
+          };
           const timer = setTimeout(() => {
-            child.kill("SIGKILL");
-            rejectRun(new Error(`权重审计脚本执行超时（>${Math.round(timeout / 1000)}s）`));
+            try { child.kill("SIGKILL"); } catch { /* ignore */ }
+            finish(rejectRun, new Error(`权重审计脚本执行超时（>${Math.round(timeout / 1000)}s）`));
           }, timeout);
           timer.unref?.();
+          if (signal) {
+            onAbort = () => {
+              aborted = true;
+              clearTimeout(timer);
+              try { child.kill("SIGTERM"); } catch { /* ignore */ }
+              killTimer = setTimeout(() => {
+                if (child.exitCode === null && child.signalCode === null) {
+                  try { child.kill("SIGKILL"); } catch { /* ignore */ }
+                }
+              }, 500);
+              killTimer.unref?.();
+              forceRejectTimer = setTimeout(() => {
+                finish(rejectRun, createAbortError());
+              }, 1000);
+              forceRejectTimer.unref?.();
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+            if (signal.aborted) {
+              onAbort();
+            }
+          }
           child.stdout.on("data", (chunk) => { outBuf += chunk.toString(); });
           child.stderr.on("data", (chunk) => {
+            if (aborted || signal?.aborted) return;
             const text = chunk.toString();
             errBuf += text;
             errLineBuf += text;
@@ -78,24 +137,33 @@ export class ModelAuditService {
             }
           });
           child.on("error", (err) => {
-            clearTimeout(timer);
-            rejectRun(err);
+            if (aborted || signal?.aborted) {
+              finish(rejectRun, createAbortError());
+              return;
+            }
+            finish(rejectRun, err);
           });
           child.on("close", (code) => {
-            clearTimeout(timer);
+            if (aborted || signal?.aborted) {
+              finish(rejectRun, createAbortError());
+              return;
+            }
             if (code === 0) {
-              resolveRun(outBuf);
+              finish(resolveRun, outBuf);
               return;
             }
             const err = new Error(`权重审计脚本退出码 ${code}`);
             err.stdout = outBuf;
             err.stderr = errBuf;
-            rejectRun(err);
+            finish(rejectRun, err);
           });
         });
         const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
         return JSON.parse(lines.at(-1));
       } catch (error) {
+        if (error?.aborted || error?.code === "JOB_ABORTED" || signal?.aborted) {
+          throw error?.aborted ? error : createAbortError();
+        }
         lastError = error;
       }
     }
@@ -270,11 +338,14 @@ export class ModelAuditService {
 
     const id = createId("AUDR");
     const reportDir = this.reports.dirFor(REPORT_STORAGE_DIRS.modelAudit, id);
+    const signal = options.signal || null;
     await mkdir(reportDir, { recursive: true });
     let tempStatsPath = null;
     try {
+      if (signal?.aborted) throw createAbortError();
       const dsStatsPath = await this.#resolveDatasetStatsPath(datasetId, reportDir);
       if (dsStatsPath && dsStatsPath.startsWith(reportDir)) tempStatsPath = dsStatsPath;
+      if (signal?.aborted) throw createAbortError();
       const cliArgs = [
         ckptPath,
         "--model-id", model.id,
@@ -288,7 +359,9 @@ export class ModelAuditService {
       const report = await this.#runAuditScript(cliArgs, {
         python: options.python || null,
         onProgress: options.onProgress || null,
+        signal,
       });
+      if (signal?.aborted) throw createAbortError();
       if (datasetId && report.normStatsConsistency) {
         report.normStatsConsistency.referenceDatasetId = datasetId;
       }

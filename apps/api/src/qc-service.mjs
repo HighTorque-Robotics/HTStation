@@ -13,6 +13,12 @@ import { ReportStorage } from "./report-storage.mjs";
 const isoNow = () => new Date().toISOString();
 const createId = () => `QC-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomUUID().slice(0, 6).toUpperCase()}`;
 const datasetQcScript = join(dirname(fileURLToPath(import.meta.url)), "../../station-agent/src/dataset_qc.py");
+const createAbortError = (message = "质检任务已取消") => {
+  const err = new Error(message);
+  err.aborted = true;
+  err.code = "JOB_ABORTED";
+  return err;
+};
 
 export class QcService {
   constructor({
@@ -37,22 +43,75 @@ export class QcService {
     ].filter((item, index, all) => item && all.indexOf(item) === index);
   }
 
-  async #runQcScript(args, { python = null, timeout = 15 * 60 * 1000, onProgress = null } = {}) {
+  async #runQcScript(args, { python = null, timeout = 15 * 60 * 1000, onProgress = null, signal = null } = {}) {
+    if (signal?.aborted) throw createAbortError();
     let lastError = null;
     for (const candidate of this.#pythonCandidates(python)) {
+      if (signal?.aborted) throw createAbortError();
       try {
         const stdout = await new Promise((resolveRun, rejectRun) => {
+          if (signal?.aborted) {
+            rejectRun(createAbortError());
+            return;
+          }
           const child = spawn(candidate, ["-u", datasetQcScript, ...args], { stdio: ["ignore", "pipe", "pipe"] });
           let outBuf = "";
           let errBuf = "";
           let errLineBuf = "";
+          let settled = false;
+          let aborted = false;
+          let killTimer = null;
+          let forceRejectTimer = null;
+          let onAbort = null;
+          const cleanup = () => {
+            clearTimeout(timer);
+            if (killTimer) {
+              clearTimeout(killTimer);
+              killTimer = null;
+            }
+            if (forceRejectTimer) {
+              clearTimeout(forceRejectTimer);
+              forceRejectTimer = null;
+            }
+            if (signal && onAbort) {
+              signal.removeEventListener("abort", onAbort);
+            }
+          };
+          const finish = (fn, value) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            fn(value);
+          };
           const timer = setTimeout(() => {
-            child.kill("SIGKILL");
-            rejectRun(new Error(`质检脚本执行超时（>${Math.round(timeout / 1000)}s）`));
+            try { child.kill("SIGKILL"); } catch { /* ignore */ }
+            finish(rejectRun, new Error(`质检脚本执行超时（>${Math.round(timeout / 1000)}s）`));
           }, timeout);
           timer.unref?.();
+          if (signal) {
+            onAbort = () => {
+              aborted = true;
+              clearTimeout(timer);
+              try { child.kill("SIGTERM"); } catch { /* ignore */ }
+              killTimer = setTimeout(() => {
+                if (child.exitCode === null && child.signalCode === null) {
+                  try { child.kill("SIGKILL"); } catch { /* ignore */ }
+                }
+              }, 500);
+              killTimer.unref?.();
+              forceRejectTimer = setTimeout(() => {
+                finish(rejectRun, createAbortError());
+              }, 1000);
+              forceRejectTimer.unref?.();
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+            if (signal.aborted) {
+              onAbort();
+            }
+          }
           child.stdout.on("data", (chunk) => { outBuf += chunk.toString(); });
           child.stderr.on("data", (chunk) => {
+            if (aborted || signal?.aborted) return;
             const text = chunk.toString();
             errBuf += text;
             errLineBuf += text;
@@ -74,24 +133,33 @@ export class QcService {
             }
           });
           child.on("error", (err) => {
-            clearTimeout(timer);
-            rejectRun(err);
+            if (aborted || signal?.aborted) {
+              finish(rejectRun, createAbortError());
+              return;
+            }
+            finish(rejectRun, err);
           });
           child.on("close", (code) => {
-            clearTimeout(timer);
+            if (aborted || signal?.aborted) {
+              finish(rejectRun, createAbortError());
+              return;
+            }
             if (code === 0) {
-              resolveRun(outBuf);
+              finish(resolveRun, outBuf);
               return;
             }
             const err = new Error(`质检脚本退出码 ${code}`);
             err.stdout = outBuf;
             err.stderr = errBuf;
-            rejectRun(err);
+            finish(rejectRun, err);
           });
         });
         const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
         return JSON.parse(lines.at(-1));
       } catch (error) {
+        if (error?.aborted || error?.code === "JOB_ABORTED" || signal?.aborted) {
+          throw error?.aborted ? error : createAbortError();
+        }
         lastError = error;
       }
     }
@@ -208,11 +276,14 @@ export class QcService {
 
     const id = createId();
     const reportDir = this.reports.dirFor(REPORT_STORAGE_DIRS.qc, id);
+    const signal = options.signal || null;
     await mkdir(reportDir, { recursive: true });
     let tempRefStatsPath = null;
     try {
+      if (signal?.aborted) throw createAbortError();
       const refPath = await this.#resolveReferenceStatsPath(options.referenceDatasetId || null, reportDir);
       if (refPath && refPath.startsWith(reportDir)) tempRefStatsPath = refPath;
+      if (signal?.aborted) throw createAbortError();
       const cliArgs = [
         rootPath,
         "--dataset-id", dataset.id,
@@ -228,7 +299,9 @@ export class QcService {
       const report = await this.#runQcScript(cliArgs, {
         python: options.python || null,
         onProgress: options.onProgress || null,
+        signal,
       });
+      if (signal?.aborted) throw createAbortError();
       if (options.referenceDatasetId && report.normStatsAudit) {
         report.normStatsAudit.referenceDatasetId = options.referenceDatasetId;
       }

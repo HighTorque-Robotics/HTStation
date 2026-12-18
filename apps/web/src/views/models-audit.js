@@ -1,6 +1,8 @@
 import { api } from "../api.js";
 import { state } from "../state.js";
 import { auditStatusLabel, closeModal, escapeHtml, icon, openModal, showToast } from "../ui-helpers.js";
+import { bindDatasetQcCancelEvents } from "./dataset-qc.js";
+import { bindFleetCancelEvents } from "./fleet.js";
 
 const formatParams = (count) => {
   const n = Number(count || 0);
@@ -124,6 +126,7 @@ const renderAuditReportTab = (model, latestAudit, auditDetail, activeAuditJob, c
           <span>校验视觉编码器冻结${effectiveBasePath ? "" : "（需基座）"}</span>
         </label>
         <button type="button" class="primary-button" data-run-model-audit="${escapeHtml(model.id)}" ${activeAuditJob || isRemoteUri ? "disabled" : ""} title="${isRemoteUri ? "远端 URI 请切换到「远端训练机 CLI 上报」标签" : ""}">${icon("activity")}${activeAuditJob ? `审计中 ${activeAuditJob.progress?.percent ?? 0}%` : (latestAudit ? "重新审计" : "运行权重审计")}</button>
+        ${activeAuditJob ? `<button type="button" class="ghost-button compact" data-cancel-audit-job="${escapeHtml(activeAuditJob.id)}">${icon("x")}取消审计</button>` : ""}
       </div>` : ""}
     </div>
   `;
@@ -364,7 +367,7 @@ const renderModelWorkbench = (model) => {
         </div>
       </header>
 
-      ${activeAuditJob ? `<div class="ds-wb-job-banner">${icon("flask")}<div><strong>权重审计执行中 (${escapeHtml(activeAuditJob.id)})</strong><small>已扫描 ${activeAuditJob.progress?.completed ?? 0} / ${activeAuditJob.progress?.target ?? 1} 个张量 · ${activeAuditJob.progress?.percent ?? 0}%</small></div></div>` : ""}
+      ${activeAuditJob ? `<div class="ds-wb-job-banner">${icon("flask")}<div style="flex:1;min-width:0"><strong>权重审计执行中 (${escapeHtml(activeAuditJob.id)})</strong><small>已扫描 ${activeAuditJob.progress?.completed ?? 0} / ${activeAuditJob.progress?.target ?? 1} 个张量 · ${activeAuditJob.progress?.percent ?? 0}%</small></div>${canManage ? `<button type="button" class="ghost-button compact" data-cancel-audit-job="${escapeHtml(activeAuditJob.id)}">${icon("x")}取消审计</button>` : ""}</div>` : ""}
 
       <nav class="ds-wb-tabs" role="tablist" aria-label="模型审计工作台视图">
         <button type="button" class="ds-wb-tab ${activeTab === "audit" ? "active" : ""}" data-model-tab="audit">权重审计报告${latestAudit ? `<span class="tab-pill ${escapeHtml(latestAudit.status || "passed")}">${escapeHtml(auditStatusLabel(latestAudit.status))}</span>` : ""}</button>
@@ -485,7 +488,7 @@ export const renderModelsAuditPage = () => {
           <label><span>关联训练数据集（纯可选，仅用于血缘与 norm_stats 比对）</span><select name="datasetId"><option value="">不绑定数据集</option>${datasets.map((ds) => `<option value="${escapeHtml(ds.id)}">${escapeHtml(ds.name || ds.id)} (${escapeHtml(ds.format || "hdf5")})</option>`).join("")}</select></label>
           <label><span>用途说明（可选）</span><input name="purpose" placeholder="例如：水果抓放 20k 微调版本" /></label>
         </div>
-        <div data-fluxvla-fields>
+        <details class="fluxvla-reg-fold" data-fluxvla-fields><summary>FluxVLA 默认部署配置（可选，留空则在推理执行舱 STEP 0 按 YAML 配置）</summary><div style="display:grid;gap:12px;padding-top:12px">
           <label><span>部署 Profile (YAML)</span><input name="profile" list="fluxvla-profiles" placeholder="deploy/configs/openpi_panthera_15000_async.yaml" /></label>
           <datalist id="fluxvla-profiles">${["openpi_panthera_15000_async_kernel", "openpi_panthera_15000_async", "lingbot_v2_panthera_30k_local", "openpi_panthera_15000_dagger"].map((name) => `<option value="deploy/configs/${name}.yaml"></option>`).join("")}</datalist>
           <details data-fluxvla-overrides><summary>高级参数覆盖（可选，留空则完全跟随 YAML Profile）</summary><div class="training-params-grid">
@@ -499,7 +502,7 @@ export const renderModelsAuditPage = () => {
             <label><span>推理服务位置</span><select name="serveMode"><option value="">跟随 YAML / 平台默认</option><option value="remote_tcp">远程推理（TCP）</option><option value="local_ipc">本机推理（IPC）</option></select></label>
             <label><span>TCP 推理地址（可选）</span><input name="endpoint" placeholder="tcp://gpu-host:15550" /></label>
           </div></details>
-        </div>
+        </div></details>
         <footer><button type="submit" class="primary-button">${icon("plus")}登记模型</button></footer>
       </form>
     </section>` : ""}
@@ -509,6 +512,25 @@ export const renderModelsAuditPage = () => {
 };
 
 export const bindModelsAuditEvents = ({ refreshData, renderAndBind, navigateToView }) => {
+  bindDatasetQcCancelEvents({ refreshData });
+  bindFleetCancelEvents({ refreshData });
+
+  document.querySelectorAll("[data-cancel-audit-job]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const jobId = button.dataset.cancelAuditJob;
+      if (!jobId || button.disabled) return;
+      button.disabled = true;
+      try {
+        await api.stopJob(jobId);
+        showToast(`已取消权重审计任务 ${jobId}`);
+        await refreshData({ silent: true, forceRender: true });
+      } catch (error) {
+        showToast(`取消权重审计失败：${error.message}`);
+        button.disabled = false;
+      }
+    });
+  });
   document.querySelectorAll("[data-open-cockpit]").forEach((button) => {
     button.addEventListener("click", (event) => {
       event.stopPropagation();
