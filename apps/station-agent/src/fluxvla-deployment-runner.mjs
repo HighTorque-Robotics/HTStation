@@ -1,20 +1,75 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { parse as parseYaml } from "yaml";
 import { fluxvlaProfile, normalizeFluxvlaConfigOverrides, RUNNER_OVERRIDE_KEYS } from "../../../packages/contracts/src/index.mjs";
 import { locateFluxvlaProfile } from "../../../packages/fluxvla/profile-path.mjs";
 import { sameCheckpoint, sameLocalCheckpoint, probeFluxvlaStatus, trackChild } from "../../../packages/fluxvla/process.mjs";
 
 export { waitForFluxvlaPolicyReady } from "../../../packages/fluxvla/process.mjs";
 
-export const buildFluxvlaRunnerArgs = ({ job, config, policyEndpoint, logRoot, fluxvlaSpec, controlSocket = null }) => {
+const DEFAULT_PROFILE_LOG_ROOT = "${ROOT}/deploy/runs";
+
+const expandFluxvlaPath = (rawPath, fluxvlaRoot) => {
+  if (typeof rawPath !== "string") return "";
+  let text = rawPath.trim();
+  if (!text) return "";
+  if (fluxvlaRoot && text.includes("${ROOT}")) {
+    text = text.replaceAll("${ROOT}", fluxvlaRoot);
+  }
+  return text.includes("${") ? "" : text;
+};
+
+export const resolveFluxvlaLogRoot = ({ job, config = {}, profileLogRoot = null } = {}) => {
+  const jobId = String(job?.id || "deployment");
+  const spec = job?.spec || {};
+  const fx = spec.fluxvlaSpec || {};
+  const baseRoot = config.fluxvlaRoot || config.dataDir || config.agentDataRoot || process.cwd();
+
+  const overrideRaw =
+    fx.configOverrides?.["recorder.log_root"] ??
+    spec.effectiveConfig?.configOverrides?.["recorder.log_root"];
+  const overrideExpanded = expandFluxvlaPath(overrideRaw, config.fluxvlaRoot);
+  if (overrideExpanded) return resolve(baseRoot, overrideExpanded);
+
+  const configuredRaw = profileLogRoot ?? spec.effectiveConfig?.sections?.recorder?.log_root;
+  if (typeof configuredRaw === "string" && configuredRaw.trim() && configuredRaw.trim() !== DEFAULT_PROFILE_LOG_ROOT) {
+    const configuredExpanded = expandFluxvlaPath(configuredRaw, config.fluxvlaRoot);
+    if (configuredExpanded) return resolve(baseRoot, configuredExpanded);
+  }
+
+  if (config.dataDir || config.agentDataRoot) {
+    return resolve(config.dataDir || config.agentDataRoot, "deployments", jobId);
+  }
+
+  if (typeof configuredRaw === "string" && configuredRaw.trim() === DEFAULT_PROFILE_LOG_ROOT && config.fluxvlaRoot) {
+    return resolve(config.fluxvlaRoot, "deploy/runs", jobId);
+  }
+
+  return resolve(tmpdir(), "deployments", jobId);
+};
+
+export const buildFluxvlaRunnerArgs = ({ job, config = {}, policyEndpoint, logRoot, fluxvlaSpec, controlSocket = null }) => {
   const spec = job.spec;
   const fx = fluxvlaSpec || spec.fluxvlaSpec || {};
   const mode = fx.dryRun ? "dry-run" : fx.mode === "dagger" ? "dagger" : "rollout";
-  const configOverrides = normalizeFluxvlaConfigOverrides(fx.configOverrides);
+  const rawOverrides = fx.configOverrides && typeof fx.configOverrides === "object" && !Array.isArray(fx.configOverrides)
+    ? fx.configOverrides
+    : null;
+  let customLogRoot;
+  let sanitizedOverrides = fx.configOverrides;
+  if (rawOverrides && Object.hasOwn(rawOverrides, "recorder.log_root")) {
+    const { "recorder.log_root": recorderLogRoot, ...rest } = rawOverrides;
+    if (typeof recorderLogRoot !== "string" || !recorderLogRoot.trim() || /[\x00-\x1f\x7f-\x9f]/.test(recorderLogRoot)) {
+      throw Object.assign(new Error("无效的 FluxVLA 配置覆盖"), { status: 400, code: "INVALID_FLUXVLA_SPEC" });
+    }
+    customLogRoot = recorderLogRoot.trim();
+    sanitizedOverrides = rest;
+  }
+  const configOverrides = normalizeFluxvlaConfigOverrides(sanitizedOverrides);
   const fps = Number(configOverrides["robot.control_hz"] ?? spec.fps ?? 30);
   if (!Number.isInteger(fps) || fps <= 0 || fps > 60 || 180 % fps || (mode === "dagger" && fps !== 30)) {
     throw Object.assign(new Error("控制频率必须整除 180 Hz，DAgger 使用 30 Hz"), { code: "INVALID_FPS" });
@@ -28,7 +83,7 @@ export const buildFluxvlaRunnerArgs = ({ job, config, policyEndpoint, logRoot, f
     "session.instruction": spec.task,
     "robot.control_hz": fps,
     "session.max_steps": Math.max(1, Math.round((spec.duration ?? 60) * fps)),
-    "recorder.log_root": logRoot,
+    "recorder.log_root": logRoot ?? customLogRoot,
     "robot.sdk_root": config.pantheraSdkRoot,
     "robot.robot_config": config.pantheraFollowerConfig,
     "cameras.head_serial": spec.resolvedCameras?.head || config.pantheraHeadCameraSerial,
@@ -51,20 +106,23 @@ export const buildFluxvlaRunnerArgs = ({ job, config, policyEndpoint, logRoot, f
 };
 
 export const runFluxvlaDeploymentJob = async ({
-  job, config, report, getControls = async () => [], spawnImpl = spawn, signal,
+  job, config, report, reportEvent, onProgress, getControls = async () => [], spawnImpl = spawn, signal,
   publishPreview = () => {}, clearPreview = () => {},
   probePolicy = probeFluxvlaStatus, scheduleEscalation = setTimeout,
 }) => {
   const spec = job.spec;
   const fx = spec.fluxvlaSpec || {};
   const python = config.pantheraPython || config.lerobotPython || "python3";
-  const logRoot = resolve(config.dataDir || config.agentDataRoot || tmpdir(), "deployments", job.id);
+  let logRoot = resolveFluxvlaLogRoot({ job, config });
+  let runDir = logRoot;
   const preflight = new AbortController();
   let runner, pollTimer, escalation, lastSequence = 0, pendingAck;
   let stopped = false, finished = false;
-  const send = (event) => report(job.id, event);
+  const primaryReport = report || reportEvent;
+  const send = (event) => Promise.resolve(primaryReport ? primaryReport(job.id, event) : undefined)
+    .then((res) => (onProgress ? Promise.resolve(onProgress(event)).then(() => res) : res));
   const phase = (name, message, extra = {}) => send({ type: "deployment.phase.updated", phase: name,
-    runtime: { phase: name, logRoot }, message, ...extra });
+    runtime: { phase: name, logRoot, runDir }, message, ...extra });
   let lastStderr = "", logTimer, sendingLogs;
   const pendingLogs = [];
   const flushLogs = async () => {
@@ -124,7 +182,7 @@ export const runFluxvlaDeploymentJob = async ({
           if (!runner || !fx.multiTurn || !runner.child.stdin?.writable) break;
           await new Promise((done, fail) => runner.child.stdin.write(control.task.trim() + "\n", (err) => err ? fail(err) : done()));
           lastSequence = control.sequence;
-          pendingAck = { type: "deployment.control.applied", controlAckSequence: lastSequence, message: "下一回合指令已写入" };
+          pendingAck = { type: "deployment.control.applied", controlAckSequence: lastSequence, message: "下一回合指令已写入", runtime: { logRoot, runDir } };
           await send(pendingAck);
           pendingAck = null;
         }
@@ -145,17 +203,22 @@ export const runFluxvlaDeploymentJob = async ({
     let msg;
     try { msg = JSON.parse(line); } catch { return; }
     if (msg.type === "preview") return publishPreview(job.id, msg);
-    const runtime = { phase: msg.phase, episodeIndex: msg.episodeIndex ?? 0, currentTask: msg.task || currentTask, logRoot };
+    if (typeof msg.runDir === "string" && msg.runDir.trim()) {
+      runDir = resolve(logRoot, msg.runDir.trim());
+    } else if (msg.type === "episode_finished" && typeof msg.directory === "string" && msg.directory.trim()) {
+      runDir = dirname(resolve(logRoot, msg.directory.trim()));
+    }
+    const runtime = { phase: msg.phase, episodeIndex: msg.episodeIndex ?? 0, currentTask: msg.task || currentTask, logRoot, runDir };
     let event;
     if (msg.type === "phase") {
       currentTask = runtime.currentTask;
       event = { type: "deployment.phase.updated", phase: msg.phase, status: "running", runtime, message: msg.message };
     } else if (msg.type === "episode_finished") {
-      event = { ...msg, type: "deployment.episode.finished", message: `第 ${msg.episodeIndex} 轮已结束` };
+      event = { ...msg, type: "deployment.episode.finished", runtime: { logRoot, runDir }, message: `第 ${msg.episodeIndex} 轮已结束` };
     } else if (msg.type === "control_ack") {
       if (msg.task && msg.ok) currentTask = msg.task;
       event = { type: "deployment.control.applied", controlAckSequence: msg.sequence, ok: msg.ok,
-        message: msg.message || "控制指令已生效", ...(msg.task && msg.ok && { runtime: { currentTask } }) };
+        message: msg.message || "控制指令已生效", runtime: { logRoot, runDir, ...(msg.task && msg.ok && { currentTask }) } };
     }
     if (event) events = events.then(() => send(event)).catch((error) => { reportError = error; stop(); });
   };
@@ -168,6 +231,21 @@ export const runFluxvlaDeploymentJob = async ({
     preflight.signal.throwIfAborted();
     const endpoint = spec.policyEndpoint;
     const { path: profile } = await locateFluxvlaProfile(config.fluxvlaRoot, fx);
+    let profileLogRoot = null;
+    try {
+      const parsedProfile = parseYaml(await readFile(profile, "utf8"));
+      if (typeof parsedProfile?.recorder?.log_root === "string") {
+        profileLogRoot = parsedProfile.recorder.log_root;
+      }
+    } catch {
+      // Keep pre-resolved logRoot when profile YAML cannot be read or parsed.
+    }
+    const resolvedFromProfile = resolveFluxvlaLogRoot({ job, config, profileLogRoot });
+    if (resolvedFromProfile !== logRoot) {
+      logRoot = resolvedFromProfile;
+      runDir = logRoot;
+      await mkdir(logRoot, { recursive: true });
+    }
     const runnerSpec = { ...fx, profile };
     const options = { cwd: config.fluxvlaRoot, env: { ...process.env, PYTHONUNBUFFERED: "1" } };
     if (!endpoint) throw new Error("请先启动所选模型的推理服务");
@@ -231,5 +309,5 @@ export const runFluxvlaDeploymentJob = async ({
     signal?.removeEventListener("abort", stop);
   }
   if (!reportError && (stopped || signal?.aborted)) terminal = { status: "cancelled", message: "FluxVLA 部署已停止" };
-  await send({ ...terminal, runtime: { phase: terminal.status, executorStatus: terminal.status, logRoot } });
+  await send({ ...terminal, runtime: { phase: terminal.status, executorStatus: terminal.status, logRoot, runDir } });
 };

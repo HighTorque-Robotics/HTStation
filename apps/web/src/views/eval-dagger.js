@@ -33,6 +33,8 @@ const stages = {
   home_at_end: "完成回零",
 };
 const button = (id, label, style = "") => `<button type="button" id="fx-${id}" class="${style}">${label}</button>`;
+const modeTabButton = (id, label, active) =>
+  `<button type="button" id="fx-${id}" role="tab" class="${active ? "active" : ""}" aria-selected="${String(Boolean(active))}">${label}</button>`;
 const select = (id, name, opts = "") => `<label><span>${name}</span><select id="fx-${id}">${opts}</select></label>`;
 const title = (tag, text, badge) =>
   `<header><div><span class="fx-step">${tag}</span><h2>${text}</h2></div>${badge || ""}</header>`;
@@ -47,6 +49,29 @@ const profileSubtitle = ({ profilePath, profileSha256 } = {}) => {
 const history = () =>
   `<h2>评测批次与阶段漏斗</h2><div class="table-wrap"><table class="training-table"><thead><tr><th>评测批次</th><th>模型</th><th>模式</th><th>回合数</th><th>成功率</th><th>零介入自主率</th><th>阶段</th></tr></thead><tbody>${state.evalRuns.map((r) => `<tr><td>${esc(r.name)}<small>${esc(r.taskName || "")}</small></td><td>${esc(r.modelId)}${profileSubtitle(r.parameters || {})}</td><td>${esc(r.mode)}</td><td>${esc(r.rolloutCount)}</td><td>${r.successRate == null ? "—" : (r.successRate * 100).toFixed(1) + "%"}</td><td>${r.zeroInterventionSuccessRate == null ? "—" : (r.zeroInterventionSuccessRate * 100).toFixed(1) + "%"}</td><td>${esc(stages[r.parameters?.stage] || Object.keys(r.funnelSummary || {}).join(" · ") || "—")}</td></tr>`).join("")}</tbody></table>${state.evalRuns.length ? "" : "<p>暂无评测批次</p>"}</div>`;
 
+export function deriveCockpitArchiveSourceDir({ job, lastJob, values = {} } = {}) {
+  const target = job || lastJob || null;
+  const candidate =
+    target?.runtime?.logRoot ||
+    target?.runtime?.runDir ||
+    target?.spec?.effectiveConfig?.sections?.recorder?.log_root ||
+    values?.["recorder.log_root"] ||
+    "";
+  return typeof candidate === "string" ? candidate.trim() : "";
+}
+
+export function buildCockpitArchivePayload({ sourceDir, job, model, station } = {}) {
+  const modelName = model?.name || job?.spec?.modelName || "FluxVLA";
+  return {
+    sourceDir: String(sourceDir || "").trim(),
+    modelId: job?.spec?.modelId || model?.id || "",
+    deploymentJobId: job?.id || null,
+    stationId: job?.stationId || station?.id || null,
+    mode: "auto",
+    name: `${modelName} · 执行舱实测复盘`,
+  };
+}
+
 export function renderEvalDaggerPage() {
   if (state.evalDetailId) {
     const selected = (state.evalRuns || []).find((item) => item.id === state.evalDetailId);
@@ -54,7 +79,7 @@ export function renderEvalDaggerPage() {
   }
   const onHistory = state.evalCockpitTab === "history";
   return `<div id="eval-cockpit-root" class="fx-cockpit">
-    <div class="page-heading"><div><small class="eyebrow">EVALUATION & DAGGER</small><h1>模型推理执行舱与评测复盘</h1></div><nav>${button("live-tab", "推理与真机执行舱")}${button("history-tab", `评测分析与历史复盘 (${(state.evalRuns || []).length})`)}<button data-overview-route="models">模型与权重审计 ↗</button></nav></div>
+    <div class="page-heading"><div><small class="eyebrow">EVALUATION & DAGGER</small><h1>模型推理执行舱与评测复盘</h1></div><nav role="tablist" aria-label="执行舱与评测复盘模式">${modeTabButton("live-tab", "推理与真机执行舱", !onHistory)}${modeTabButton("history-tab", `评测分析与历史复盘 (${(state.evalRuns || []).length})`, onHistory)}<button type="button" data-overview-route="models">模型与权重审计 ↗</button></nav></div>
     <section id="fx-history" ${onHistory ? "" : "hidden"}>${renderEvalReviewSection()}</section>
     <main id="fx-live" ${onHistory ? "hidden" : ""}><section class="panel">${title("STEP 0 · CONFIG", "推理与真机部署配置台", `<div><strong class="fx-badge" id="fx-hw-badge" data-state="warning" role="status">未检测</strong>${button("hw-check", "硬件检查")}${button("drawer-toggle", "▼ 展开详细配置")}</div>`)}
     <div class="fx-selectors">${select(
@@ -112,7 +137,7 @@ export function renderEvalDaggerPage() {
       Object.entries(stages)
         .map(([v, k]) => option(v, k))
         .join(""),
-    )}${button("success", "✓ 标记成功")}${button("failure", "✕ 标记失败")}</div><div class="fx-chips" id="fx-episodes"></div></article>
+    )}${button("success", "✓ 标记成功")}${button("failure", "✕ 标记失败")}</div><div id="fx-archive-row" class="fx-toolbar fx-archive-row" hidden><div class="fx-chips" id="fx-episodes"></div><small id="fx-archive-hint" class="fx-log-root-hint"></small>${button("archive-eval", "生成 6 帧复盘报告", "fx-bridge-button")}</div></article>
     <details id="fx-runner-details"><summary>Runner 日志 <small id="fx-runner-feed"></small></summary><pre id="fx-runner-log"></pre></details></section></main></div>`;
 }
 
@@ -178,6 +203,7 @@ export function bindEvalDaggerEvents({ refreshData, renderAndBind, bindLocalAgen
     busy = false,
     controlBusy = false,
     gradeBusy = false,
+    archiveBusy = false,
     detached = false,
     selectionTouched = false;
   let version = 0,
@@ -634,11 +660,33 @@ export function bindEvalDaggerEvents({ refreshData, renderAndBind, bindLocalAgen
     const selected = $("station").value || state.boundStationId || state.selectedStationId;
     $("station").innerHTML = list.map((s) => option(s.id, s.name + " · " + s.id, s.id === selected)).join("");
   }
+  const archiveTargetJob = () =>
+    job ||
+    lastJob ||
+    state.jobs.find(
+      (j) =>
+        j.kind === "model.deployment" &&
+        (!model || j.spec?.modelId === model.id) &&
+        (!$("station").value || j.stationId === $("station").value),
+    ) ||
+    null;
+  function syncModeTabs() {
+    const onHistory = state.evalCockpitTab === "history";
+    $("live-tab").classList.toggle("active", !onHistory);
+    $("live-tab").setAttribute("aria-selected", String(!onHistory));
+    $("history-tab").classList.toggle("active", onHistory);
+    $("history-tab").setAttribute("aria-selected", String(onHistory));
+    $("live").hidden = onHistory;
+    $("history").hidden = !onHistory;
+  }
   function episodes() {
-    const rows = lastJob?.runtime?.episodes || [];
+    const targetJob = archiveTargetJob();
+    const rows = (lastJob || targetJob)?.runtime?.episodes || [];
+    const gradeJob = lastJob || targetJob;
     const grade = (ep) =>
+      gradeJob &&
       state.evalRuns.find(
-        (run) => run.parameters?.deploymentJobId === lastJob.id && run.parameters?.episodeIndex === ep.episodeIndex,
+        (run) => run.parameters?.deploymentJobId === gradeJob.id && run.parameters?.episodeIndex === ep.episodeIndex,
       );
     const remaining = rows.filter((ep) => !grade(ep));
     const opts = remaining
@@ -657,6 +705,21 @@ export function bindEvalDaggerEvents({ refreshData, renderAndBind, bindLocalAgen
         return `<span>#${esc(ep.episodeIndex)} ${g ? (g.successRate ? "成功" : "失败") + " · " + esc(stages[g.parameters.stage] || "") : "待标记"} (${esc(ep.durationS)}s)</span>`;
       })
       .join("");
+    const canManage = ["admin", "operator"].includes(state.currentUser?.role);
+    const hasSession = Boolean(targetJob) || rows.length > 0;
+    const defaultDir = hasSession ? deriveCockpitArchiveSourceDir({ job: targetJob, values: values() }) : "";
+    $("archive-row").hidden = !hasSession;
+    $("archive-eval").hidden = !canManage;
+    $("archive-eval").disabled = archiveBusy || !canManage || !hasSession || !(targetJob?.spec?.modelId || model?.id);
+    text("archive-eval", archiveBusy ? "正在生成复盘…" : "生成 6 帧复盘报告");
+    text(
+      "archive-hint",
+      defaultDir
+        ? `录制目录：${defaultDir}${rows.length ? ` · 已记录 ${rows.length} 轮` : ""}`
+        : rows.length
+          ? `已记录 ${rows.length} 轮实测轨迹`
+          : "",
+    );
   }
   function paintLog(kind, lines) {
     const element = $(kind + "-log");
@@ -822,6 +885,7 @@ export function bindEvalDaggerEvents({ refreshData, renderAndBind, bindLocalAgen
     }
     // Agent 领取任务前还没有可订阅的预览，等 Runner 连接成功再打开实时流。
     r.preview.attach(job?.spec.fluxvlaSpec?.cockpitSession && job.status === "running" ? job.id : null);
+    syncModeTabs();
     episodes();
     drawStatus();
     void pollService();
@@ -1009,15 +1073,60 @@ export function bindEvalDaggerEvents({ refreshData, renderAndBind, bindLocalAgen
   on("serve-start", () => serve("start"));
   on("serve-stop", () => serve("stop"));
   on("restart", () => serve("restart"));
+  async function archiveEval() {
+    if (archiveBusy) return;
+    const targetJob = archiveTargetJob();
+    const defaultDir = deriveCockpitArchiveSourceDir({ job: targetJob, values: values() });
+    const prompted = window.prompt(
+      "确认用于生成 6 帧复盘报告的本地 Rollout 目录路径（若创建了子目录可在此修改）：",
+      defaultDir,
+    );
+    if (prompted === null) return;
+    const sourceDir = prompted.trim();
+    if (!sourceDir) {
+      showToast("请填写有效的本地 Rollout 目录路径");
+      return;
+    }
+    const targetModel =
+      state.modelAssets.find((m) => m.id === (targetJob?.spec?.modelId || model?.id)) || model;
+    const payload = buildCockpitArchivePayload({
+      sourceDir,
+      job: targetJob,
+      model: targetModel,
+      station: station(),
+    });
+    if (!payload.modelId) {
+      showToast("请先选择对应的已登记模型");
+      return;
+    }
+    archiveBusy = true;
+    episodes();
+    try {
+      const created = await api.analyzeEvalRun(payload);
+      if (created?.id) {
+        state.jobs = [created, ...state.jobs.filter((j) => j.id !== created.id)];
+      }
+      state.evalDetailId = "";
+      state.evalCockpitTab = "history";
+      if (alive()) {
+        syncModeTabs();
+        sync();
+      }
+      await refreshData({ silent: true });
+      if (alive()) sync();
+      showToast(`已启动 6 帧复盘分析任务${created?.id ? ` ${created.id}` : ""}，完成后将自动生成评测批次`);
+    } finally {
+      archiveBusy = false;
+      if (alive()) episodes();
+    }
+  }
   on("live-tab", () => {
     state.evalCockpitTab = "live";
-    $("live").hidden = false;
-    $("history").hidden = true;
+    syncModeTabs();
   });
   on("history-tab", () => {
     state.evalCockpitTab = "history";
-    $("history").hidden = false;
-    $("live").hidden = true;
+    syncModeTabs();
     sync();
   });
   on("connect", async () => {
@@ -1060,6 +1169,7 @@ export function bindEvalDaggerEvents({ refreshData, renderAndBind, bindLocalAgen
     on(id, () => control(cmd));
   on("success", () => grade(true));
   on("failure", () => grade(false));
+  on("archive-eval", archiveEval);
   $("runner-details").ontoggle = logs;
   $("serve-details").ontoggle = serveLogs;
   const presets = [
