@@ -155,7 +155,7 @@ export const normalizeRolloutEpisode = (input, index = 0) => {
     episodeIndex: Number.isInteger(Number(input.episodeIndex)) ? Number(input.episodeIndex) : index,
     rolloutId: nonEmptyString(input.rolloutId) ? input.rolloutId.trim() : `RO-${String(index).padStart(4, "0")}`,
     task: nonEmptyString(input.task) ? input.task.trim() : null,
-    success: input.success === true,
+    success: input.success === true ? true : (input.success === false ? false : null),
     zeroInterventionSuccess: input.zeroInterventionSuccess === true,
     humanSteps: Number.isInteger(Number(input.humanSteps)) ? Number(input.humanSteps) : 0,
     totalSteps: Number.isInteger(Number(input.totalSteps)) ? Number(input.totalSteps) : null,
@@ -165,6 +165,7 @@ export const normalizeRolloutEpisode = (input, index = 0) => {
     actionQuality: isPlainObject(input.actionQuality) ? structuredClone(input.actionQuality) : {},
     takeoverSegments: Array.isArray(input.takeoverSegments) ? structuredClone(input.takeoverSegments) : [],
     attributionTags: stringList(input.attributionTags, 32),
+    notes: nonEmptyString(input.notes) ? input.notes.trim().slice(0, 512) : null,
     parameters: isPlainObject(input.parameters) ? structuredClone(input.parameters) : {},
     keyframes: isPlainObject(input.keyframes) ? structuredClone(input.keyframes) : null,
     sourceEpisodeId: nonEmptyString(input.sourceEpisodeId) ? input.sourceEpisodeId.trim() : null,
@@ -193,6 +194,8 @@ export const normalizeEvalRun = (input) => {
     actionQualitySummary: isPlainObject(input.actionQualitySummary) ? structuredClone(input.actionQualitySummary) : {},
     daggerSummary: isPlainObject(input.daggerSummary) ? structuredClone(input.daggerSummary) : null,
     daggerDatasetId: nonEmptyString(input.daggerDatasetId) ? input.daggerDatasetId.trim() : null,
+    slices: isPlainObject(input.slices) ? structuredClone(input.slices) : {},
+    sourceDir: nonEmptyString(input.sourceDir) ? input.sourceDir.trim() : null,
     rollouts,
   };
 };

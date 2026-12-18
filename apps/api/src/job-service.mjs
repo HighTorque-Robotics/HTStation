@@ -256,7 +256,7 @@ const setJobStatus = (job, status) => {
 };
 
 export class JobService {
-  constructor({ store, adapter, catalog, systemInfo, storage = null, qcService = null, modelAuditService = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData") }) {
+  constructor({ store, adapter, catalog, systemInfo, storage = null, qcService = null, modelAuditService = null, evalService = null, estimatedEpisodeBytes = 0, executionMode = "server_mock", heartbeatTimeoutMs = 15000, dataRoot = process.env.HTSTATION_DATA_ROOT || join(process.cwd(), "HTStationData") }) {
     this.store = store;
     this.adapter = adapter;
     this.catalog = catalog;
@@ -264,6 +264,7 @@ export class JobService {
     this.storage = storage;
     this.qcService = qcService;
     this.modelAuditService = modelAuditService;
+    this.evalService = evalService;
     this.estimatedEpisodeBytes = Number.isSafeInteger(Number(estimatedEpisodeBytes)) ? Number(estimatedEpisodeBytes) : 0;
     this.executionMode = executionMode;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
@@ -1318,10 +1319,84 @@ export class JobService {
     }
   }
 
+  async createEvalAnalyzeJob(input, requestedBy = "operator", requestedByName = null) {
+    invariant(this.evalService, 503, "EVAL_SERVICE_UNAVAILABLE", "评测分析服务尚未就绪");
+    invariant(isPlainObject(input), 400, "INVALID_BODY", "评测分析请求必须是 JSON 对象");
+    invariant(nonEmptyString(input.modelId), 400, "MODEL_REQUIRED", "必须选择待评测模型");
+    invariant(nonEmptyString(input.sourceDir), 400, "SOURCE_DIR_REQUIRED", "必须提供本地 Rollout 目录");
+    const modelId = input.modelId.trim();
+    const sourceDir = input.sourceDir.trim();
+    const mode = ["sim", "real", "dagger"].includes(input.mode) ? input.mode : "real";
+    const stationId = nonEmptyString(input.stationId) ? input.stationId.trim().toUpperCase() : null;
+    const createdAt = isoNow();
+    const jobId = createId("EVJ");
+    const job = await this.store.transaction((draft) => {
+      const model = (draft.modelAssets || []).find((item) => item.id === modelId);
+      invariant(model, 404, "MODEL_NOT_FOUND", `模型 ${modelId} 不存在`);
+      const nextJob = {
+        id: jobId,
+        kind: "eval.analysis",
+        stationId,
+        name: nonEmptyString(input.name) ? input.name.trim() : `${model.name || model.id} · ${mode} 评测分析`,
+        requestedBy,
+        requestedByName: requesterName(draft, requestedBy, requestedByName),
+        status: "queued",
+        progress: { completed: 0, target: 1, percent: 0 },
+        spec: {
+          modelId,
+          sourceDir,
+          mode,
+          name: nonEmptyString(input.name) ? input.name.trim() : null,
+          taskName: nonEmptyString(input.taskName) ? input.taskName.trim() : null,
+          stationId,
+          daggerDatasetId: nonEmptyString(input.daggerDatasetId) ? input.daggerDatasetId.trim() : null,
+        },
+        evalRunId: null,
+        createdAt,
+        updatedAt: createdAt,
+        startedAt: null,
+        endedAt: null,
+        error: null,
+      };
+      draft.jobs.push(nextJob);
+      appendEvent(draft, nextJob, { type: "job.created", message: `已创建评测漏斗与 6 帧墙分析任务（${mode}）` });
+      return nextJob;
+    });
+    void this.#runEvalAnalyzeJob(job);
+    return job;
+  }
+
+  async #runEvalAnalyzeJob(job) {
+    try {
+      await this.reportJobEvent(job.id, { status: "running", message: "正在解析 Rollout 漏斗、多维切片与 6 帧对比墙" });
+      const evalRun = await this.evalService.analyzeRolloutDir({
+        ...job.spec,
+        onProgress: ({ completed, total }) => this.reportJobEvent(job.id, {
+          type: "progress.updated",
+          completed,
+          target: total,
+          message: `正在分析 Rollout：已处理 ${completed}/${total} 条`,
+        }).catch(() => undefined),
+      }, job.requestedBy || "operator");
+      await this.store.transaction((draft) => {
+        const current = draft.jobs.find((item) => item.id === job.id);
+        if (current) current.evalRunId = evalRun.id;
+        return current;
+      });
+      await this.reportJobEvent(job.id, { status: "completed", message: `评测分析完成，生成批次 ${evalRun.id}（共 ${evalRun.rolloutCount} 条 Rollout）` });
+    } catch (error) {
+      await this.reportJobEvent(job.id, {
+        status: "failed",
+        code: error.code || "EVAL_ANALYSIS_FAILED",
+        message: error.message || String(error),
+      }).catch(() => undefined);
+    }
+  }
+
   getNextAgentJob(stationId) {
     const job = this.store.snapshot().jobs.find((item) => item.stationId === stationId
       && item.status === "queued"
-      && !["dataset.conversion", "dataset.qc", "model.audit"].includes(item.kind));
+      && !["dataset.conversion", "dataset.qc", "model.audit", "eval.analysis"].includes(item.kind));
     return job || null;
   }
 

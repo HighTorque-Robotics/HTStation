@@ -680,8 +680,26 @@ export const createApiHandler = (service, auth, storage, { qcService = null, mod
         sendJson(response, 201, { data: evalRun });
         return true;
       }
+      if (request.method === "POST" && segments.length === 4 && segments[3] === "analyze") {
+        auth.requireRole(user, ["admin", "operator"]);
+        const job = await service.createEvalAnalyzeJob(await readJson(request), user.username, user.displayName);
+        sendJson(response, 201, { data: job });
+        return true;
+      }
       if (request.method === "GET" && segments.length === 4) {
         sendJson(response, 200, { data: await evalService.getEvalRun(segments[3]) });
+        return true;
+      }
+      if (request.method === "PATCH" && segments.length === 6 && segments[4] === "rollouts") {
+        auth.requireRole(user, ["admin", "operator"]);
+        const updated = await evalService.updateRolloutAttribution(segments[3], decodeURIComponent(segments[5]), await readJson(request), user.username);
+        sendJson(response, 200, { data: updated });
+        return true;
+      }
+      if (request.method === "POST" && segments.length === 5 && segments[4] === "dagger-dataset") {
+        auth.requireRole(user, ["admin", "operator"]);
+        const ds = await evalService.registerDaggerDataset(segments[3], await readJson(request), user.username);
+        sendJson(response, 201, { data: ds });
         return true;
       }
       if (request.method === "GET" && segments[4] === "artifacts" && segments.length >= 6) {
