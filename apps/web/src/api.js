@@ -136,6 +136,10 @@ export const api = {
   },
   getEvalRun: (evalRunId) => request(`/eval-runs/${encodeURIComponent(evalRunId)}`),
   createEvalRun: (body) => request("/eval-runs", json("POST", body)),
+  analyzeEvalRun: (body) => request("/eval-runs/analyze", json("POST", body)),
+  updateRolloutAttribution: (evalRunId, rolloutId, body) => request(`/eval-runs/${encodeURIComponent(evalRunId)}/rollouts/${encodeURIComponent(rolloutId)}`, json("PATCH", body)),
+  registerDaggerDataset: (evalRunId, body) => request(`/eval-runs/${encodeURIComponent(evalRunId)}/dagger-dataset`, json("POST", body)),
+  getEvalArtifactUrl: (evalRunId, relativePath) => `/api/v1/eval-runs/${encodeURIComponent(evalRunId)}/artifacts/${String(relativePath || "").split("/").map(encodeURIComponent).join("/")}`,
   getDeployments: (params = {}) => {
     const query = new URLSearchParams(params).toString();
     return request(`/deployments${query ? `?${query}` : ""}`);

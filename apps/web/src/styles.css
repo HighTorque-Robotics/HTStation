@@ -8165,10 +8165,17 @@ body,
   align-items: start;
 }
 
+.qc-wb-card {
+  min-width: 0;
+  overflow: hidden;
+}
+
 .qc-wb-card-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   padding: 18px 20px;
+  min-width: 0;
 }
 
 .qc-stacked-wrap {
@@ -8728,15 +8735,203 @@ body,
   border: 1px solid var(--line);
   border-radius: 10px;
   background: rgba(6, 10, 16, 0.85);
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .cli-command-box pre {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
   margin: 0;
   overflow-x: auto;
   color: #cbd5e1;
   font-size: 12.5px;
   line-height: 1.55;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.cli-command-box button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+/* Track C Eval Funnel & 6-Frame Contact Wall */
+.eval-funnel-list {
+  display: grid;
+  gap: 6px;
+  padding: 12px 20px 18px;
+}
+
+.eval-funnel-row {
+  display: grid;
+  grid-template-columns: 230px minmax(200px, 1fr) 120px;
+  align-items: center;
+  gap: 16px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(190, 205, 222, 0.08);
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.eval-funnel-row.hotspot {
+  border-color: rgba(248, 113, 113, 0.38);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.eval-funnel-name {
+  display: grid;
+  gap: 3px;
+}
+
+.eval-funnel-name strong {
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.eval-funnel-name small {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.eval-funnel-track {
+  height: 14px;
+  border-radius: 999px;
+  background: rgba(8, 12, 18, 0.72);
+  border: 1px solid rgba(190, 205, 222, 0.14);
+  overflow: hidden;
+}
+
+.eval-funnel-track i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #4d8dff);
+}
+
+.eval-funnel-row.hotspot .eval-funnel-track i {
+  background: linear-gradient(90deg, #fb923c, #f87171);
+}
+
+.eval-funnel-stat {
+  display: grid;
+  justify-items: end;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.eval-funnel-stat strong {
+  color: var(--text-primary);
+  font-size: 14px;
+}
+
+.eval-funnel-stat small {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.eval-wall-list {
+  display: grid;
+  gap: 14px;
+}
+
+.eval-wall-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px 18px;
+}
+
+.eval-wall-card.failed {
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.eval-wall-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.eval-wall-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.eval-wall-title strong {
+  color: var(--text-primary);
+  font-size: 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.eval-wall-title small {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.eval-wall-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.eval-keyframe-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.eval-keyframe-slot {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #070b10;
+}
+
+.eval-keyframe-slot img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+}
+
+.eval-keyframe-slot figcaption {
+  padding: 4px 6px;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  text-align: center;
+  background: rgba(18, 25, 34, 0.9);
+}
+
+.eval-wall-no-frames {
+  padding: 14px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+@media (max-width: 1040px) {
+  .eval-keyframe-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .eval-funnel-row {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .eval-funnel-stat {
+    justify-items: start;
+  }
 }
 
 @media (max-width: 1200px) {

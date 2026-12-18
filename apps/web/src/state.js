@@ -8,6 +8,9 @@ const initialDatasetWorkbenchId = initialView.startsWith("datasets/")
 const initialModelWorkbenchId = initialView.startsWith("models/")
   ? decodeURIComponent(initialView.slice("models/".length))
   : "";
+const initialEvalWorkbenchId = initialView.startsWith("eval/")
+  ? decodeURIComponent(initialView.slice("eval/".length))
+  : "";
 const initialTrajectoryDatasetId = initialView.startsWith("trajectory/dataset/")
   ? decodeURIComponent(initialView.slice("trajectory/dataset/".length))
   : "";
@@ -37,7 +40,9 @@ export const state = {
       ? "datasets"
       : initialModelWorkbenchId
         ? "models"
-        : (initialTrajectoryId || initialTrajectoryDatasetId || initialView === "trajectory")
+        : initialEvalWorkbenchId
+          ? "eval"
+          : (initialTrajectoryId || initialTrajectoryDatasetId || initialView === "trajectory")
           ? "trajectory"
           : allowedViews.includes(initialView)
             ? initialView
@@ -71,6 +76,11 @@ export const state = {
   modelAuditBasePath: "",
   modelAuditDatasetId: "",
   modelAuditCheckVisionFrozen: true,
+  evalDetailId: initialEvalWorkbenchId || "",
+  evalDetailTab: "funnel",
+  evalRunCache: {},
+  evalSliceDim: "",
+  evalWallFilter: "all",
   assetFiles: [],
   assetEpisodes: null,
   assetUploading: false,
