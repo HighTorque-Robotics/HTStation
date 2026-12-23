@@ -51,43 +51,73 @@ HTStation/
 
 HTStation 由一个中心服务和若干工位侧 Station Agent 组成：中心服务提供网页、账户、任务、数据资产与模型评测管理；Station Agent 运行在实际执行任务的工位电脑上，负责连接机械臂、相机、RoboTwin、LeRobot 或 FluxVLA Runner。
 
-### 运行环境
+### 运行环境与依赖矩阵
 
-- **Node.js 18+** 和 npm（项目采用原生 ESM，无需前端编译步骤）。
-- 仅运行中心服务浏览既有数据时，不需要机械臂 SDK 或仿真环境。
-- 运行 Track A 数据集质检、HDF5 / LeRobot v3 → **LeRobot v2.1** 清洗转换、Track B 权重审计与 Track C Rollout 解析脚本时，需要 Python 3.10+ 环境（建议安装 `numpy`、`h5py`、`pyarrow`、`opencv-python` 或 `av`、`safetensors`）。
-- 运行 RoboTwin 仿真采集时，需要 RoboTwin 根目录和对应 Python 环境。
-- 运行 Panthera 真机 LeRobot 采集时，需要 `Panthera-HT_lerobot`、`Panthera-HT_SDK`、RealSense 驱动和对应 Python 环境。
-- 运行 FluxVLA 真机推理与 DAgger 执行舱时，需要 `Panthera-HT_FluxVLA` 仓库及对应推理/控制 Python 环境。
+HTStation 主体使用 **Node.js 18+** 原生 ESM（无需前端编译步骤）。不同业务模块依赖各自独立的 Python 环境与外部仓库，**强烈建议按功能隔离虚拟环境，不要把 RoboTwin、LeRobot、FluxVLA 装进同一个 conda 环境**：
 
-推荐外部运行时目录布局（目录名可按需调整，在 `.env` 中指向实际路径即可）：
+| 功能模块 | 必需外部仓库 | 对应 Python 变量 | 核心依赖说明 |
+| :--- | :--- | :--- | :--- |
+| **核心平台（Web / API / 3D 回放）** | 无（URDF 已内置） | 无需 Python | Node.js 18+、`npm install` |
+| **Track A/B/C 质检、v2.1 转换、权重审计、评测复盘** | 无（脚本内置） | `HTSTATION_ANALYSIS_PYTHON`（回退至 `LEROBOT`/`ROBOTWIN`） | `pip install -r requirements-analysis.txt`（`numpy`/`h5py`/`pyarrow`/`Pillow`/`opencv-python-headless`/`safetensors`/`PyYAML`） |
+| **RoboTwin 仿真采集** | [`Panthera-HT_RoboTwin`](https://github.com/HighTorque-Robotics/Panthera-HT_RoboTwin) | `HTSTATION_ROBOTWIN_PYTHON` | CUDA、SAPIEN、CuRobo、任务资产（按 RoboTwin 仓库文档安装） |
+| **FluxVLA 三步真机执行舱** | [`Panthera-HT_FluxVLA`](https://github.com/cuber726579/Panthera-HT_FluxVLA) + `Panthera-HT_SDK` | `HTSTATION_FLUXVLA_PYTHON`（推理 `serve`）<br>`HTSTATION_PANTHERA_PYTHON`（机械臂 `run`） | `pyzmq`、`PyYAML`、模型推理依赖（Serve 侧）+ `Panthera-HT_SDK`、`pyrealsense2`（工位机械臂侧） |
+| **LeRobot 真机示教 / 主从摇操** | [`Panthera-HT_lerobot`](https://github.com/HighTorque-Robotics/Panthera-HT_lerobot) + `Panthera-HT_SDK` | `HTSTATION_LEROBOT_PYTHON` | `lerobot`、`Panthera-HT_robot_lerobot`、`pyrealsense2`、CAN 驱动 |
+
+> **关键约定**：
+> - `HTSTATION_ROBOTWIN_ROOT` 必须指向包含 `collect_data.sh` 的内层 `RoboTwin/` 目录（不是外层 `Panthera-HT_RoboTwin/`）。
+> - `HTSTATION_FLUXVLA_ROOT` 必须指向包含 `deploy/panthera/` 与 `deploy/configs/` 的仓库根目录。
+> - `HTSTATION_PANTHERA_ROOT` 指向包含 `Panthera-HT_SDK/` 的父目录（或直接指向 `Panthera-HT_SDK/`）；`Panthera-HT_FluxVLA` 的 YAML 默认通过 `${ROOT}/../Panthera-HT_SDK` 查找 `Follower.yaml` / `Leader.yaml`。
+> - 端口同时支持 `PORT` 与 `HTSTATION_PORT`（默认 `4173`，命令行环境变量优先于 `.env`）。
+
+推荐统一放在同一父目录下（目录名可按需调整，在 `.env` 中指向实际绝对路径即可）：
 
 ```text
 /opt/htstation/
-├── HTStation/
-├── Panthera-HT_RoboTwin/             # 仿真采集可选：从仓库克隆
-│   └── RoboTwin/                     # HTSTATION_ROBOTWIN_ROOT 指向这里
-├── Panthera-HT_lerobot/              # 真机采集 / LeRobot 转换环境
+├── HTStation/                        # 本仓库
+│   └── .venv-analysis/               # 轻量分析环境（requirements-analysis.txt）
+├── Panthera-HT_RoboTwin/             # 仿真采集仓库
+│   └── RoboTwin/                     # HTSTATION_ROBOTWIN_ROOT 指向这一层
+├── Panthera-HT_FluxVLA/              # FluxVLA 推理与三步执行舱仓库（HTSTATION_FLUXVLA_ROOT）
+│   └── deploy/
+│       ├── panthera/
+│       └── configs/                  # 部署 YAML Profile (SSOT)
+├── Panthera-HT_lerobot/              # 真机 LeRobot 采集仓库（HTSTATION_LEROBOT_ROOT）
 │   ├── lerobot/
 │   └── Panthera-HT_robot_lerobot/
-├── Panthera-HT/                      # 真机可选：Panthera SDK
-│   └── Panthera-HT_SDK/
-└── Panthera-HT_FluxVLA/              # 真机推理与 DAgger 执行舱可选
+└── Panthera-HT/                      # 真机 SDK 父目录（HTSTATION_PANTHERA_ROOT）
+    └── Panthera-HT_SDK/
+        └── panthera_python/
+            ├── scripts/
+            └── robot_param/          # Follower.yaml / Leader.yaml
 ```
 
-安装依赖并初始化配置：
+安装依赖、自动探测生成 `.env` 并执行全功能环境自检：
 
 ```bash
 cd /opt/htstation/HTStation
 npm install
-cp .env.example .env
+
+# 1. 创建独立轻量分析环境（覆盖 Track A 质检 & LeRobot v2.1 转换、Track B 权重审计、Track C 评测解析）
+python3 -m venv .venv-analysis
+.venv-analysis/bin/pip install -r requirements-analysis.txt
+
+# 2. 自动探测本机 RoboTwin / LeRobot / Panthera SDK / FluxVLA 与 conda 环境并生成 .env（已有 .env 会自动备份为 .env.bak）
+npm run setup:env -- --write
+# 如仅作中心服务器或普通工位，可指定角色：
+# npm run setup:env -- --role server --write
+# npm run setup:env -- --role station --server-url http://服务器局域网IP:4173 --write
+
+# 3. 运行全功能环境体检，逐项核对各模块就绪状态与缺失依赖
+npm run doctor
 ```
 
-服务器和每台工位电脑应分别维护各自的 `.env`，不要直接复制后不修改。可从 [`.env.example`](.env.example) 开始配置。
+服务器和每台工位电脑应分别维护各自的 `.env`，不要直接复制后不修改。也可直接参考 [`.env.example`](.env.example) 手工微调。
 
 ### 外部运行时获取
 
-1. **RoboTwin 仿真环境**（仿真工位按需配置）：
+HTStation 自身不打包重型仿真器与真机推理引擎，按需在同级目录拉取以下配套仓库（随后运行 `npm run setup:env -- --write` 即可自动识别路径）：
+
+1. **`Panthera-HT_RoboTwin`（仿真数据采集）**：
 
 ```bash
 cd /opt/htstation
@@ -95,9 +125,21 @@ git clone https://github.com/HighTorque-Robotics/Panthera-HT_RoboTwin.git
 test -f Panthera-HT_RoboTwin/RoboTwin/collect_data.sh
 ```
 
-RoboTwin 的 CUDA、SAPIEN、CuRobo、任务资产和 Python 环境安装步骤以该仓库的 [安装说明](https://github.com/HighTorque-Robotics/Panthera-HT_RoboTwin/blob/main/README.md) 为准。
+RoboTwin 的 CUDA、SAPIEN、CuRobo、任务资产和独立 Python 环境安装步骤以该仓库的 [安装说明](https://github.com/HighTorque-Robotics/Panthera-HT_RoboTwin/blob/main/README.md) 为准。
 
-2. **LeRobot 与数据质检 / v2.1 转换环境**（独立 Python 环境，不要与 RoboTwin 混用）：
+2. **`Panthera-HT_FluxVLA`（三步真机执行舱：ZMQ Serving + 多轮 Rollout / DAgger）**：
+
+```bash
+cd /opt/htstation
+git clone https://github.com/cuber726579/Panthera-HT_FluxVLA.git
+test -d Panthera-HT_FluxVLA/deploy/panthera
+```
+
+- 推理进程（`deploy.panthera.serve`）使用 `HTSTATION_FLUXVLA_PYTHON`，机械臂控制进程（`deploy.panthera.run`）使用 `HTSTATION_PANTHERA_PYTHON`（若同机同环境可指向同一个 Python）。
+- 真机执行时，`Panthera-HT_FluxVLA` 的 YAML Profile 默认按 `${ROOT}/../Panthera-HT_SDK` 定位 `Follower.yaml` / `Leader.yaml`，因此建议将 `Panthera-HT_SDK` 放在同级目录，或通过 `HTSTATION_PANTHERA_ROOT` 显式指定。
+- 中心 GPU 主机 + 工位工控机分机部署时，在 `.env` 设置 `HTSTATION_FLUXVLA_SERVE_MODE=remote_tcp` 与 `HTSTATION_FLUXVLA_TCP_ENDPOINT=tcp://GPU主机IP:15550`；单机工控机推理则保持默认的 `local_ipc`。
+
+3. **`Panthera-HT_lerobot` 与 `Panthera-HT_SDK`（真机单臂示教 / 主从摇操采集）**：
 
 ```bash
 cd /opt/htstation
@@ -110,7 +152,7 @@ python -m pip install -e Panthera-HT_robot_lerobot
 python -m pip install h5py pyarrow opencv-python safetensors
 ```
 
-若使用真机采集或执行舱，还需准备 `Panthera-HT/Panthera-HT_SDK` 并安装 RealSense 驱动（完整说明见 [`Panthera-HT_lerobot` README](https://github.com/HighTorque-Robotics/Panthera-HT_lerobot)）。
+若使用真机采集或硬件探测，还需准备 `Panthera-HT/Panthera-HT_SDK` 并安装 RealSense 驱动（完整说明见 [`Panthera-HT_lerobot` README](https://github.com/HighTorque-Robotics/Panthera-HT_lerobot)）。
 
 ### 设备角色与启动方式
 
@@ -196,56 +238,69 @@ HTSTATION_DATA_ROOT=/srv/htstation-data npm run dev
 
 ---
 
-## `.env` 关键配置
+## `.env` 配置模板（按部署拓扑）
 
-### 中心服务器设备
+> 原则：中心服务器与每台工位机各自维护独立 `.env`；工位机连接中心服务时必须填写**中心服务器的局域网 IP**，绝不能填 `127.0.0.1`（除非服务与 Agent 跑在同一台机器上）。
+
+### 场景 A：单机全功能（中心服务 + 工位 Agent 同机）
+
+直接运行 `npm run setup:env -- --role all --write` 自动生成，再通过 `npm run doctor` 校验即可；启动用 `npm run start:all`。
+
+### 场景 B：独立中心服务器（只运行 `./start.sh`）
 
 ```dotenv
 HTSTATION_PORT=4173
 HTSTATION_EXECUTION_MODE=agent
 HTSTATION_DATA_ROOT=/srv/htstation-data
-# 中心服务器独立部署（无同机 Agent）时可关闭同机代理
+# 独立中心服务器无同机 Agent，关闭同源 Agent 中转
 HTSTATION_COLOCATED_AGENT=false
 
-# 可选：正式环境 PostgreSQL 与远端 CLI 仅写上报 Token
+# 可选：正式环境 PostgreSQL 与远端训练机 / deployPC CLI 仅写上报凭证
 # DATABASE_URL=postgresql://htstation:密码@127.0.0.1:5432/htstation
 # HTSTATION_REPORTER_TOKEN=请替换为随机高强度密钥
 
-# 服务器执行本地质检、LeRobot v2.1 清洗转换、权重审计或评测解析时使用的 Python
-HTSTATION_LEROBOT_ROOT=/opt/Panthera-HT_lerobot
-HTSTATION_LEROBOT_PYTHON=/opt/venvs/panthera-lerobot/bin/python
-HTSTATION_ROBOTWIN_PYTHON=/opt/venvs/robotwin/bin/python
+# 轻量分析环境（支撑 Track A 质检 / v2.1 转换、Track B 审计、Track C 评测解析）
+HTSTATION_ANALYSIS_PYTHON=/opt/htstation/HTStation/.venv-analysis/bin/python
+
+# 可选：若由中心 GPU 主机集中托管 FluxVLA 推理服务（remote_tcp 模式）
+# HTSTATION_FLUXVLA_ROOT=/opt/htstation/Panthera-HT_FluxVLA
+# HTSTATION_FLUXVLA_PYTHON=/opt/conda/envs/fluxvla/bin/python
+# HTSTATION_FLUXVLA_SERVE_MODE=remote_tcp
+# HTSTATION_FLUXVLA_ADVERTISE_HOST=192.168.1.100
+# HTSTATION_FLUXVLA_PORT_RANGE=15550-15580
 ```
 
-### 工位设备（仿真 / 真机采集 / FluxVLA 执行舱）
+### 场景 C：独立工位机 / `deployPC`（只运行 `./start-agent.sh`）
 
 ```dotenv
+# 必须填写中心服务器局域网地址
 HTSTATION_AGENT_SERVER_URL=http://192.168.1.100:4173
 HTSTATION_AGENT_ENABLE_JOB_POLLING=true
 HTSTATION_AGENT_DATA_ROOT=/srv/htstation-agent-staging
 
-# RoboTwin 仿真工位
+# 1. RoboTwin 仿真工位（无仿真任务时可设为 mock）
 HTSTATION_AGENT_RUNNER=robotwin
-HTSTATION_ROBOTWIN_ROOT=/opt/Panthera-HT_RoboTwin/RoboTwin
-HTSTATION_ROBOTWIN_PYTHON=/opt/venvs/robotwin/bin/python
+HTSTATION_ROBOTWIN_ROOT=/opt/htstation/Panthera-HT_RoboTwin/RoboTwin
+HTSTATION_ROBOTWIN_PYTHON=/opt/conda/envs/RoboTwin/bin/python
 
-# Panthera 真机 LeRobot 采集与硬件探测
-HTSTATION_LEROBOT_ROOT=/opt/Panthera-HT_lerobot
-HTSTATION_LEROBOT_PYTHON=/opt/venvs/panthera-lerobot/bin/python
-HTSTATION_PANTHERA_ROOT=/opt/Panthera-HT
+# 2. Panthera 真机 LeRobot 采集与周期硬件探测
+HTSTATION_LEROBOT_ROOT=/opt/htstation/Panthera-HT_lerobot
+HTSTATION_LEROBOT_PYTHON=/opt/conda/envs/panthera-lerobot/bin/python
+HTSTATION_PANTHERA_ROOT=/opt/htstation/Panthera-HT
 HTSTATION_AGENT_HARDWARE_PROBE=true
 
-# FluxVLA 三步真机执行舱（按本机 IPC 或远端 GPU TCP 拓扑启用）
-HTSTATION_FLUXVLA_ROOT=/opt/Panthera-HT_FluxVLA
+# 3. FluxVLA 三步真机执行舱（声明 fluxvla.deployment / fluxvla.dagger）
+HTSTATION_AGENT_CAPABILITIES=hardware.discovery,lerobot.collection,lerobot.deployment,robotwin.collection,robotwin.replay,fluxvla.deployment,fluxvla.dagger
+HTSTATION_FLUXVLA_ROOT=/opt/htstation/Panthera-HT_FluxVLA
 HTSTATION_FLUXVLA_PYTHON=/opt/conda/envs/fluxvla/bin/python
 HTSTATION_PANTHERA_PYTHON=/opt/conda/envs/panthera/bin/python
+# 工位本机 GPU 推理用 local_ipc；连接独立 GPU 推理机改为 remote_tcp 并填写端点
 HTSTATION_FLUXVLA_SERVE_MODE=local_ipc
-# 若推理服务部署在独立 GPU 主机：
 # HTSTATION_FLUXVLA_SERVE_MODE=remote_tcp
 # HTSTATION_FLUXVLA_TCP_ENDPOINT=tcp://192.168.1.108:15550
 ```
 
-若 `Panthera-HT_SDK` 目录布局非默认结构，可显式指定 `PANTHERA_SDK_SCRIPTS`、`HTSTATION_PANTHERA_FOLLOWER_CONFIG` 与 `HTSTATION_PANTHERA_LEADER_CONFIG`。
+若 `Panthera-HT_SDK` 目录布局非默认结构，可显式覆盖 `PANTHERA_SDK_SCRIPTS`、`HTSTATION_PANTHERA_FOLLOWER_CONFIG` 与 `HTSTATION_PANTHERA_LEADER_CONFIG`。配置完成后运行 `npm run doctor` 确认所有启用模块显示 `[READY]`。
 
 ---
 

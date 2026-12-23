@@ -1,0 +1,13 @@
+# HTStation Track A (入库质检 / HDF5 & LeRobot v3 -> v2.1 清洗转换)
+# + Track B (权重审计) + Track C (评测 Rollout 解析与 6 帧对比墙) 统一轻量分析依赖。
+# 可单独创建虚拟环境安装，不与 RoboTwin / FluxVLA / LeRobot 硬件环境冲突：
+#   python3 -m venv .venv-analysis && .venv-analysis/bin/pip install -r requirements-analysis.txt
+# 然后在 .env 中设置：HTSTATION_ANALYSIS_PYTHON=<仓库路径>/.venv-analysis/bin/python
+
+numpy>=1.24,<3
+h5py>=3.10
+pyarrow>=15.0
+Pillow>=10.0
+opencv-python-headless>=4.9
+safetensors>=0.4.3
+PyYAML>=6.0

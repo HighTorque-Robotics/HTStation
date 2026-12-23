@@ -112,6 +112,7 @@ export function renderEvalDaggerPage() {
       "four",
     )}
     <details id="fx-serve-details"><summary>Serve 日志 <small id="fx-serve-feed"></small></summary><pre id="fx-serve-log"></pre></details></section>
+    <div class="training-info-note" id="fx-serve-skipped" hidden>当前选中的是 LeRobot / 非 FluxVLA 模型：由工位单进程直接加载权重执行，无需独立 <strong>STEP 1 · SERVE</strong> 推理服务；如需使用 FluxVLA 三步执行舱，请在「模型与审计」登记训练框架为 <strong>FluxVLA</strong> 的模型并在此选中。</div>
     <section class="panel">${title("STEP 2 · ROBOT SESSION", "机械臂多轮实时执行舱", '<strong class="fx-badge" id="fx-phase">未连接</strong>')}
     <div class="fx-toolbar fx-connection">${select("station", "目标工位")}<label class="fx-consent"><input type="checkbox" id="fx-authorize"><span id="fx-consent-text">确认工作区安全，授权连接 180Hz 伺服进程（连接后保持待命，点下方「开始第 N 轮」才执行运动）</span></label>
     ${button("connect", "连接工位并进入待命", "primary-button")}${button("disconnect", "断开机械臂会话")}</div><div id="fx-notice" role="status"></div>
@@ -496,6 +497,7 @@ export function bindEvalDaggerEvents({ refreshData, renderAndBind, bindLocalAgen
     $("authorize").disabled = hasJob;
     $("legacy").hidden = flux || !model;
     $("serve").hidden = $("instruments").hidden = $("actions").hidden = $("drawer-toggle").hidden = !flux;
+    $("serve-skipped").hidden = flux || !model;
     const failedSession = !hasJob && lastJob?.status === "failed" && lastJob.stationId === $("station").value &&
       lastJob.spec.modelId === model?.id;
     text(

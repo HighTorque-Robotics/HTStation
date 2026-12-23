@@ -192,7 +192,7 @@ export class DataService {
   }
 
   #pythonCandidates(preferred) {
-    return [preferred, this.lerobotPython, this.robotwinPython, process.env.HTSTATION_LEROBOT_PYTHON, process.env.HTSTATION_ROBOTWIN_PYTHON, process.env.PYTHON, "python3"]
+    return [preferred, process.env.HTSTATION_ANALYSIS_PYTHON, this.lerobotPython, this.robotwinPython, process.env.HTSTATION_LEROBOT_PYTHON, process.env.HTSTATION_ROBOTWIN_PYTHON, process.env.PYTHON, "python3"]
       .filter((item, index, all) => item && all.indexOf(item) === index);
   }
 

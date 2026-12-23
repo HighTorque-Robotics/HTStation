@@ -27,7 +27,7 @@ export class EvalService {
   constructor({
     store,
     dataRoot,
-    python = process.env.HTSTATION_LEROBOT_PYTHON || process.env.HTSTATION_ROBOTWIN_PYTHON || process.env.PYTHON || "python3",
+    python = process.env.HTSTATION_ANALYSIS_PYTHON || process.env.HTSTATION_LEROBOT_PYTHON || process.env.HTSTATION_ROBOTWIN_PYTHON || process.env.PYTHON || "python3",
   }) {
     this.store = store;
     this.dataRoot = resolve(dataRoot);
@@ -39,6 +39,7 @@ export class EvalService {
     return [
       preferred,
       this.python,
+      process.env.HTSTATION_ANALYSIS_PYTHON,
       process.env.HTSTATION_LEROBOT_PYTHON,
       process.env.HTSTATION_ROBOTWIN_PYTHON,
       process.env.PYTHON,

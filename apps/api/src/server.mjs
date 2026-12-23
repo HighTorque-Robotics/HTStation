@@ -191,7 +191,7 @@ const isEntryPoint = process.argv[1]
   && pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
 
 if (isEntryPoint) {
-  const port = Number(process.env.PORT || 4173);
+  const port = Number(process.env.PORT || process.env.HTSTATION_PORT || 4173);
   const app = await createHTStation();
   const stop = () => void app.close().catch((error) => { console.error(error); process.exitCode = 1; });
   process.once("SIGINT", stop);
