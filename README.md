@@ -1,38 +1,81 @@
-# HTStation 数据采集平台
+# HTStation · 具身数据采集、质检与真机评测闭环平台
 
-HTStation 是面向机械臂数据采集团队的轻量控制台，负责账户、工位、RoboTwin 采集任务、Station Agent、数据集上传校验和 SAPIEN 回放元数据。
+HTStation 是面向机械臂数据采集与 VLA 模型评测团队的轻量全栈平台，打通 **多源数据采集 → 入库客观质检与 LeRobot v2.1 清洗导出 → 外部训练模型血缘与权重审计 → FluxVLA 真机执行舱、多模态归因复盘与 DAgger 数据回流** 的完整工程飞轮。
 
 <p align="center">
-  <img src="assets/homepage.png" alt="HTStation 平台首页" width="960" />
+  <img src="assets/homepage.png" alt="HTStation 工位与总览" width="960" />
 </p>
+
+## 核心能力闭环
+
+<p align="center">
+  <img src="docs/htstation-v2-architecture-flow.svg" alt="HTStation v2 数据与评测闭环架构" width="960" />
+</p>
+
+- **工位总览与多源数据采集**：统一管理多角色工位（仿真 / 真机采集 / 真机评测 / DAgger 协同）、RoboTwin 仿真采集、Panthera LeRobot 单臂手动示教与主从摇操采集，以及基于 `Panthera-HT_description_V1.1.0` 的 3D URDF + 多视角视频同步轨迹回放。
+- **Track A · 入库质检与 LeRobot v2.1 清洗导出**：
+  - 针对仿真 HDF5 与真机 LeRobot v3 / v2.1 数据集输出 100% 客观可验证的 L1–L3 质检报告：结构与时间戳对齐、URDF 关节物理限位与 `[q01, q99]` 分位覆盖、夹爪实测行程与开合幅值、Action-Chunk 有效锚点比例、真机帧率抖动、主从跟踪偏差与跨集 `norm_stats` 分布对比（不做主观抓取语义猜测）。
+  - 自动生成 **Contact Sheet 关键帧巡检墙**；支持在页面标记排除异常轨迹后，一键清洗并重算 `meta/stats.json`、导出标准 **LeRobot v2.1** 训练数据集（内置语言指令字段与 Episode 索引连续性校验）。
+- **Track B · 外部模型资产血缘与权重审计**：
+  - 平台不托管重型训练集群，专注登记外部训练产出的 FluxVLA、OpenPI（JAX Orbax）、LeRobot ACT / Diffusion 等模型权重及训练数据集血缘。
+  - 支持本地或远端训练机流式执行权重体检：张量数值健康（`NaN` / `Inf` / `dtype` / SHA-256）、相对于基座权重的模块级 **Weight Diff**（支持 BF16 Safetensors / PyTorch / Orbax）、**SigLIP / Vision Backbone 冻结门控**核验及 `norm_stats` 一致性核对。
+- **Track C & Phase 2 · FluxVLA 三步真机执行舱、归因复盘与 DAgger 回流**：
+  - **三步真机执行舱**：`STEP 0` 基于磁盘 YAML Profile（SSOT）完成工位硬件就绪校验与 D435i/D405 双相机等效曝光同步 → `STEP 1` 启动或自动复用本机 IPC / 远端 TCP ZMQ 推理服务 → `STEP 2` 多轮 Rollout / DAgger 协同执行（实时双路画面、7 轴实测/目标曲线与紧急保持），结束后可一键连同 YAML `effectiveConfig`（含 SHA-256 快照）沉淀至复盘工作台。
+  - **全宽评测复盘工作台**：提供客观执行结果与人工接管步数统计、`parameters.json` / 指令多维切片对比、**6 帧时间点对比墙**（支持在线无刷新判定成败与归因标注）、**单条多模态同步回放器**（双路相机 HTTP Range 206 视频流 + 7 轴高分屏 Canvas 曲线 + DAgger `HUMAN` 接管色带 + 逐帧遥测读数）、**实测轨迹 vs 训练集 `q01–q99` 分布包络对比**（支持整批聚合与单条 Rollout 叠加），以及 DAgger 纠偏目录一键回流入库。
+  - 所有本地分析子进程任务（`dataset.qc`、`model.audit`、`eval.analysis`）均支持在运行中随时取消终止。
+
+详细的 FluxVLA 部署、同机 Agent 中转与评测复盘 HTTP 接口说明见 [`docs/api.md`](docs/api.md)。
+
+---
+
+## 仓库目录结构
+
+```text
+HTStation/
+├── apps/
+│   ├── api/            # 中心 HTTP/WebSocket 服务、鉴权、存储、质检/审计/评测/分布对比与 FluxVLA Serving 管理
+│   ├── web/            # 原生 ESM 浏览器控制台（无需前端打包编译）
+│   └── station-agent/  # 工位侧 Agent、硬件探测、RoboTwin/LeRobot/FluxVLA Runner 及 Python 质检/转换/审计/评测脚本
+├── packages/
+│   ├── contracts/      # 前后端共享领域契约与 YAML 覆盖参数校验
+│   └── fluxvla/        # FluxVLA 进程编排与端点工具
+├── scripts/            # 本地服务与 Agent 联合编排、管理员初始化、备份恢复与日常维护脚本
+├── deploy/systemd/     # Ubuntu/Debian 内网 systemd 与 PostgreSQL 部署模板
+├── docs/               # API 文档与架构流程图
+└── tests/              # Node 内置自动化测试集（node:test）
+```
+
+---
 
 ## 快速开始
 
-HTStation 由一个中心服务和若干工位侧 Station Agent 组成：中心服务提供网页、账户、任务和数据资产管理；Station Agent 运行在实际执行任务的工位电脑上，负责连接机械臂、相机、RoboTwin 或 LeRobot。
+HTStation 由一个中心服务和若干工位侧 Station Agent 组成：中心服务提供网页、账户、任务、数据资产与模型评测管理；Station Agent 运行在实际执行任务的工位电脑上，负责连接机械臂、相机、RoboTwin、LeRobot 或 FluxVLA Runner。
 
 ### 运行环境
 
-- Node.js 18+ 和 npm。
-- 仅运行中心服务时不需要 Python、RoboTwin 或机械臂 SDK。
+- **Node.js 18+** 和 npm（项目采用原生 ESM，无需前端编译步骤）。
+- 仅运行中心服务浏览既有数据时，不需要机械臂 SDK 或仿真环境。
+- 运行 Track A 数据集质检、HDF5 / LeRobot v3 → **LeRobot v2.1** 清洗转换、Track B 权重审计与 Track C Rollout 解析脚本时，需要 Python 3.10+ 环境（建议安装 `numpy`、`h5py`、`pyarrow`、`opencv-python` 或 `av`、`safetensors`）。
 - 运行 RoboTwin 仿真采集时，需要 RoboTwin 根目录和对应 Python 环境。
-- 运行 RoboTwin HDF5 转 LeRobot v3 时，需要 LeRobot v0.6.1 Python 环境，并安装 `h5py`。
-- 运行 Panthera 真机采集或部署时，需要 `Panthera-HT_lerobot`、Panthera SDK、RealSense 驱动和对应 Python 环境。
+- 运行 Panthera 真机 LeRobot 采集时，需要 `Panthera-HT_lerobot`、`Panthera-HT_SDK`、RealSense 驱动和对应 Python 环境。
+- 运行 FluxVLA 真机推理与 DAgger 执行舱时，需要 `Panthera-HT_FluxVLA` 仓库及对应推理/控制 Python 环境。
 
-RoboTwin 不随 HTStation 发布，使用者从 Panthera 维护的仓库克隆；LeRobot 使用 HTStation Release 中提供的精简压缩包。目录名可以改变，但 `.env` 中的路径必须指向实际位置：
+推荐外部运行时目录布局（目录名可按需调整，在 `.env` 中指向实际路径即可）：
 
 ```text
 /opt/htstation/
 ├── HTStation/
-├── Panthera-HT_RoboTwin/             # 从仓库克隆
+├── Panthera-HT_RoboTwin/             # 仿真采集可选：从仓库克隆
 │   └── RoboTwin/                     # HTSTATION_ROBOTWIN_ROOT 指向这里
-├── Panthera-HT_lerobot/              # 从 HTStation Release 解压
+├── Panthera-HT_lerobot/              # 真机采集 / LeRobot 转换环境
 │   ├── lerobot/
 │   └── Panthera-HT_robot_lerobot/
-└── Panthera-HT/                     # 真机可选：Panthera SDK
-    └── Panthera-HT_SDK/
+├── Panthera-HT/                      # 真机可选：Panthera SDK
+│   └── Panthera-HT_SDK/
+└── Panthera-HT_FluxVLA/              # 真机推理与 DAgger 执行舱可选
 ```
 
-安装 HTStation：
+安装依赖并初始化配置：
 
 ```bash
 cd /opt/htstation/HTStation
@@ -40,12 +83,11 @@ npm install
 cp .env.example .env
 ```
 
-服务器和每台工位电脑应分别维护自己的 `.env`，不要直接复制后不修改。可以从
-[`.env.example`](.env.example) 开始配置。
+服务器和每台工位电脑应分别维护各自的 `.env`，不要直接复制后不修改。可从 [`.env.example`](.env.example) 开始配置。
 
 ### 外部运行时获取
 
-克隆 Panthera 维护的 RoboTwin 仓库：
+1. **RoboTwin 仿真环境**（仿真工位按需配置）：
 
 ```bash
 cd /opt/htstation
@@ -53,37 +95,26 @@ git clone https://github.com/HighTorque-Robotics/Panthera-HT_RoboTwin.git
 test -f Panthera-HT_RoboTwin/RoboTwin/collect_data.sh
 ```
 
-RoboTwin 的 CUDA、SAPIEN、CuRobo、任务资产和 Python 环境安装步骤以该仓库的
-[安装说明](https://github.com/HighTorque-Robotics/Panthera-HT_RoboTwin/blob/main/README.md) 为准。
-HTStation 不会替用户安装 RoboTwin，也不会把 RoboTwin 的大型运行环境打包进 Release。
+RoboTwin 的 CUDA、SAPIEN、CuRobo、任务资产和 Python 环境安装步骤以该仓库的 [安装说明](https://github.com/HighTorque-Robotics/Panthera-HT_RoboTwin/blob/main/README.md) 为准。
 
-从 HTStation Release 下载 `Panthera-HT_lerobot` 压缩包并解压：
+2. **LeRobot 与数据质检 / v2.1 转换环境**（独立 Python 环境，不要与 RoboTwin 混用）：
 
 ```bash
 cd /opt/htstation
 tar -xzf Panthera-HT_lerobot-clean.tar.gz
-test -f Panthera-HT_lerobot/lerobot/pyproject.toml
-test -f Panthera-HT_lerobot/Panthera-HT_robot_lerobot/pyproject.toml
-```
-
-LeRobot 使用独立 Python 环境，不要复用 RoboTwin 采集环境：
-
-```bash
 conda create -n panthera-lerobot python=3.12 -y
 conda activate panthera-lerobot
 cd /opt/htstation/Panthera-HT_lerobot
 python -m pip install -e lerobot
 python -m pip install -e Panthera-HT_robot_lerobot
-python -m pip install h5py
+python -m pip install h5py pyarrow opencv-python safetensors
 ```
 
-如果要使用真机采集，还需要在 `Panthera-HT_lerobot` 同级目录准备
-`Panthera-HT/Panthera-HT_SDK`，并安装 RealSense 驱动。LeRobot 的完整说明见其
-[项目 README](https://github.com/HighTorque-Robotics/Panthera-HT_lerobot)。
+若使用真机采集或执行舱，还需准备 `Panthera-HT/Panthera-HT_SDK` 并安装 RealSense 驱动（完整说明见 [`Panthera-HT_lerobot` README](https://github.com/HighTorque-Robotics/Panthera-HT_lerobot)）。
 
-### 设备角色
+### 设备角色与启动方式
 
-服务器设备只运行 HTStation API：
+**中心服务器设备**只运行 HTStation API（默认监听 `http://127.0.0.1:4173`，不启动工位 Agent，也不占用 `4174`）：
 
 ```bash
 ./start.sh
@@ -91,9 +122,7 @@ python -m pip install h5py
 npm run start:server
 ```
 
-默认网页地址是 `http://127.0.0.1:4173`。服务器脚本只占用 `4173`，不会启动工位 Agent，也不需要占用 `4174`。
-
-普通工位设备只运行 Station Agent，并连接服务器的局域网地址：
+**工位设备**运行 Station Agent，并连接中心服务器的局域网地址（本机只读状态接口位于 `http://127.0.0.1:4174/status`）：
 
 ```bash
 HTSTATION_AGENT_SERVER_URL=http://服务器局域网IP:4173 ./start-agent.sh
@@ -101,187 +130,144 @@ HTSTATION_AGENT_SERVER_URL=http://服务器局域网IP:4173 ./start-agent.sh
 npm run start:agent
 ```
 
-Agent 状态地址是 `http://127.0.0.1:4174/status`。工位电脑上的 `127.0.0.1` 只代表工位本机；连接中心服务时必须填写服务器局域网 IP。
+### 本地开发与测试
 
-### 本地开发
-
-同机运行中心服务和 Agent 时，在仓库根目录执行 `npm run start:all`。它和 `npm run agent` 都会读取根目录的 `.env`，命令行指定的变量优先。修改配置后重启进程，刷新已登录的页面以重新绑定工位。真机探测需要 `HTSTATION_AGENT_HARDWARE_PROBE=true` 和已安装 `pyrealsense2` 的 `HTSTATION_LEROBOT_PYTHON` 环境。
+同机联调中心服务与 Station Agent 时可执行 `npm run start:all`。所有脚本均读取根目录 `.env`，命令行显式传入的环境变量优先：
 
 ```bash
 npm install
-npm run dev
-npm test
-npm run check
+npm run dev        # 仅启动中心服务（默认 http://127.0.0.1:4173）
+npm run start:all  # 同时启动中心服务与本机 Station Agent
+npm run check      # 全仓 ESM 与脚本语法检查
+npm test           # 运行 tests/*.test.mjs 自动化测试集
 ```
 
-开发模式默认访问 `http://127.0.0.1:4173`。干净环境不会预置工位、任务、数据集或轨迹；开发环境仅初始化用于登录测试的本地账户。页面所有动态列表均来自 API，服务端不可用时保持空态，不回退到演示数据。
+默认运行时数据目录为仓库根目录下的 `HTStationData/`（含状态文件、上传分片、数据集、质检/审计/评测产物与抽帧缩略图），也可通过 `HTSTATION_DATA_ROOT` 与 `HTSTATION_STATE_FILE` 指定持久化磁盘路径；该目录不提交 Git。
 
-默认运行数据目录为仓库根目录下的 `HTStationData/`：状态文件、上传临时文件、数据集和归档都会写入这里。也可以通过 `HTSTATION_DATA_ROOT` 和 `HTSTATION_STATE_FILE` 指定其他位置；该目录属于运行时数据，不提交 Git。
+---
 
-## 账号和注册
+## 远端训练机与 `deployPC` CLI 直推上报
 
-- `admin / htstation-admin`：开发管理员，可审核注册申请和管理工位。
-- `operator / htstation`：开发操作员，账号不绑定固定工位；需在有 Station Agent 的工位电脑登录并完成会话匹配后创建任务。
-- `viewer / htstation-viewer`：开发只读账户。
+当模型训练服务器或真机部署主机（`deployPC`）与中心平台分机部署时，无需手工拷贝大型权重或原始视频，可直接在目标机器运行内置脚本计算客观指标与轻量关键帧，一键推送至平台（在中心 `.env` 配置 `HTSTATION_REPORTER_TOKEN` 后可通过 `--token` 走仅写受限凭证）：
 
-正式环境应设置 PostgreSQL、关闭示例密码，并通过安全的管理员初始化流程创建首个管理员。普通用户可以在登录页提交注册申请，管理员在“账户管理”中审核。
+```bash
+# 1. Track A：在数据机执行离线质检并推送报告 + Contact Sheet
+python apps/station-agent/src/dataset_qc.py /path/to/dataset \
+  --dataset-id DS-XXXXXX \
+  --push-url http://服务器局域网IP:4173 \
+  --token "$HTSTATION_REPORTER_TOKEN"
 
-## 数据库
+# 2. Track B：在训练机流式审计 Checkpoint（含 Weight Diff / SigLIP 冻结核验）并推送
+python apps/station-agent/src/model_audit.py /path/to/checkpoint \
+  --model-id MDL-XXXXXX \
+  --base-checkpoint /path/to/base_model \
+  --expect-frozen siglip \
+  --push-url http://服务器局域网IP:4173 \
+  --token "$HTSTATION_REPORTER_TOKEN"
 
-未配置 `DATABASE_URL` 时使用 JsonStore，适合本地测试；配置后使用 PostgreSQL：
+# 3. Track C：在 deployPC 解析 FluxVLA deploy/runs/<batch> 并推送切片 + 6 帧对比墙
+python apps/station-agent/src/rollout_analyze.py /path/to/deploy/runs/pi05-fruit-dagger \
+  --model-id MDL-XXXXXX \
+  --station-id ST-04 \
+  --push-url http://服务器局域网IP:4173 \
+  --token "$HTSTATION_REPORTER_TOKEN"
+```
+
+（各工作台内均内置带当前模型 ID 与服务地址的一键命令复制面板。）
+
+---
+
+## 账号、鉴权与数据库
+
+开发环境默认初始化三个本地测试账号：
+
+- `admin / htstation-admin`：管理员，可审核注册申请、管理工位、数据、模型与系统治理。
+- `operator / htstation`：操作员，账号不绑定固定工位；在运行 Station Agent 的工位电脑登录并完成会话挑战匹配后即可操作该工位硬件任务。
+- `viewer / htstation-viewer`：只读查看者，可浏览数据质检报告、模型审计、评测复盘与多模态同步回放。
+
+正式环境应配置 PostgreSQL、关闭示例账号（生产模式会自动拦截默认示例账号），并通过 `npm run bootstrap:admin` 初始化管理员。
+
+未配置 `DATABASE_URL` 时默认使用 `JsonStore`；配置后自动启用 PostgreSQL：
 
 ```bash
 DATABASE_URL=postgresql://htstation:password@127.0.0.1:5432/htstation \
-HTSTATION_DATA_ROOT=/path/to/htstation-data npm run dev
+HTSTATION_DATA_ROOT=/srv/htstation-data npm run dev
 ```
 
-PostgreSQL Store 会创建 `users`、`sessions`、`registration_requests`、`audit_logs` 和平台状态表。账号密码使用 scrypt 摘要，会话保存摘要并可跨服务重启恢复；工位绑定只保存在登录会话中。
+---
 
-## `.env` 配置
+## `.env` 关键配置
 
-### 服务器设备
-
-服务器至少需要配置端口、运行模式和持久化数据目录。需要服务器执行数据转换或训练时，再填写 LeRobot Python 和源码根目录：
+### 中心服务器设备
 
 ```dotenv
 HTSTATION_PORT=4173
 HTSTATION_EXECUTION_MODE=agent
 HTSTATION_DATA_ROOT=/srv/htstation-data
+# 中心服务器独立部署（无同机 Agent）时可关闭同机代理
+HTSTATION_COLOCATED_AGENT=false
 
-# 可选：正式环境使用 PostgreSQL
+# 可选：正式环境 PostgreSQL 与远端 CLI 仅写上报 Token
 # DATABASE_URL=postgresql://htstation:密码@127.0.0.1:5432/htstation
+# HTSTATION_REPORTER_TOKEN=请替换为随机高强度密钥
 
-# 可选：服务器执行 RoboTwin 数据检查/转换或 LeRobot 训练
-HTSTATION_ROBOTWIN_PYTHON=/opt/venvs/robotwin/bin/python
+# 服务器执行本地质检、LeRobot v2.1 清洗转换、权重审计或评测解析时使用的 Python
 HTSTATION_LEROBOT_ROOT=/opt/Panthera-HT_lerobot
 HTSTATION_LEROBOT_PYTHON=/opt/venvs/panthera-lerobot/bin/python
+HTSTATION_ROBOTWIN_PYTHON=/opt/venvs/robotwin/bin/python
 ```
 
-服务器设备不需要配置 `HTSTATION_AGENT_STATUS_PORT`，也不需要启动 `start-agent.sh`。
-
-### 普通工位设备
-
-普通工位至少需要知道中心服务地址。默认 `mock` Runner 只用于联调，不会启动真实 RoboTwin 或机械臂：
+### 工位设备（仿真 / 真机采集 / FluxVLA 执行舱）
 
 ```dotenv
 HTSTATION_AGENT_SERVER_URL=http://192.168.1.100:4173
 HTSTATION_AGENT_ENABLE_JOB_POLLING=true
-HTSTATION_AGENT_RUNNER=mock
-```
+HTSTATION_AGENT_DATA_ROOT=/srv/htstation-agent-staging
 
-启用真实 RoboTwin 仿真采集时，在工位 `.env` 中改为：
-
-```dotenv
+# RoboTwin 仿真工位
 HTSTATION_AGENT_RUNNER=robotwin
 HTSTATION_ROBOTWIN_ROOT=/opt/Panthera-HT_RoboTwin/RoboTwin
 HTSTATION_ROBOTWIN_PYTHON=/opt/venvs/robotwin/bin/python
-HTSTATION_AGENT_DATA_ROOT=/srv/htstation-agent-staging
-```
 
-启用 Panthera 真机 LeRobot 采集或模型部署时，追加：
-
-```dotenv
+# Panthera 真机 LeRobot 采集与硬件探测
 HTSTATION_LEROBOT_ROOT=/opt/Panthera-HT_lerobot
 HTSTATION_LEROBOT_PYTHON=/opt/venvs/panthera-lerobot/bin/python
 HTSTATION_PANTHERA_ROOT=/opt/Panthera-HT
 HTSTATION_AGENT_HARDWARE_PROBE=true
+
+# FluxVLA 三步真机执行舱（按本机 IPC 或远端 GPU TCP 拓扑启用）
+HTSTATION_FLUXVLA_ROOT=/opt/Panthera-HT_FluxVLA
+HTSTATION_FLUXVLA_PYTHON=/opt/conda/envs/fluxvla/bin/python
+HTSTATION_PANTHERA_PYTHON=/opt/conda/envs/panthera/bin/python
+HTSTATION_FLUXVLA_SERVE_MODE=local_ipc
+# 若推理服务部署在独立 GPU 主机：
+# HTSTATION_FLUXVLA_SERVE_MODE=remote_tcp
+# HTSTATION_FLUXVLA_TCP_ENDPOINT=tcp://192.168.1.108:15550
 ```
 
-`HTSTATION_PANTHERA_ROOT` 应能定位到 `Panthera-HT_SDK`。如果实际目录布局不同，可以显式指定：
+若 `Panthera-HT_SDK` 目录布局非默认结构，可显式指定 `PANTHERA_SDK_SCRIPTS`、`HTSTATION_PANTHERA_FOLLOWER_CONFIG` 与 `HTSTATION_PANTHERA_LEADER_CONFIG`。
 
-```dotenv
-PANTHERA_SDK_SCRIPTS=/opt/Panthera-HT/Panthera-HT_SDK/panthera_python/scripts
-HTSTATION_PANTHERA_FOLLOWER_CONFIG=/opt/Panthera-HT/Panthera-HT_SDK/panthera_python/robot_param/Follower.yaml
-HTSTATION_PANTHERA_LEADER_CONFIG=/opt/Panthera-HT/Panthera-HT_SDK/panthera_python/robot_param/Leader.yaml
-```
+---
 
-### 配置原则
+## 标准闭环工作流
 
-- 服务器和工位使用不同的 `.env`；不要把服务器的 `127.0.0.1` 写成工位连接地址。
-- `HTSTATION_ROBOTWIN_ROOT` 必须指向包含 `collect_data.sh`、`script/` 和任务配置的 `RoboTwin` 目录。
-- `HTSTATION_LEROBOT_ROOT` 必须包含 `lerobot/` 和 `Panthera-HT_robot_lerobot/`。
-- `HTSTATION_LEROBOT_PYTHON` 必须是可执行的 Python；RoboTwin 模式下 `HTSTATION_ROBOTWIN_PYTHON` 也必须可执行。
-- 真实硬件动作属于高风险操作。先完成硬件探测和采集预览，再在页面中明确创建或授权任务。
+1. **启动与绑定**：中心服务器运行 `./start.sh`，工位运行 `./start-agent.sh`；操作员在工位浏览器登录平台，自动完成工位硬件指纹匹配与会话绑定（使用 VS Code SSH 端口转发时，仅需转发 `4173` 端口即可通过同源代理完成绑定与实时画面预览）。
+2. **多源采集**：在「数据采集」创建 RoboTwin 仿真采集、LeRobot 单臂手动示教或主从摇操任务（快捷键：`Space/Enter` 开始本条、`→/N` 结束保存、`←/R` 作废重采、`Esc/Q` 结束任务）。
+3. **入库质检与 v2.1 导出**：在「数据资产与质检」运行 L1–L3 质检并通过 Contact Sheet 巡检异常帧，勾选排除问题轨迹后点击「清洗并导出 v2.1」产出干净训练集。
+4. **模型登记与权重审计**：外部训练完成后，在「模型与审计」登记 Checkpoint（支持本地目录浏览自动识别框架与步数），运行权重审计核验无 `NaN/Inf`、Weight Diff 正常且冻结层符合预期。
+5. **真机执行舱与归因复盘**：从模型详情一键跳入「评测与 DAgger → 推理与真机执行舱」完成多轮 Rollout / DAgger 实测并一键归档（或由 `deployPC` 推送目录），在复盘工作台结合 **6 帧对比墙**、**单条多模态同步回放** 与 **训练集 `q01–q99` 分布包络对比** 定位薄弱切片，并将 DAgger 纠偏数据登记回流至「数据资产与质检」，开启下一轮迭代。
 
-## 常用使用流程
-
-1. 在服务器设备启动 `./start.sh`。
-2. 在每台工位设备创建 `.env`，填写服务器地址和本机运行环境。
-3. 在工位设备启动 `./start-agent.sh`，确认 `http://127.0.0.1:4174/status` 能返回状态。
-4. 浏览器打开服务器的 `http://服务器局域网IP:4173`，登录后完成工位绑定。
-5. 在“采集中心”创建 RoboTwin 仿真采集、LeRobot 单臂手动示教或主从摇操任务。
-6. 在“数据资产”查看上传结果；在“轨迹检查”检查 Episode 和回放元数据。
-7. 数据集满足策略要求后，在“模型训练”创建训练任务；模型就绪后再执行部署。
-
-如果只想验证平台链路，可以保持 `HTSTATION_AGENT_RUNNER=mock`；不要为了验证网页流程直接连接真实机械臂。
-
-## Station Agent
-
-### 真实硬件状态探测
-
-Station Agent 可以在工位本机周期探测 RealSense 相机和 Panthera Leader/Follower。探测器不依赖固定用户目录：迁移到另一台电脑时，只需配置 Panthera/LeRobot 根目录和 Python 环境，SDK 与 `Leader.yaml`、`Follower.yaml` 会按标准目录自动推导。
-
-```bash
-HTSTATION_AGENT_HARDWARE_PROBE=true \
-HTSTATION_LEROBOT_ROOT=/opt/Panthera-HT_lerobot \
-HTSTATION_PANTHERA_ROOT=/opt/Panthera-HT \
-HTSTATION_LEROBOT_PYTHON=/opt/venvs/panthera-lerobot/bin/python \
-npm run agent
-```
-
-如目录布局不同，可显式设置 `PANTHERA_SDK_SCRIPTS`、`HTSTATION_PANTHERA_FOLLOWER_CONFIG` 和 `HTSTATION_PANTHERA_LEADER_CONFIG`。探测失败会返回结构化未就绪状态，不会让 Agent 进程退出；执行采集任务期间会暂停周期探测，避免与采集进程争用硬件。相机首帧检测会并行执行，最近 5 秒内的探测结果会被复用；Leader/Follower 的 CAN 电机读取仍保持串行。
-
-### LeRobot 单臂手动示教
-
-工位声明 `lerobot.collection` 能力且 Panthera Follower、相机均通过硬件检查后，可以创建单臂手动示教任务。Agent 使用独立的 `HF_LEROBOT_HOME` 和任务目录启动 `lerobot-record`，连接完成后进入 `ready`，收到页面或快捷键命令才开始写入 Episode。
-
-采集页面直接显示 LeRobot observation 中的相机画面，并用同一帧中的关节位置驱动完整 Panthera URDF 模型。预览只通过工位本机 Agent 的回环 WebSocket 提供；切换页面不会结束任务，重新进入时会恢复最新状态。
-
-采集过程中会持续上报 Panthera CAN 读取成功率、连续失败次数和最近响应耗时。RealSense 连续取帧失败时，工位侧只重启对应相机的 pipeline；相机恢复后当前 Episode 会自动作废并进入重采状态，避免把缺帧数据写入数据集。机械臂 CAN 连续故障会停止当前采集进程，平台显示具体链路异常，恢复后需要重新开始 Episode，不会自动继续下发运动指令。
-
-快捷键：`Space/Enter` 开始本条、`→/N` 结束并保存、`←/R` 丢弃当前条重采、`Esc/Q` 按 LeRobot 行为结束任务。
-
-### LeRobot 主从摇操采集
-
-在同一采集中心选择“主从摇操采集”后，Agent 使用 `panthera_leader` 读取 Leader 关节动作，并通过 `panthera_follower` 驱动从臂；相机、Episode 控制、预览、v3 数据校验和上传沿用手动示教流程。主从摇操任务只有在 Leader、Follower 和至少一台相机都通过最近一次硬件检查后才允许创建。
-
-工位侧先启动 Agent。首次登录平台时，浏览器会把一次性挑战交给本机 Agent；Agent 根据
-硬件指纹自动创建或匹配工位并取得凭证，不需要手工配置工位 ID 或 Token：
-
-```bash
-HTSTATION_AGENT_SERVER_URL=http://服务器局域网IP:4173 \
-HTSTATION_AGENT_ENABLE_JOB_POLLING=true \
-npm run agent
-```
-
-服务端设置 `HTSTATION_EXECUTION_MODE=agent` 后，采集任务会进入队列，由对应工位 Agent 主动领取并上报进度。将 Agent 的 `HTSTATION_AGENT_RUNNER` 设为 `robotwin` 后，会在目标工位读取 RoboTwin 预设 YAML，启动真实 `script/collect_data.py`，校验输出并上传到平台；未设置时仍使用 mock runner。
-
-真实 RoboTwin 工位需要额外配置 Agent：
-
-```bash
-HTSTATION_AGENT_RUNNER=robotwin \
-HTSTATION_ROBOTWIN_ROOT=/path/to/RoboTwin \
-HTSTATION_ROBOTWIN_PYTHON=/path/to/python \
-HTSTATION_AGENT_DATA_ROOT=/path/to/HTStationData/agent-staging \
-npm run agent
-```
-
-Agent 会读取选中的 RoboTwin 预设，使用任务中的 Episode 数量、GPU 编号和页面提交的常用参数覆盖运行参数；页面没有覆盖到的 RoboTwin 字段可以通过高级 JSON 对象补充。输出先写入工位本地暂存目录，采集完成后会保存最终生效的 `effective-config.yml`，再扫描、校验并上传到中心服务。未配置 `HTSTATION_AGENT_RUNNER=robotwin` 时仍使用 mock runner。
-
-每台工位电脑第一次使用时，先在仓库根目录执行 `cp .env.example .env`，再按上面的角色说明填写本机配置。`start-agent.sh` 会在真实 Runner 模式下检查 RoboTwin 路径和 Python；默认 mock Runner 不要求 RoboTwin。`start:robotwin` 仍保留为 `start-agent.sh` 的兼容别名；两个启动脚本都读取本机 `.env`，按 `Ctrl+C` 只停止当前脚本启动的进程。
+---
 
 ## Ubuntu/Debian 小规模内网部署（推荐）
 
-小规模内网推荐使用本机 PostgreSQL、systemd 管理 HTStation API，
-并将数据目录与备份目录放在持久化磁盘上：
+小规模内网推荐使用本机 PostgreSQL + `systemd` 托管 HTStation API，并将数据目录与备份目录挂载在持久化磁盘上：
 
 ```text
 PostgreSQL（systemd）
 HTStation API（systemd）
-/srv/htstation-data      # 正式数据、上传暂存和回收站
+/srv/htstation-data      # 正式数据、质检/审计/评测产物、上传暂存与回收站
 /srv/htstation-backups   # 独立磁盘或 NAS 挂载点
 ```
 
-详细安装、定时清理、一致性扫描、数据备份、PostgreSQL 备份、升级和恢复步骤见
-[`deploy/systemd/README.md`](deploy/systemd/README.md)。该方案适合单台中心服务器和少量工位；
-如果未来需要多实例 API、跨主机扩展或云端容量，再考虑 MinIO/S3 等外部存储。
+详细安装、定时清理、一致性扫描、数据备份、PostgreSQL 备份、升级和恢复步骤见 [`deploy/systemd/README.md`](deploy/systemd/README.md)。若后续需要多实例横向扩展或云端对象存储，可在 `.env` 中将 `HTSTATION_STORAGE_BACKEND` 切换为 `s3`（MinIO / S3 兼容服务）。
